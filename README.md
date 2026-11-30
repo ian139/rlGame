@@ -72,8 +72,8 @@ Full code read with file and line references: [research/option1/unciv-code.md](r
 
 | Topic | Fact |
 |---|---|
-| Speed | **Measured here:** a 250-turn all-AI game on a 721-tile map takes 13–21 s with 2 civs and 20–28 s with 8 civs, one game on one core ([results](research/benchmarks/2026-11-30-ojh-m5-ultra.md)). Upstream: about 310 turns/min with 35 civs on 1,261 tiles (M1 Pro, [PR #15698](https://github.com/yairm210/Unciv/pull/15698)). Estimated 5–8k duels/hour on 30 cores; decisions/s with an external policy not yet measured |
-| Determinism | Unproven. The seed defaults to wall-clock time, `gameId` is random, there are 22 raw RNG call sites in `logic/`, and same-seed games were nondeterministic in the Unciv lab. Stage 0 must fix or bound this |
+| Speed | **Measured here:** in one JVM on 30 threads, **1,019 turns/s with 2 civs (about 24k 150-turn duels/hour, 41k decision points/s)** and 443 turns/s with 8 civs. One game on one thread: a 250-turn 2-civ game takes 13–21 s ([stage 0 results](research/benchmarks/2026-11-30-stage0-determinism-throughput.md), [single-game baseline](research/benchmarks/2026-11-30-ojh-m5-ultra.md)). Decisions/s with an external policy in the loop are not yet measured |
+| Determinism | **Solved for games started from a save.** A save plus a key (the `gameId`) replays byte-identically across copies, processes, threads and run order. This needs a small Unciv patch (2 seeded shuffles, value-based `hashCode` on 4 classes) and the JVM flag `-XX:hashCode=2` ([how](engine/README.md#how-determinism-works)). New-game setup itself is still unseeded |
 | Upstream | The maintainer rejected an MCP server PR (#15335) and earlier Python bindings: agent APIs "should live in a fork or a separate repo". His own action/observation redesign (["RFC: Views" #15280](https://github.com/yairm210/Unciv/issues/15280)) is a multi-year effort, so expect churn in the code we bind to |
 | Licence | MPL-2.0 is file-level copyleft: modified Unciv files stay MPL. A wrapper in separate files or a separate process can use any licence (not legal advice) |
 | Hardware | Apple M5 Ultra, 30 CPU cores, 64-core GPU, 96 GB unified memory, **no CUDA**. Small policy networks train on PyTorch MPS or MLX. LLM RL works locally via [mlx-lm-lora](https://github.com/Goekdeniz-Guelmez/mlx-lm-lora) but is slow (about 17–33 h per 2k GRPO steps, inferred); rented H100s cost about $50–150 for the same run |
@@ -88,32 +88,40 @@ Full code read with file and line references: [research/option1/unciv-code.md](r
 
 ## Getting started
 
-Stage 0. One-time setup (macOS):
+One-time setup (macOS):
 
 ```bash
-# 1. JDK 21. Homebrew's openjdk@21 is keg-only, so point JAVA_HOME at it
+# 1. JDK 21. Homebrew's openjdk@21 is keg-only, so point JAVA_HOME at it (scripts default to it)
 brew install openjdk@21
 export JAVA_HOME=/opt/homebrew/opt/openjdk@21 PATH=/opt/homebrew/opt/openjdk@21/bin:$PATH
 
-# 2. Unciv source, kept outside this repo (scripts default to ~/src/Unciv; override with UNCIV_DIR)
-git clone https://github.com/yairm210/Unciv ~/src/Unciv
-
-# 3. Headless all-AI turn-speed benchmark (first run builds Unciv, about 4 min)
-scripts/ojh-bench.sh 2 250 1     # players, turns, seed
+# 2. Unciv at the pinned commit, with rlGame's patches, kept outside this repo
+#    (default ~/src/Unciv; override with UNCIV_DIR). The first build takes about 4 min.
+scripts/unciv-setup.sh
 ```
 
-Measured baseline on this machine: [research/benchmarks/2026-11-30-ojh-m5-ultra.md](research/benchmarks/2026-11-30-ojh-m5-ultra.md). A 250-turn 2-civ game takes 13–21 s on one core.
+Engine checks (see [engine/README.md](engine/README.md)):
 
-Remaining stage 0 work:
-1. A Kotlin driver that saves state, used to check whether two runs with the same seed produce the same game.
-2. N duels in one JVM with a dummy batched policy, measuring decisions per second on all 30 cores.
+```bash
+scripts/engine.sh Determinism --turns 250 --players 4 --size medium --save /tmp/base.json
+scripts/engine.sh Throughput  --threads 1,8,16,30 --games-per-thread 2 --turns-per-game 150 --players 2
+scripts/ojh-bench.sh 2 250 1     # Unciv's own single-game turn-speed benchmark: players, turns, seed
+```
+
+Stage 0 results: [research/benchmarks/2026-11-30-stage0-determinism-throughput.md](research/benchmarks/2026-11-30-stage0-determinism-throughput.md).
+
+Next (stage 1): decision-time search on top of the built-in AI. Clone the game state, play out rollouts for key macro decisions, and score with 1v1 duel win rate on fresh seeds.
 
 ## Repository layout
 
 ```
 README.md                  this file: goal, plan, constraints
+engine/                    Kotlin layer compiled against Unciv via a Gradle init script (see engine/README.md)
+patches/                   Unciv patches and the pinned Unciv commit
 scripts/
-  ojh-bench.sh             headless Unciv turn-speed benchmark (wraps Unciv's OJH task)
+  unciv-setup.sh           clone Unciv at the pinned commit and apply patches
+  engine.sh                run an engine entry point (Determinism, Replay, Throughput)
+  ojh-bench.sh             Unciv's built-in single-game turn-speed benchmark
 research/
   benchmarks/              measured results on this machine
   landscape.md             survey of game RL/LLM environments; whitespace ranking

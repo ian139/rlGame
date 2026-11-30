@@ -1,0 +1,32 @@
+// Compiles rlGame's engine sources against an unmodified Unciv checkout.
+// Unciv's own build files stay untouched: this init script adds engine/src to the
+// `tests` project's test source set (whose runtime classpath is Unciv core + libGDX headless)
+// and registers one JavaExec task per entry point.
+//
+//   ./gradlew -I <rlGame>/engine/rlgame.init.gradle :tests:rlgame -Prlgame.main=Determinism -Prlgame.args="..."
+
+def engineDir = new File(buildscript.sourceFile.parentFile, "src").canonicalPath
+
+allprojects {
+    if (name != "tests") return
+    afterEvaluate { project ->
+        project.sourceSets.test.java.srcDir(engineDir)
+        project.tasks.register("rlgame", JavaExec) {
+            group = "rlgame"
+            description = "Run an rlGame engine entry point (com.rlgame.engine.<rlgame.main>Kt)"
+            classpath = project.sourceSets.test.runtimeClasspath
+            workingDir = project.file("../android/assets")
+            mainClass.set("com.rlgame.engine." + (project.findProperty("rlgame.main") ?: "Determinism") + "Kt")
+            def raw = (project.findProperty("rlgame.args") ?: "") as String
+            args = raw.split(" ").findAll { !it.isEmpty() }
+            maxHeapSize = (project.findProperty("rlgame.heap") ?: "48g") as String
+            // Determinism: Unciv keeps game objects without value-based hashCode in HashSets/HashMaps,
+            // so iteration order follows identity hash codes, which depend on thread and allocation
+            // history. A constant identity hash makes that order follow insertion order instead.
+            // Verified by Replay and Throughput's parallel-determinism check; see research/benchmarks.
+            jvmArgs("-Djava.awt.headless=true", "-XX:+UnlockExperimentalVMOptions", "-XX:hashCode=2")
+            def extra = (project.findProperty("rlgame.jvmArgs") ?: "") as String
+            if (!extra.isEmpty()) jvmArgs(extra.split(" ").findAll { !it.isEmpty() })
+        }
+    }
+}
