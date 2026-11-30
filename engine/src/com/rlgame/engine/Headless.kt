@@ -46,14 +46,15 @@ object Headless {
 
     /**
      * A new all-AI game (plus the spectator Unciv requires as its one human).
+     * [nations] picks the major civs; default is the first [players] in ruleset order.
      * Game setup draws on an unseeded gameId, so two calls never produce the same game;
      * reproducible runs start from a saved game instead (see [fromSave]).
      */
-    fun newGame(players: Int, size: String, mapSeed: Long): GameInfo {
+    fun newGame(players: Int, size: String, mapSeed: Long, nations: List<String>? = null): GameInfo {
         val ruleset = RulesetCache[BaseRuleset.Civ_V_GnK.fullName]!!
-        val chosen = ArrayList(ruleset.nations.values.filter { it.isMajorCiv }.take(players)
-            .map { Player(it.name, PlayerType.AI) })
-        require(chosen.size == players) { "ruleset has only ${chosen.size} major civs" }
+        val names = nations ?: ruleset.nations.values.filter { it.isMajorCiv }.take(players).map { it.name }
+        val chosen = ArrayList(names.map { Player(it, PlayerType.AI) })
+        require(chosen.size == players) { "need $players nations, got ${chosen.size}" }
         chosen.add(Player(Constants.spectator, PlayerType.Human))
 
         val setup = GameSetupInfo()
@@ -76,6 +77,10 @@ object Headless {
         setup.mapParameters.seed = mapSeed
         return GameStarter.startNewGame(setup)
     }
+
+    /** Names of the major civilizations in the base ruleset. */
+    fun majorNations(): List<String> =
+        RulesetCache[BaseRuleset.Civ_V_GnK.fullName]!!.nations.values.filter { it.isMajorCiv }.map { it.name }
 
     fun save(game: GameInfo): String = UncivFiles.gameInfoToString(game, forceZip = false)
 

@@ -1,0 +1,64 @@
+RLG setup mode search starts 30 size small max-turns 300 threads 30 decisions tech,policy horizon 20 rollouts 2
+RLG game start 001 searcher Rome winner Rome how elimination turns 153 scores Denmark:172,Rome:2327 decisions 50 rollout-turns 7640 secs 250.8
+RLG game start 009 searcher The Ottomans winner The Huns how elimination turns 150 scores The Ottomans:152,The Huns:2230 decisions 45 rollout-turns 8443 secs 254.3
+RLG game start 012 searcher Ethiopia winner Ethiopia how elimination turns 154 scores The Maya:188,Ethiopia:2552 decisions 55 rollout-turns 8703 secs 259.4
+RLG game start 002 searcher Mongolia winner Mongolia how elimination turns 153 scores Mongolia:2311,Germany:164 decisions 55 rollout-turns 9262 secs 303.7
+RLG game start 011 searcher India winner Ethiopia how elimination turns 180 scores Ethiopia:3566,India:208 decisions 61 rollout-turns 9783 secs 338.1
+RLG game start 001 searcher Denmark winner Rome how elimination turns 185 scores Denmark:208,Rome:3129 decisions 62 rollout-turns 9233 secs 377.2
+RLG game start 006 searcher Spain winner The Ottomans how elimination turns 188 scores Spain:216,The Ottomans:2857 decisions 66 rollout-turns 11707 secs 380.8
+RLG game start 014 searcher The Netherlands winner The Netherlands how elimination turns 170 scores The Netherlands:2903,Austria:188 decisions 59 rollout-turns 9293 secs 404.7
+RLG game start 017 searcher China winner China how elimination turns 133 scores China:2224,Korea:176 decisions 49 rollout-turns 7438 secs 120.9
+RLG game start 010 searcher Spain winner Spain how elimination turns 169 scores Spain:3068,Germany:192 decisions 61 rollout-turns 9922 secs 470.3
+RLG game start 006 searcher The Ottomans winner The Ottomans how elimination turns 215 scores Spain:256,The Ottomans:3108 decisions 78 rollout-turns 11463 secs 480.9
+RLG game start 015 searcher Ethiopia winner Ethiopia how elimination turns 160 scores The Ottomans:188,Ethiopia:3106 decisions 55 rollout-turns 8687 secs 233.6
+RLG game start 008 searcher The Huns winner The Huns how elimination turns 182 scores The Huns:3076,Iroquois:216 decisions 68 rollout-turns 11683 secs 509.7
+RLG game start 008 searcher Iroquois winner Iroquois how elimination turns 187 scores The Huns:184,Iroquois:3183 decisions 67 rollout-turns 10745 secs 513.4
+RLG game start 017 searcher Korea winner Korea how elimination turns 147 scores China:208,Korea:2365 decisions 47 rollout-turns 8142 secs 147.8
+RLG game start 007 searcher Celts winner Celts how elimination turns 182 scores Celts:3496,Germany:216 decisions 72 rollout-turns 12269 secs 550.6
+RLG game start 003 searcher England winner England how elimination turns 182 scores America:212,England:3678 decisions 73 rollout-turns 11794 secs 550.9
+RLG game start 009 searcher The Huns winner The Huns how elimination turns 192 scores The Ottomans:236,The Huns:3027 decisions 69 rollout-turns 12160 secs 562.5
+RLG game start 019 searcher Iroquois winner Iroquois how elimination turns 112 scores Iroquois:1710,Denmark:124 decisions 42 rollout-turns 5802 secs 104.3
+RLG game start 005 searcher Korea winner Korea how elimination turns 216 scores Korea:3484,Greece:268 decisions 74 rollout-turns 11238 secs 589.2
+RLG game start 000 searcher Denmark winner Byzantium how elimination turns 206 scores Denmark:248,Byzantium:3735 decisions 74 rollout-turns 12582 secs 618.1
+RLG game start 020 searcher Ethiopia winner Ethiopia how elimination turns 131 scores Ethiopia:2000,France:156 decisions 45 rollout-turns 7908 secs 157.0
+RLG game start 005 searcher Greece winner Greece how elimination turns 212 scores Korea:292,Greece:3139 decisions 81 rollout-turns 13253 secs 668.6
+RLG game start 007 searcher Germany winner Germany how elimination turns 191 scores Celts:264,Germany:3516 decisions 74 rollout-turns 11807 secs 675.6
+RLG game start 023 searcher Carthage winner Carthage how elimination turns 119 scores Polynesia:136,Carthage:1618 decisions 42 rollout-turns 7240 secs 115.0
+RLG game start 004 searcher Aztecs winner Aztecs how elimination turns 179 scores Aztecs:3532,France:200 decisions 69 rollout-turns 12383 secs 691.6
+RLG game start 018 searcher Arabia winner Arabia how elimination turns 151 scores Arabia:2948,Austria:172 decisions 58 rollout-turns 10018 secs 329.5
+RLG game start 021 searcher The Netherlands winner The Netherlands how elimination turns 172 scores The Netherlands:2735,Austria:220 decisions 57 rollout-turns 8169 secs 228.6
+RLG game start 024 searcher Babylon winner Babylon how elimination turns 139 scores Babylon:2533,Rome:156 decisions 53 rollout-turns 8195 secs 213.3
+RLG game start 023 searcher Polynesia winner Carthage how elimination turns 151 scores Polynesia:168,Carthage:2338 decisions 54 rollout-turns 8882 secs 230.8
+RLG game start 025 searcher Inca winner Inca how elimination turns 148 scores Inca:2525,Siam:176 decisions 51 rollout-turns 7211 secs 199.8
+RLG game start 010 searcher Germany winner Spain how elimination turns 213 scores Spain:4226,Germany:248 decisions 72 rollout-turns 13299 secs 823.6
+RLG game start 013 searcher Sweden winner Korea how elimination turns 207 scores Korea:4440,Sweden:272 decisions 80 rollout-turns 12763 secs 824.9
+RLG game start 026 searcher America winner America how elimination turns 138 scores America:2147,Greece:140 decisions 50 rollout-turns 7243 secs 175.1
+RLG game start 018 searcher Austria winner Austria how elimination turns 187 scores Arabia:248,Austria:3154 decisions 75 rollout-turns 11585 secs 443.3
+RLG game start 004 searcher France winner Aztecs how elimination turns 233 scores Aztecs:4029,France:272 decisions 81 rollout-turns 13964 secs 848.8
+RLG game start 016 searcher The Huns winner The Huns how elimination turns 192 scores Siam:228,The Huns:3189 decisions 74 rollout-turns 11453 secs 549.6
+RLG game start 019 searcher Denmark winner Iroquois how elimination turns 176 scores Iroquois:3162,Denmark:196 decisions 60 rollout-turns 9897 secs 384.2
+RLG game start 021 searcher Austria winner Austria how elimination turns 178 scores The Netherlands:240,Austria:2961 decisions 65 rollout-turns 12049 secs 355.2
+RLG game start 012 searcher The Maya winner The Maya how elimination turns 209 scores The Maya:3985,Ethiopia:240 decisions 86 rollout-turns 14959 secs 871.3
+RLG game start 013 searcher Korea winner Korea how elimination turns 209 scores Korea:4109,Sweden:284 decisions 85 rollout-turns 14136 secs 892.0
+RLG game start 029 searcher Persia winner Persia how elimination turns 111 scores India:120,Persia:1769 decisions 43 rollout-turns 7035 secs 126.7
+RLG game start 002 searcher Germany winner Mongolia how elimination turns 246 scores Mongolia:3737,Germany:272 decisions 85 rollout-turns 14462 secs 916.3
+RLG game start 016 searcher Siam winner The Huns how elimination turns 215 scores Siam:252,The Huns:3499 decisions 78 rollout-turns 13810 secs 663.8
+RLG game start 029 searcher India winner Persia how elimination turns 134 scores India:144,Persia:2171 decisions 43 rollout-turns 7702 secs 162.1
+RLG game start 027 searcher Songhai winner Songhai how elimination turns 161 scores Songhai:2894,The Netherlands:192 decisions 56 rollout-turns 7998 secs 311.4
+RLG game start 014 searcher Austria winner Austria how elimination turns 231 scores The Netherlands:272,Austria:4058 decisions 86 rollout-turns 14341 secs 1024.8
+RLG game start 003 searcher America winner America how elimination turns 242 scores America:3988,England:296 decisions 87 rollout-turns 15980 secs 1025.0
+RLG game start 024 searcher Rome winner Babylon how elimination turns 196 scores Babylon:3706,Rome:228 decisions 68 rollout-turns 11435 secs 507.7
+RLG game start 022 searcher Polynesia winner Polynesia how elimination turns 198 scores Inca:244,Polynesia:3700 decisions 78 rollout-turns 12537 secs 592.4
+RLG game start 015 searcher The Ottomans winner The Ottomans how elimination turns 223 scores The Ottomans:4204,Ethiopia:276 decisions 85 rollout-turns 14259 secs 903.1
+RLG game start 000 searcher Byzantium winner Byzantium how cap turns 300 scores Denmark:2365,Byzantium:2931 decisions 99 rollout-turns 16880 secs 1201.5
+RLG game start 022 searcher Inca winner Inca how elimination turns 190 scores Inca:3684,Polynesia:224 decisions 69 rollout-turns 13018 secs 700.2
+RLG game start 025 searcher Siam winner Inca how elimination turns 223 scores Inca:3940,Siam:248 decisions 76 rollout-turns 12605 secs 588.5
+RLG game start 028 searcher Carthage winner Carthage how elimination turns 178 scores Inca:264,Carthage:2909 decisions 72 rollout-turns 12886 secs 492.1
+RLG game start 020 searcher France winner France how elimination turns 234 scores Ethiopia:292,France:3942 decisions 88 rollout-turns 14850 secs 759.1
+RLG game start 028 searcher Inca winner Inca how elimination turns 216 scores Inca:3320,Carthage:284 decisions 82 rollout-turns 14029 secs 555.3
+RLG game start 027 searcher The Netherlands winner The Netherlands how elimination turns 222 scores Songhai:276,The Netherlands:4137 decisions 88 rollout-turns 14861 secs 698.5
+RLG game start 026 searcher Greece winner America how elimination turns 244 scores America:3596,Greece:300 decisions 91 rollout-turns 14929 secs 732.7
+RLG game start 011 searcher Ethiopia winner Ethiopia how cap turns 300 scores Ethiopia:4989,India:1631 decisions 99 rollout-turns 17760 secs 1487.1
+RLG summary games 60 wall-secs 1487 mean-turns 187 victory-types {elimination=58, cap=2}
+RLG summary searcher-wins 44/60 (cap-adjudicated 2) per-start-mean 0.733 se 0.046 ci95 [0.643, 0.824] starts 30
+RLG summary starts-swept-by-searcher 14 split 16 swept-by-builtin 0

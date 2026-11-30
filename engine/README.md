@@ -10,6 +10,8 @@ engine/
     Determinism.kt       two copies of one save in lockstep: exact and content state compare every turn
     Replay.kt            replay a game after the JVM has played other games: catches state leaking across games
     Throughput.kt        N games in parallel in one JVM: turns/s, games/h, and a parallel-determinism check
+    Search.kt            SearchAgent: built-in AI except tech/policy choices, picked by rollouts from game copies
+    Duel.kt              1v1 duels on fixed saved starts: built-in vs built-in, or searcher vs built-in in both seats
 ```
 
 ## Running
@@ -19,6 +21,8 @@ scripts/unciv-setup.sh       # clone Unciv at patches/UNCIV_COMMIT and apply pat
 scripts/engine.sh Determinism --turns 250 --players 4 --size medium --save /tmp/base.json
 scripts/engine.sh Replay      --turns 150 --between 2 --final-only true --save /tmp/base.json --key a
 scripts/engine.sh Throughput  --threads 1,8,16,30 --games-per-thread 2 --turns-per-game 150 --players 2
+scripts/engine.sh Duel        --mode baseline --starts 30 --max-turns 300
+scripts/engine.sh Duel        --mode search   --starts 30 --max-turns 300 --decisions tech,policy --horizon 20 --rollouts 2
 ```
 
 Each entry point prints machine-readable `RLG ...` lines on stdout. Unciv's logs go to stderr.

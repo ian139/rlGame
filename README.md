@@ -110,7 +110,13 @@ scripts/ojh-bench.sh 2 250 1     # Unciv's own single-game turn-speed benchmark:
 
 Stage 0 results: [research/benchmarks/2026-11-30-stage0-determinism-throughput.md](research/benchmarks/2026-11-30-stage0-determinism-throughput.md).
 
-Next (stage 1): decision-time search on top of the built-in AI. Clone the game state, play out rollouts for key macro decisions, and score with 1v1 duel win rate on fresh seeds.
+**Stage 1 result** ([details](research/stage1/README.md)): the built-in AI plays everything, but rollout search makes the tech and policy choices. In 1v1 duels on 60 fixed starts this won **78/120 games (65%, 95% CI 59–71%)** against the unmodified built-in AI. Random choices over the same decisions won 20%. The held-out half alone came in weaker (57%, CI includes 50%), so a 100+ start run should come next.
+
+```bash
+scripts/engine.sh Duel --mode search --starts 30 --max-turns 300 --horizon 20 --rollouts 2   # about 25 min on 30 cores
+```
+
+Next (stage 2): distil the search's choices into a policy network that plays without rollouts.
 
 ## Repository layout
 
