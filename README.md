@@ -72,7 +72,7 @@ Full code read with file and line references: [research/option1/unciv-code.md](r
 
 | Topic | Fact |
 |---|---|
-| Speed | About 310 turns/min with 35 AI civs on 1,261 tiles, and about 137 turns/min with 63 civs (M1 Pro, [Unciv PR #15698](https://github.com/yairm210/Unciv/pull/15698)). A 1v1 AI duel takes about 12–16 s. Estimated 5–9k duels/hour and 3–10k decisions/s on 30 cores (inferred, unmeasured) |
+| Speed | **Measured here:** a 250-turn all-AI game on a 721-tile map takes 13–21 s with 2 civs and 20–28 s with 8 civs, one game on one core ([results](research/benchmarks/2026-11-30-ojh-m5-ultra.md)). Upstream: about 310 turns/min with 35 civs on 1,261 tiles (M1 Pro, [PR #15698](https://github.com/yairm210/Unciv/pull/15698)). Estimated 5–8k duels/hour on 30 cores; decisions/s with an external policy not yet measured |
 | Determinism | Unproven. The seed defaults to wall-clock time, `gameId` is random, there are 22 raw RNG call sites in `logic/`, and same-seed games were nondeterministic in the Unciv lab. Stage 0 must fix or bound this |
 | Upstream | The maintainer rejected an MCP server PR (#15335) and earlier Python bindings: agent APIs "should live in a fork or a separate repo". His own action/observation redesign (["RFC: Views" #15280](https://github.com/yairm210/Unciv/issues/15280)) is a multi-year effort, so expect churn in the code we bind to |
 | Licence | MPL-2.0 is file-level copyleft: modified Unciv files stay MPL. A wrapper in separate files or a separate process can use any licence (not legal advice) |
@@ -88,29 +88,34 @@ Full code read with file and line references: [research/option1/unciv-code.md](r
 
 ## Getting started
 
-Stage 0, the first thing to run:
+Stage 0. One-time setup (macOS):
 
 ```bash
-# 1. JDK (Unciv's build references Java 21+)
+# 1. JDK 21. Homebrew's openjdk@21 is keg-only, so point JAVA_HOME at it
 brew install openjdk@21
+export JAVA_HOME=/opt/homebrew/opt/openjdk@21 PATH=/opt/homebrew/opt/openjdk@21/bin:$PATH
 
-# 2. Unciv source, outside this repo
-git clone https://github.com/yairm210/Unciv ~/src/Unciv && cd ~/src/Unciv
+# 2. Unciv source, kept outside this repo (scripts default to ~/src/Unciv; override with UNCIV_DIR)
+git clone https://github.com/yairm210/Unciv ~/src/Unciv
 
-# 3. Headless all-AI turn-speed benchmark already in Unciv (prints each turn's duration)
-./gradlew :tests:ojh -Pojh.args="turns --turns 250 --players 2"
-./gradlew :tests:ojh -Pojh.args="turns --turns 250 --players 8"
+# 3. Headless all-AI turn-speed benchmark (first run builds Unciv, about 4 min)
+scripts/ojh-bench.sh 2 250 1     # players, turns, seed
 ```
 
-Then:
-1. Run two same-seed games and diff the saves to check determinism.
-2. Write a Kotlin driver that runs N duels in one JVM with a dummy batched policy, and measure decisions/sec on all 30 cores.
+Measured baseline on this machine: [research/benchmarks/2026-11-30-ojh-m5-ultra.md](research/benchmarks/2026-11-30-ojh-m5-ultra.md). A 250-turn 2-civ game takes 13–21 s on one core.
+
+Remaining stage 0 work:
+1. A Kotlin driver that saves state, used to check whether two runs with the same seed produce the same game.
+2. N duels in one JVM with a dummy batched policy, measuring decisions per second on all 30 cores.
 
 ## Repository layout
 
 ```
 README.md                  this file: goal, plan, constraints
+scripts/
+  ojh-bench.sh             headless Unciv turn-speed benchmark (wraps Unciv's OJH task)
 research/
+  benchmarks/              measured results on this machine
   landscape.md             survey of game RL/LLM environments; whitespace ranking
   coverage.html            coverage heatmap
   board-abstract.md        chess, Go, euros, Diplomacy, frameworks
