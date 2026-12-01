@@ -1,0 +1,21 @@
+repo_id: ArnieRamesh/CounterStrike-Dataset
+release: "1k"          # Primary train/val/test release ("recon" for 0.1K depth experiments)
+cache_dir: .cache/cs2
+max_shard_cache_gb: 24.0
+
+video:
+  source_fps: 32
+  target_fps: 16       # 16 Hz for Stage 2 action models; 8 Hz for Stage 3 world models
+  width: 448           # 448x252 (exact 16:9, DINOv2 patch14) or 512x288 (patch16/ResNet)
+  height: 252
+  world_width: 256     # 256x144 @ 8 Hz -> exact 18x32 8x VAE latent (9x16 patch=2 tokens)
+  world_height: 144
+
+mps:
+  high_watermark_ratio: 0.25
+  low_watermark_ratio: 0.15
+
+splits:
+  train: train
+  val: val
+  test: test
