@@ -1,0 +1,3 @@
+# Colab-only Stage 3 runtime dependencies (kept out of local Stage 0 uv.lock)
+diffusers>=0.32,<1
+scipy>=1.14,<2
