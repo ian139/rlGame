@@ -1,0 +1,135 @@
+data:
+  repo_id: ArnieRamesh/CounterStrike-Dataset
+  release: "recon"                  # "recon" for Dust II smoke & depth aux; "1k" for Stage 3a/3b
+  cache_dir: .cache/cs2
+  max_shard_cache_gb: 24.0
+  source_fps: 32
+  target_fps: 8
+  width: 256                        # 256x144 @ 8 Hz -> exact 18x32 8x-spatial VAE latent
+  height: 144
+  plucker_height: 18
+  plucker_width: 32
+  plucker_origin_scale: 1000.0
+  window_frames: 32                 # 8 Hz frames per window (16/32/40 configurable; = 128 frames @ 32 FPS)
+  stride_frames: 32                 # Non-overlapping 8 Hz window stride (== window_frames) for 1k size control
+  pack_mode: "window"               # "window" | "clip"
+  covisible_oversample_ratio: 0.5   # Target batch fraction of >=2-POV enemy co-visible windows
+  covisible_min_views: 2
+  min_covisible_frames: 4           # Minimum co-visible 8 Hz frames across selected views
+  min_covisible_ratio: 0.125        # Minimum fraction of 8 Hz frames in window that must be co-visible
+  mask_dead_frames: true
+  filter_occluded_boxes: true
+  samples_per_shard: 32             # Windows packed per .pt shard
+  shard_cache_size: 4               # LRU ring-cached .pt shards in LatentShardDataset
+
+vae:
+  model_id: "madebyollin/sdxl-vae-fp16-fix"  # 1x temporal, 8x spatial, 4-ch AutoencoderKL (or "stabilityai/sd-vae-ft-mse", "mock")
+  backend: "diffusers"                       # "diffusers" or "mock" (offline CPU unit tests)
+  latent_channels: 4
+  latent_height: 18
+  latent_width: 32
+  spatial_downsample: 8
+  temporal_downsample: 1
+  scaling_factor: 0.13025           # Read from vae.config.scaling_factor when diffusers VAE is loaded
+  dtype: "float16"
+  encode_batch_size: 64
+
+model:
+  arch: "FactDiT-57M"
+  latent_channels: 4
+  latent_height: 18
+  latent_width: 32
+  patch_size: 2                     # 18x32 -> 9x16 = 144 tokens per view-frame
+  plucker_channels: 6
+  num_buttons: 12
+  num_weapons: 44                   # Matches ActionSpaceConfig.num_weapon_classes (0..43)
+  hidden_dim: 384                   # head_dim = 64; 12 blocks w/ 4-sublayer AdaLN-Zero -> ~57.96M params
+  depth: 12
+  num_heads: 6
+  mlp_ratio: 4.0
+  dropout: 0.0
+  pos_scale: 2500.0
+  hp_scale: 100.0
+  diffusion_forcing:
+    prediction_type: "v_prediction"
+    noise_schedule: "cosine"
+    independent_view_noise: true
+    context_noise_level: 0.0
+  telemetry_head:
+    enabled: true
+    num_players: 10
+    pos_dim: 3
+    hidden_dim: 384
+    loss_weight: 0.1
+  recon_aux:
+    enabled: false
+    depth_loss_weight: 0.05
+    mask_loss_weight: 0.05
+
+training:
+  stage: "smoke_recon"              # smoke_recon | stage3a | stage3b_synced | stage3b_unmatched
+  num_views: 1                      # 1 | 4 | 10
+  batch_size: 4
+  num_workers: 2
+  lr: 1.0e-4
+  weight_decay: 0.01
+  grad_clip: 1.0
+  precision: "bf16"
+  save_every_seconds: 900.0         # Atomic 15-min CheckpointManager saves
+  keep_last_checkpoints: 3
+  drive_mirror_root: "/content/drive/MyDrive/cs2rl/stage3"
+  stages:
+    smoke_recon:
+      release: "recon"
+      maps: ["de_dust2"]
+      num_views: 4
+      window_frames: 32
+      eval_window_frames: 128
+      min_stratified_rounds: 4
+      batch_size: 1
+      max_steps: 40
+      unmatched_round: false
+      recon_aux_enabled: true
+    stage3a:
+      release: "1k"
+      num_views: 1
+      expand_views: true
+      window_frames: 32
+      batch_size: 16
+      epochs: 15
+      unmatched_round: false
+      covisible_oversample_ratio: 0.0
+      recon_aux_enabled: false
+    stage3b_synced:
+      release: "1k"
+      num_views: 4
+      window_frames: 32
+      batch_size: 4
+      epochs: 10
+      unmatched_round: false
+      covisible_oversample_ratio: 0.5
+      seeds: [0, 1, 2]
+      recon_aux_enabled: false
+    stage3b_unmatched:
+      release: "1k"
+      num_views: 4
+      window_frames: 32
+      batch_size: 4
+      epochs: 10
+      unmatched_round: true
+      covisible_oversample_ratio: 0.5
+      seeds: [0, 1, 2]
+      recon_aux_enabled: false
+
+eval:
+  flow_model: "raft_small"          # torchvision.models.optical_flow.raft_small
+  exclude_dead_frames: true
+  exclude_scope_transitions: true
+  scope_fx_delta_threshold: 0.1
+  scope_transition_dilation: 1
+  stage3a_target_epe_reduction: 0.142
+  rollout_context_frames: 8         # 1 s context @ 8 Hz
+  rollout_horizons_frames: [40, 80, 120]  # 5 s, 10 s, 15 s @ 8 Hz
+  num_denoise_steps: 16
+  reprojection_iou_min_views: 2
+  stat_test: "paired_t"
