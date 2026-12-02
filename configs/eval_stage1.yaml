@@ -1,0 +1,109 @@
+# Stage 1 Offline Evaluation Configuration (Locked Before Touching `test`)
+release: "1k"
+parquet_only: true
+sample_hz: 16
+tick_stride: 4
+demo_tick_rate: 64
+
+splits:
+  dev: val
+  test: test
+
+progress:
+  formula: "clamp((t - round_freeze_end) / max(1, round_end - round_freeze_end), 0.0, 1.0)"
+  buckets:
+    # Half-open/closed interval boundaries:
+    # overall: [0.0, 1.0]
+    # le_0_5: [0.0, 0.5]
+    # le_0_25: [0.0, 0.25]
+    # mid_0_25_to_0_5: (0.25, 0.5]
+    # gt_0_5: (0.5, 1.0]
+    overall: [0.0, 1.0]
+    le_0_5: [0.0, 0.5]
+    le_0_25: [0.0, 0.25]
+    mid_0_25_to_0_5: [0.25, 0.5]
+    gt_0_5: [0.5, 1.0]
+
+pre_event_boundary:
+  action_window: "[t, t + 4)"
+  mode: strict_before_end
+  rule: "t + 4 <= event_tick"
+  tick_stride: 4
+  pre_event_window_sec: 0.5
+  pre_event_window_ticks: 32
+
+whiff:
+  whiff_hit_window_ticks: 8
+  firearm_only: true
+  hit_events:
+    - player_hurt
+    - player_death
+  exclude_hit_kill_from_whiff: true
+  deduplicate_ticks: true
+
+slices:
+  active_duel:
+    condition: "(visible | line_of_sight) & ~smoke_possible & player_alive"
+    target_dir_min_offset: 0.02
+    fire_threshold: 0.5
+  damage_kill_initiation:
+    events:
+      - player_hurt
+      - player_death
+    role: attacker
+    pre_event_window_ticks: 32
+    boundary_rule: "t + 4 <= event_tick"
+    fire_threshold: 0.5
+    default_fx: 0.75
+    default_fy: 1.3333334
+    scoped_fx: 2.0606
+    scoped_fy: 3.6633
+  objective:
+    plant_event: bomb_planted
+    plant_window_sec: 3.5
+    plant_window_ticks: 224
+    plant_buttons:
+      - fire
+      - use
+    defuse_event: bomb_defused
+    defuse_window_sec: 5.0
+    defuse_window_ticks: 320
+    defuse_buttons:
+      - use
+    boundary_rule: "t + 4 <= event_tick"
+    button_threshold: 0.5
+  navigation:
+    exclude_active_duel: true
+    exclude_damage_kill_initiation: true
+    exclude_objective: true
+    wasd_buttons:
+      - forward
+      - back
+      - left
+      - right
+    modifier_buttons:
+      - jump
+      - duck
+      - walk
+    button_threshold: 0.5
+
+critic_eval:
+  label: ct_win
+  v_perspective: ct
+  mask_dead_players: true
+  heuristic_formula: "alive_diff + 0.005 * hp_diff - 1.5 * bomb_planted"
+  advantage_use_target: true
+  advantage_window_ticks: 32
+
+bootstrap:
+  cluster_unit: round
+  n_bootstrap: 2000
+  seed: 42
+  ci_level: 0.95
+  alternative: greater
+
+mps:
+  high_watermark_ratio: 0.25
+  low_watermark_ratio: 0.15
+  dtype: float32
+  eval_batch_size: 2048

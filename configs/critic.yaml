@@ -1,0 +1,106 @@
+# Stage 1 Privileged 10-Player SetIQLCritic Configuration (16 Hz Parquet-Only)
+data:
+  repo_id: ArnieRamesh/CounterStrike-Dataset
+  release: "1k"
+  cache_dir: .cache/cs2
+  traj_cache_dir: .cache/cs2/stage1_traj
+  norm_stats_path: runs/stage1/norm_stats.json
+  parquet_only: true
+  tables:
+    - actions
+    - states
+    - events
+    - visibility
+  sample_hz: 16
+  tick_stride: 4
+  live_ticks_only: true
+  require_10_players: true
+  include_visibility: false
+  splits:
+    train: train
+    val: val
+    test: test
+
+rewards:
+  ego_damage: 0.005
+  ego_damage_taken: -0.0025
+  team_damage: 0.001
+  team_damage_taken: -0.0005
+  ego_kill: 1.0
+  ego_assist: 0.3
+  ego_death: -1.0
+  team_kill: 0.25
+  team_death: -0.25
+  ego_plant: 0.75
+  team_plant: 0.25
+  opp_plant: -0.25
+  ego_defuse: 1.0
+  team_defuse: 0.35
+  opp_defuse: -0.35
+  round_win: 1.5
+  round_loss: -1.5
+  step_penalty: 0.0
+
+normalization:
+  fit_split: train
+  clip_value: 10.0
+  min_std: 1.0e-4
+
+model:
+  player_dim: 42
+  global_dim: 27
+  action_dim: 16
+  hidden_dim: 256
+  num_heads: 4
+  num_set_layers: 2
+  attn_dropout: 0.0
+  mlp_dropout: 0.1
+  action_emb_dim: 128
+  pitch_bins: 65
+  yaw_bins: 65
+  num_buttons: 12
+  num_weapon_classes: 44
+
+iql:
+  tau: 0.70
+  tau_ego: 0.50
+  n_step: 8
+  gamma: 0.995
+  polyak_tau: 0.02
+  advantage_beta: 3.0
+  max_advantage_weight: 20.0
+  grad_clip_norm: 1.0
+  v_team_loss_weight: 1.0
+  v_team_bce_weight: 0.15
+  v_team_label_smoothing: 0.10
+  v_team_td_weight: 0.85
+  v_team_detach_logit_repr: true
+  team_return_loss_weight: 1.0
+  v_ego_loss_weight: 2.0
+  ood_action_reg: 0.25
+
+train:
+  seed: 42
+  epochs: 20
+  max_steps: 24000
+  batch_size: 4096
+  num_workers: 0
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  v_net_weight_decay: 1.0e-2
+  lr_schedule: constant
+  warmup_steps: 500
+  eval_every_epochs: 1
+  eval_every_steps: 4000
+  early_stop_patience: 4
+  save_every_seconds: 900.0
+  keep_last: 6
+  run_dir: runs/stage1/critic
+  best_metric_name: val_auc_le_0_5
+  best_mode: max
+
+mps:
+  high_watermark_ratio: 0.25
+  low_watermark_ratio: 0.15
+  dtype: float32
+  log_memory_every_steps: 100

@@ -69,6 +69,7 @@ class CounterStrikeHub:
         cache_dir: str | Path = ".cache/cs2",
         max_shard_cache_gb: float = 24.0,
         token: str | None = None,
+        revision: str | None = None,
     ):
         if release not in ("recon", "1k", "10k", "25k"):
             raise ValueError(f"Unsupported release: {release!r}")
@@ -77,6 +78,7 @@ class CounterStrikeHub:
         self.cache_dir = Path(cache_dir).resolve()
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.token = token or os.environ.get("HF_TOKEN")
+        self.revision = revision
         self.shard_cache = BoundedShardCache(
             self.cache_dir / "shards",
             max_bytes=int(max_shard_cache_gb * (1024**3)),
@@ -90,9 +92,16 @@ class CounterStrikeHub:
         self._tar_index_mem: dict[str, dict[str, tuple[int, int]]] = {}
         self._sample_to_shard: dict[str, tuple[pd.Series, Path]] = {}
 
-    def download(self, filename: str, *, local_dir: Path | None = None) -> Path:
+    def download(
+        self,
+        filename: str,
+        *,
+        local_dir: Path | None = None,
+        revision: str | None = None,
+    ) -> Path:
         """Download one file from the HF dataset repo into the local cache."""
         target_dir = local_dir or self.cache_dir
+        eff_rev = revision if revision is not None else self.revision
         path = Path(
             hf_hub_download(
                 repo_id=self.repo_id,
@@ -100,6 +109,7 @@ class CounterStrikeHub:
                 repo_type="dataset",
                 local_dir=str(target_dir),
                 token=self.token,
+                revision=eff_rev,
             )
         )
         if filename.endswith(".tar"):
@@ -180,8 +190,13 @@ class CounterStrikeHub:
             return f"labels/map={map_name}/match={match_id}/{table}.parquet"
         raise ValueError(f"Unknown table: {table!r}")
 
-    def download_table(self, match_id: str, table: str) -> Path:
-        return self.download(self.label_relpath(match_id, table))
+    def download_table(
+        self,
+        match_id: str,
+        table: str,
+        revision: str | None = None,
+    ) -> Path:
+        return self.download(self.label_relpath(match_id, table), revision=revision)
 
     def tar_member_index(self, tar_path: Path) -> dict[str, tuple[int, int]]:
         """Return `{member_name: (offset_data, size)}` for O(1) reads, cached on disk."""

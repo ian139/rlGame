@@ -179,6 +179,7 @@ class CheckpointManager:
         scaler: Any | None = None,
         metrics: dict[str, float] | None = None,
         config: dict[str, Any] | None = None,
+        extra: dict[str, Any] | None = None,
         block_mirror: bool = False,
     ) -> Path:
         # Ensure previous async copy finishes before overwriting `latest.pt` / `best.pt`.
@@ -205,6 +206,10 @@ class CheckpointManager:
             "scaler": scaler.state_dict() if scaler is not None else None,
             "rng_state": capture_rng_state(),
         }
+        if extra:
+            for k, v in extra.items():
+                if k not in payload:
+                    payload[k] = v
 
         step_path = self.run_dir / f"step_{global_step:08d}.pt"
         latest_path = self.run_dir / "latest.pt"
