@@ -130,6 +130,9 @@ class EngineConfig:
     rollout_context_noise: float = 0.05
     decode_rgb: bool = True
     max_latent_norm: float = 50.0
+    use_kv_cache: bool = True
+    use_bf16: bool = False
+    compile_model: bool = False
 
     def __post_init__(self) -> None:
         backend = str(self.backend).strip().lower()
@@ -182,6 +185,9 @@ class EngineConfig:
         object.__setattr__(self, "max_latent_norm", float(self.max_latent_norm))
         if self.max_latent_norm <= 0.0:
             raise ValueError(f"engine.max_latent_norm must be > 0, got {self.max_latent_norm}")
+        object.__setattr__(self, "use_kv_cache", bool(self.use_kv_cache))
+        object.__setattr__(self, "use_bf16", bool(self.use_bf16))
+        object.__setattr__(self, "compile_model", bool(self.compile_model))
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EngineConfig:

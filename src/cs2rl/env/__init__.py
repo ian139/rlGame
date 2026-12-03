@@ -23,6 +23,8 @@ from cs2rl.env.dreamed_env import (
     load_bot_from_spec,
 )
 from cs2rl.env.engine import (
+    CachedFactDiTWrapper,
+    CausalTemporalKVCache,
     EngineStepResult,
     FactDiTWorldEngine,
     MockWorldEngine,
@@ -30,11 +32,30 @@ from cs2rl.env.engine import (
     resolve_context_view_order_and_slots,
     resolve_player_team_mask,
 )
+from cs2rl.env.replay_export import (
+    DreamedEpisodeRecorder,
+    RecordedStep,
+    build_dreamed_replay_payload,
+    record_and_export_episode,
+    sanitize_json,
+)
 from cs2rl.env.reward import (
     REWARD_TERM_NAMES,
     RewardComputer,
     build_stage1_critic_inputs,
     zero_reward_terms,
+)
+from cs2rl.env.server import (
+    EnvSessionManager,
+    EnvWorkerConfig,
+    EnvWorkerHTTPServer,
+    SessionCapacityError,
+    SessionEndedError,
+    SessionNotFoundError,
+    SessionValidationError,
+    create_env_server,
+    serialize_info,
+    serialize_observation,
 )
 from cs2rl.env.spaces import (
     Box,
@@ -48,6 +69,11 @@ from cs2rl.env.spaces import (
     discrete_to_continuous_action,
     make_noop_action,
     normalize_to_continuous_action,
+)
+from cs2rl.env.vec_env import (
+    VectorizedDreamedCS2Env,
+    build_batched_action_space,
+    build_batched_observation_space,
 )
 
 __all__ = [
@@ -66,12 +92,16 @@ __all__ = [
     "Dict",
     "build_observation_space",
     "build_action_space",
+    "build_batched_observation_space",
+    "build_batched_action_space",
     "discrete_to_continuous_action",
     "continuous_to_discrete_action",
     "normalize_to_continuous_action",
     "make_noop_action",
     "EngineStepResult",
     "WorldEngine",
+    "CausalTemporalKVCache",
+    "CachedFactDiTWrapper",
     "MockWorldEngine",
     "FactDiTWorldEngine",
     "resolve_context_view_order_and_slots",
@@ -86,6 +116,22 @@ __all__ = [
     "ReplayBot",
     "Stage2PolicyBot",
     "DreamedCS2Env",
+    "VectorizedDreamedCS2Env",
     "evaluate_bot",
     "load_bot_from_spec",
+    "RecordedStep",
+    "DreamedEpisodeRecorder",
+    "build_dreamed_replay_payload",
+    "record_and_export_episode",
+    "sanitize_json",
+    "EnvWorkerConfig",
+    "EnvSessionManager",
+    "EnvWorkerHTTPServer",
+    "SessionCapacityError",
+    "SessionEndedError",
+    "SessionNotFoundError",
+    "SessionValidationError",
+    "create_env_server",
+    "serialize_info",
+    "serialize_observation",
 ]

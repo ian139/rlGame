@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import importlib
 import importlib.util
 import inspect
@@ -20,7 +21,7 @@ import torch.nn.functional as F
 
 from cs2rl.data.parquet_trajectory import NormStats
 from cs2rl.data.world_dataset import load_world_latent_shard
-from cs2rl.env.config import DEFAULT_SANDBOX_MAPS, DreamedEnvConfig
+from cs2rl.env.config import DEFAULT_SANDBOX_MAPS, MAX_EPISODE_STEPS_LIMIT, DreamedEnvConfig
 from cs2rl.env.engine import (
     EngineStepResult,
     FactDiTWorldEngine,
@@ -546,6 +547,25 @@ class DreamedCS2Env:
             return ()
         return tuple(m for m in self.config.scenario.maps if m in present)
 
+    def set_max_episode_steps(self, steps: int) -> int:
+        """Update `max_episode_steps` dynamically for horizon curriculum (`1..160` @ 8 Hz)."""
+        new_steps = int(steps)
+        if not (1 <= new_steps <= MAX_EPISODE_STEPS_LIMIT):
+            raise ValueError(
+                f"max_episode_steps must be in [1, {MAX_EPISODE_STEPS_LIMIT}], got {steps}"
+            )
+        self.config = dataclasses.replace(
+            self.config,
+            scenario=dataclasses.replace(self.config.scenario, max_episode_steps=new_steps),
+        )
+        self.observation_space = build_observation_space(
+            self.config.observation,
+            num_players=10,
+            max_steps=MAX_EPISODE_STEPS_LIMIT,
+            maps=self.config.scenario.maps,
+        )
+        return new_steps
+
     def _init_opponent_controllers(
         self,
         opponent_policy: BotPolicy | VisualActionPolicy | None,
@@ -900,7 +920,7 @@ class DreamedCS2Env:
                 "player_hp": np.asarray(tel["player_hp"], dtype=np.float32).copy(),
                 "bomb_planted": bool(tel["bomb_planted"]),
                 "bomb_coords": np.asarray(tel["bomb_coords"], dtype=np.float32).copy(),
-                "step": int(self._step_count),
+                "step": int(np.clip(self._step_count, 0, MAX_EPISODE_STEPS_LIMIT)),
                 "ego_slot": int(self._active_ego_slot),
                 "map_name": str(self._current_map),
             }
@@ -1043,6 +1063,8 @@ class DreamedCS2Env:
         else:
             self._active_ego_team = self.config.scenario.ego_team
 
+        self._last_step_result = None
+        self._last_finite_step_result = None
         safe_init_res = self._sanitize_step_result(step_res)
         self._last_step_result = step_res
         self._last_finite_step_result = safe_init_res
