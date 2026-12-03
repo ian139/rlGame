@@ -193,7 +193,7 @@ def test_world_model_yaml_config_and_clean_exports():
     assert "diffusers" in req_text
     assert "scipy" in req_text
     assert not hasattr(data_pkg, "LatentShardDataset")
-    assert not (REPO_ROOT / "src" / "cs2rl" / "eval" / "__init__.py").exists()
+    assert (REPO_ROOT / "src" / "cs2rl" / "eval" / "__init__.py").exists()
 
 
 @pytest.mark.parametrize("num_views", [1, 4])
@@ -3732,7 +3732,7 @@ def _render_projected_player_view(
 
 
 def test_eval_namespace_and_device_guardrails() -> None:
-    assert not (REPO_ROOT / "src" / "cs2rl" / "eval" / "__init__.py").exists()
+    assert (REPO_ROOT / "src" / "cs2rl" / "eval" / "__init__.py").exists()
 
     # Static check: offline_world.py must never import or call pick_device.
     src_text = (REPO_ROOT / "src" / "cs2rl" / "eval" / "offline_world.py").read_text(encoding="utf-8")

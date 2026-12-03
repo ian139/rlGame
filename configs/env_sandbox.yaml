@@ -1,0 +1,46 @@
+scenario:
+  maps: [de_dust2, de_mirage, de_inferno, de_nuke, de_ancient, de_anubis, de_overpass, de_vertigo]
+  ego_slot: 0
+  ego_team: "CT"
+  num_views: 1                  # 1 for fast single-POV RL; 4 for synced multi-POV
+  context_frames: 8             # 1.0 s clean context @ 8 Hz
+  max_episode_steps: 160        # Up to 20.0 s rollout cap @ 8 Hz (40/80/120/160 curriculum)
+  step_hz: 8
+  shards_dir: null              # Directory of Stage 3 .pt latent shards
+
+engine:
+  backend: "factdit"            # "mock" | "factdit"
+  world_checkpoint: null        # Path to Stage 3b FactDiTWorldModel checkpoint
+  world_config: "configs/world_model.yaml"
+  vae_backend: "diffusers"      # "mock" | "diffusers"
+  vae_model_id: "madebyollin/sdxl-vae-fp16-fix"
+  device: "cuda"
+  num_denoise_steps: 8          # Tune 4-16 for throughput vs fidelity
+  causal_window: 32
+  anchor_frames: 2              # Pin initial GT context frames while sliding the rest
+  rollout_context_noise: 0.05   # Small Diffusion Forcing noise on history frames to curb drift
+  decode_rgb: true
+  max_latent_norm: 50.0
+
+observation:
+  mode: "rgb+telemetry"         # "rgb" | "latent" | "rgb+telemetry"
+  image_height: 144
+  image_width: 256
+
+action:
+  mode: "discrete"              # "discrete" | "continuous"
+  opponent_controller: "policy" # "noop" | "random" | "replay" | "policy"
+  opponent_checkpoint: null     # Stage 2 VisualActionPolicy checkpoint when num_views > 1
+  opponent_config: null
+
+reward:
+  damage_dealt_weight: 0.01
+  damage_taken_weight: -0.01
+  kill_reward: 1.0
+  death_penalty: -1.0
+  bomb_plant_reward: 0.5
+  survival_step_reward: 0.002
+  critic_shaping_weight: 0.0
+  critic_gamma: 0.994
+  critic_checkpoint: null       # Optional Stage 1 SetIQLCritic checkpoint
+  critic_norm_stats: null       # Optional Stage 1 train-fitted norm_stats.json
