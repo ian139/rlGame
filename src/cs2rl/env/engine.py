@@ -1119,6 +1119,14 @@ class MockWorldEngine:
             np.clip(slot_state.hp, 0.0, 100.0),
             0.0,
         ).astype(np.float32)
+        if "pitch" in ctx:
+            arr_pitch = _to_numpy_float32(ctx["pitch"])
+            last_pitch = arr_pitch[-1] if arr_pitch.ndim >= 2 else arr_pitch.reshape(10)
+            slot_state.pitch = np.clip(last_pitch, -89.0, 89.0).astype(np.float32)
+        if "yaw" in ctx:
+            arr_yaw = _to_numpy_float32(ctx["yaw"])
+            last_yaw = arr_yaw[-1] if arr_yaw.ndim >= 2 else arr_yaw.reshape(10)
+            slot_state.yaw = (((last_yaw + 180.0) % 360.0) - 180.0).astype(np.float32)
 
         if "bomb_planted" in ctx:
             bp = _to_numpy_bool(ctx["bomb_planted"])
@@ -1450,6 +1458,19 @@ class _FactDiTSlotState:
     view_eye: np.ndarray
     view_scoped: np.ndarray
     last_telemetry: dict[str, Any]
+
+
+def _factdit_player_angles(
+    slot_st: _FactDiTSlotState, num_players: int = 10
+) -> dict[str, np.ndarray]:
+    """Per-player `(num_players,)` pitch/yaw in degrees from each view's camera (0 if unviewed)."""
+    pitch = np.zeros(num_players, dtype=np.float32)
+    yaw = np.zeros(num_players, dtype=np.float32)
+    for v_i, p_slot in enumerate(slot_st.view_player_slots):
+        if 0 <= int(p_slot) < num_players:
+            pitch[int(p_slot)] = slot_st.view_pitch[v_i]
+            yaw[int(p_slot)] = slot_st.view_yaw[v_i]
+    return {"pitch": pitch, "yaw": yaw}
 
 
 class FactDiTWorldEngine:
@@ -2170,6 +2191,7 @@ class FactDiTWorldEngine:
                         "view_player_slots": list(slot_st.view_player_slots),
                         "src_view_order": list(slot_st.src_view_order),
                         "per_view_latent_rms": per_view_rms,
+                        **_factdit_player_angles(slot_st),
                     },
                 )
             )
@@ -2612,6 +2634,7 @@ class FactDiTWorldEngine:
                         "ego_slot": int(slot_st.view_player_slots[0]),
                         "view_player_slots": list(slot_st.view_player_slots),
                         "per_view_latent_rms": per_view_rms,
+                        **_factdit_player_angles(slot_st),
                     },
                 )
             )

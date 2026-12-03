@@ -1,8 +1,8 @@
 """Self-contained HTML/CSS/JS frontend for the Stage 1.5 Interactive Replay & Telemetry Inspector.
 
 Frontend state is organized around pluggable `OverlayRenderers` and `RolloutControllers`
-registries on `window.CS2Sandbox` so Stage 2 (POV video + crosshair/boxes/buttons) and
-Stage 3c ("Take Over / Branch Here" neural rollouts) attach without rewriting the UI.
+registries on `window.CS2Sandbox`. The Stage 2b policy overlay and the dreamed-rollout
+branch playback ("Branch Here") both attach through them.
 """
 
 from __future__ import annotations
@@ -50,6 +50,8 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     --warn: #ffc23d;
     --cyan: #4fd6e0;
     --hurt: #ff8a3d;
+    --dream: #b98cff;
+    --dream-bg: rgba(185, 140, 255, 0.12);
     --xhair: #39ff14;
     --font-display: "Stratum2", "Saira Condensed", "Barlow Condensed", "Arial Narrow", sans-serif;
     --font-sans: "Stratum2", "Saira Semi Condensed", "Saira", system-ui, sans-serif;
@@ -246,6 +248,26 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
   .badge.t { background: var(--t-bg); border-color: rgba(232, 169, 60, 0.5); color: var(--t); }
   .badge.ok { background: rgba(79, 209, 122, 0.1); border-color: rgba(79, 209, 122, 0.45); color: var(--pos); }
   .badge.warn { background: rgba(255, 194, 61, 0.1); border-color: rgba(255, 194, 61, 0.45); color: var(--warn); }
+
+  /* Branch Here: controller + horizon pickers beside the button. */
+  .branch-ctl {
+    display: inline-flex;
+    align-items: stretch;
+    border: 1px solid var(--line-strong);
+  }
+  .branch-ctl select {
+    border: 0;
+    border-right: 1px solid var(--line);
+    background-color: transparent;
+    padding: 5px 22px 5px 8px;
+    background-position: right 7px center;
+  }
+  .branch-ctl select:last-child { border-right: 0; }
+  .branch-ctl select:disabled { opacity: 0.4; }
+  #branchBtn { white-space: nowrap; }
+  #branchBtn.primary { background: var(--dream); border-color: var(--dream); color: #0b0614; }
+  #branchBtn.primary:hover { background: #d0b4ff; border-color: #d0b4ff; }
+  #branchBtn.busy { opacity: 1; color: var(--dream); border-color: var(--dream); animation: blink 1.2s infinite; }
 
   /* Main content grid */
   .main-grid {
@@ -955,6 +977,57 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
   .marker-tick.plant { background: var(--warn); z-index: 4; width: 5px; }
   .marker-tick.defuse { background: var(--cyan); z-index: 4; width: 5px; }
   .marker-tick.explode { background: var(--neg); z-index: 4; width: 5px; box-shadow: 0 0 6px var(--neg); }
+  .marker-track .branch-span {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 0;
+    background: rgba(185, 140, 255, 0.24);
+    border-left: 2px solid var(--dream);
+    pointer-events: none;
+  }
+
+  /* Dream HUD over the top-left of the radar / 3D view while a branch is active. */
+  .dream-hud {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    z-index: 6;
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+    width: 236px;
+    padding: 8px 10px 9px;
+    background: rgba(5, 6, 8, 0.86);
+    border: 1px solid rgba(185, 140, 255, 0.55);
+    box-shadow: 0 0 18px rgba(185, 140, 255, 0.14);
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+  .dream-hud.on { display: flex; }
+  .dream-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .dream-badge {
+    font-family: var(--font-display);
+    font-size: 16px;
+    font-weight: 800;
+    letter-spacing: 0.16em;
+    color: var(--dream);
+    white-space: nowrap;
+  }
+  .dream-ctrl { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dream-mode { display: flex; gap: 0; }
+  .dream-mode .toggle-chip { flex: 1; padding: 3px 4px; }
+  .dream-mode .toggle-chip.on::before { background: var(--dream); box-shadow: 0 0 6px var(--dream); }
+  .dream-read { display: flex; justify-content: space-between; gap: 6px; color: var(--muted); }
+  .dream-read b { color: var(--text); font-weight: 500; }
+  .dream-read b.pos { color: var(--pos); }
+  .dream-read b.neg { color: var(--neg); }
+  .dream-read b.warn { color: var(--warn); }
+  .dream-spark { display: block; width: 100%; height: 34px; }
+  .dream-legend { display: flex; justify-content: space-between; color: var(--dim); font-size: 10px; }
+  .dream-legend .d { color: var(--dream); }
+  .dream-legend .r { color: var(--pos); }
+  .dream-exit { padding: 4px 8px; font-size: 11px; }
   #stepReadout { min-width: 170px; text-align: right; }
   .kbd-hint {
     display: flex;
@@ -1104,7 +1177,11 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     <div class="topbar-right">
       <span id="winnerBadge" class="badge">--</span>
       <span class="status-wrap"><span id="liveDot" class="live-dot" data-state="loading"></span><span id="providerStatus" class="status-text">Loading...</span></span>
-      <button id="branchBtn" disabled title="Needs a Stage 3c rollout model">Branch Here</button>
+      <span class="branch-ctl" id="branchCtl">
+        <select id="branchController" title="Controller that drives the selected player in the dream" aria-label="Branch controller" disabled></select>
+        <select id="branchHorizon" title="Dream length in engine steps at 8 Hz" aria-label="Branch horizon" disabled></select>
+      </span>
+      <button id="branchBtn" disabled title="No branching rollout provider is available">Branch Here</button>
     </div>
   </header>
 
@@ -1181,6 +1258,18 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
             </div>
             <div class="xhair-scope"></div>
             <div id="povBotXhair"></div>
+          </div>
+          <div id="dreamHud" class="dream-hud" aria-live="polite">
+            <div class="dream-head"><span id="dreamBadge" class="dream-badge">DREAM</span><span id="dreamCtrl" class="dream-ctrl"></span></div>
+            <div class="dream-mode" role="group" aria-label="Branch view">
+              <button type="button" class="toggle-chip" data-bmode="replay" title="Show the original human replay">Replay</button>
+              <button type="button" class="toggle-chip" data-bmode="dream" title="Show only the dreamed continuation">Dream</button>
+              <button type="button" class="toggle-chip" data-bmode="both" title="Replay players plus dreamed ghosts">Both</button>
+            </div>
+            <div class="dream-read"><span>k <b id="dreamK">--</b></span><span>reward <b id="dreamReward">--</b></span><span>drift <b id="dreamDrift">--</b></span></div>
+            <canvas id="dreamSpark" class="dream-spark"></canvas>
+            <div class="dream-legend"><span class="d">&#9644; drift</span><span class="r">&#9644; cum. reward</span><span id="dreamSecs"></span></div>
+            <button type="button" id="branchExit" class="dream-exit" title="Clear the branch and return to the replay">Exit branch</button>
           </div>
           <div id="eventFeed" class="killfeed"></div>
           <div id="radarZoomCtl" class="zoom-ctl" title="Scroll or pinch to zoom, drag to pan, double-click to reset">
@@ -1288,7 +1377,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
 (() => {
   const CLOCK_MODE_KEY = "cs2rl.clockMode";
 
-  // Pluggable sandbox state and provider registries (Stage 2 & Stage 3c attach here).
+  // Pluggable sandbox state and provider registries (policy overlays and rollout controllers).
   const Sandbox = {
     state: {
       capabilities: null,
@@ -1298,6 +1387,9 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       replay: null,
       overlays: {},
       rollout: null,
+      // Active dreamed branch (the /api/rollout/branch "ready" payload) and how to show it.
+      branch: null,
+      branchMode: "dream",
       step: 0,
       playing: false,
       speed: 1.0,
@@ -1337,12 +1429,17 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     neg: cssVar("--neg"),
     warn: cssVar("--warn"),
     cyan: cssVar("--cyan"),
+    dream: cssVar("--dream"),
     mono: cssVar("--font-mono"),
   };
   Sandbox.theme = THEME;
   function rgba(hex, a) {
     const n = parseInt(hex.slice(1), 16);
     return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+  }
+  function hexToRgb(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
   }
   const monoFont = (px, weight = 400) => `${weight} ${px}px ${THEME.mono}`;
 
@@ -1401,6 +1498,17 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     botReadout: $("botReadout"),
     botChip: $("botChip"),
     toast: $("toast"),
+    branchController: $("branchController"),
+    branchHorizon: $("branchHorizon"),
+    dreamHud: $("dreamHud"),
+    dreamBadge: $("dreamBadge"),
+    dreamCtrl: $("dreamCtrl"),
+    dreamK: $("dreamK"),
+    dreamReward: $("dreamReward"),
+    dreamDrift: $("dreamDrift"),
+    dreamSpark: $("dreamSpark"),
+    dreamSecs: $("dreamSecs"),
+    branchExit: $("branchExit"),
   };
 
   let toastTimer = null;
@@ -1443,29 +1551,372 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     }
   }
 
-  // Register default Stage 3c placeholder controller.
-  Sandbox.registerRolloutController("recorded_replay", {
+  // --- Branch Here: dreamed rollouts from the world engine ---
+  const BRANCH_TIMEOUT_MS = 150000;
+  const CONTROLLER_LABELS = { stage2_bot: "Stage 2 Bot", random: "Random", noop: "Noop" };
+  const controllerLabel = (c) => CONTROLLER_LABELS[c] || c;
+  let branchProvider = null;
+  let branchBusy = false;
+
+  function setupBranchProvider(caps) {
+    branchProvider = (caps.rollout_providers || []).find((p) => p.supports_branching) || null;
+    const ctrls = (branchProvider && branchProvider.controllers) || [];
+    els.branchController.innerHTML = ctrls.map((c) => `<option value="${c}">${controllerLabel(c)}</option>`).join("");
+    if (branchProvider && ctrls.includes(branchProvider.default_controller)) {
+      els.branchController.value = branchProvider.default_controller;
+    }
+    const hz = (branchProvider && branchProvider.step_hz) || 8;
+    const hor = (branchProvider && branchProvider.horizon) || { min: 8, max: 160, default: 80 };
+    const opts = new Set();
+    for (let s = hor.min; s <= hor.max; s += 8) opts.add(s);
+    opts.add(hor.max);
+    opts.add(hor.default);
+    els.branchHorizon.innerHTML = [...opts].sort((a, b) => a - b)
+      .map((s) => `<option value="${s}">${s} steps \u00b7 ${(s / hz).toFixed(1)}s</option>`).join("");
+    els.branchHorizon.value = String(hor.default);
+    syncBranchControls();
+  }
+
+  function syncBranchControls() {
+    const btn = els.branchBtn;
+    const pid = Sandbox.state.selectedPlayerId;
+    const ctrls = (branchProvider && branchProvider.controllers) || [];
+    els.branchController.disabled = !ctrls.length || branchBusy;
+    els.branchHorizon.disabled = !branchProvider || branchBusy;
+    btn.classList.toggle("busy", branchBusy);
+    if (branchBusy) {
+      btn.disabled = true;
+      btn.classList.remove("primary");
+      btn.textContent = "Dreaming\u2026";
+      btn.title = "The world engine is dreaming this branch";
+      return;
+    }
+    let why = null;
+    if (!branchProvider) why = "No branching rollout provider is available";
+    else if (!ctrls.length) why = "No controller can run right now";
+    else if (!Sandbox.state.replay) why = "Load a round first";
+    else if (pid === null || pid === undefined) why = "Select a player to take over (click one on the radar or roster)";
+    btn.disabled = Boolean(why);
+    btn.classList.toggle("primary", !why);
+    btn.textContent = "Branch Here";
+    btn.title = why || `Dream from step ${Sandbox.state.step} with #${pid} driven by ${controllerLabel(els.branchController.value)}`;
+  }
+
+  function setBranch(data) {
+    // Precompute the cumulative reward so the sparkline and readout stay cheap per frame.
+    let cum = 0;
+    data.cumReward = data.frames.map((f) => (cum += Number(f.reward) || 0));
+    data.maxDrift = Math.max(1, ...data.frames.map((f) => (Number.isFinite(f.drift) ? f.drift : 1)));
+    Sandbox.state.branch = data;
+    Sandbox.state.overlays[BRANCH_ID] = data;
+    Sandbox.state.branchMode = "dream";
+    renderEventListAndMarkers();
+    setStep(data.start_step);
+  }
+
+  function clearBranch() {
+    if (!Sandbox.state.branch) return;
+    Sandbox.state.branch = null;
+    delete Sandbox.state.overlays[BRANCH_ID];
+    renderEventListAndMarkers();
+    renderAll();
+  }
+
+  // The single choke point both the radar and the 3D view use to draw a branch. Returns null
+  // when the replay should show as-is (no branch, Replay mode, or before the branch point).
+  // Replay step s maps to dream frame k = floor((s - start_step) / replay_step_stride).
+  function branchView(step, frac = 0) {
+    const b = Sandbox.state.branch;
+    const rep = Sandbox.state.replay;
+    if (!b || !rep || Sandbox.state.branchMode === "replay" || step < b.start_step) return null;
+    const n = b.frames.length;
+    const stride = b.replay_step_stride || 2;
+    const pos = Math.max(0, Math.min(n - 1, (step + (frac || 0) - b.start_step) / stride));
+    const k = Math.floor(pos);
+    const sub = k < n - 1 ? pos - k : 0;
+    const cur = b.frames[k];
+    const next = sub > 0 ? new Map(b.frames[k + 1].players.map((p) => [p.player_id, p])) : null;
+    const lerpYaw = (a, c, t) => a + ((((c - a + 540) % 360) - 180) * t);
+    const players = cur.players.map((a) => {
+      const c = next && next.get(a.player_id);
+      const t = c && a.alive && c.alive ? sub : 0;
+      return {
+        id: a.player_id,
+        team: a.team,
+        x: t ? a.x + (c.x - a.x) * t : a.x,
+        y: t ? a.y + (c.y - a.y) * t : a.y,
+        z: t ? a.z + (c.z - a.z) * t : a.z,
+        yaw: t ? lerpYaw(a.yaw, c.yaw, t) : a.yaw,
+        pitch: t ? a.pitch + (c.pitch - a.pitch) * t : a.pitch,
+        hp: Math.max(0, Math.round(a.hp)),
+        alive: Boolean(a.alive),
+        controlled: Boolean(a.controlled),
+        dream: true,
+        weapon: "",
+      };
+    });
+    const bm = cur.bomb || {};
+    const bomb = bm.planted
+      ? { x: bm.x, y: bm.y, z: bm.z, planted: true, carrier_id: null, site: "C4" }
+      : { x: null, y: null, z: null, planted: false, carrier_id: null };
+    const trail = (pid, len = 12) => {
+      const pts = [];
+      for (let i = Math.max(0, k - len); i <= k; i++) {
+        const p = b.frames[i].players.find((q) => q.player_id === pid);
+        if (p && p.alive) pts.push([p.x, p.y, p.z]);
+      }
+      const head = players.find((q) => q.id === pid);
+      if (head && head.alive) pts.push([head.x, head.y, head.z]);
+      return pts;
+    };
+    return {
+      mode: Sandbox.state.branchMode,
+      k,
+      branch: b,
+      frame: cur,
+      players,
+      bomb,
+      trail,
+      asFrame: { ...rep.frames[step], players, los_links: [], bomb },
+    };
+  }
+  Sandbox.branchView = branchView;
+
+  const BRANCH_ID = "dreamed_rollout";
+  Sandbox.registerRolloutController(BRANCH_ID, {
     async triggerBranch() {
       const rep = Sandbox.state.replay;
-      if (!rep) return;
+      const pid = Sandbox.state.selectedPlayerId;
+      if (!rep || !branchProvider || branchBusy) return;
+      if (pid === null || pid === undefined) {
+        showToast("Select a player to take over first (click one on the radar or roster)");
+        return;
+      }
+      const seq = loadSeq;
+      setPlaying(false);
+      branchBusy = true;
+      syncBranchControls();
       try {
         const res = await fetch("/api/rollout/branch", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          signal: AbortSignal.timeout(BRANCH_TIMEOUT_MS),
           body: JSON.stringify({
             match_id: rep.match_id,
             round_idx: rep.round_idx,
             step: Sandbox.state.step,
-            player_id: Sandbox.state.selectedPlayerId,
-            controller: "replay",
+            player_id: pid,
+            controller: els.branchController.value,
+            horizon_steps: Number(els.branchHorizon.value),
+            provider_id: branchProvider.provider_id,
           }),
         });
         const data = await res.json();
-        showToast(data.message || `Rollout response: ${data.status}`);
+        // The round changed while the engine was dreaming: drop the stale result.
+        if (seq !== loadSeq) return;
+        if (!res.ok) throw new Error(data.error || data.message || `HTTP ${res.status}`);
+        const hasFrames = Array.isArray(data.frames) && data.frames.length > 0;
+        if (data.status === "ready" && hasFrames) {
+          setBranch(data);
+          const took = data.summary && Number.isFinite(data.summary.seconds) ? ` \u00b7 computed in ${data.summary.seconds.toFixed(1)}s` : "";
+          showToast(`Dream ready: ${data.n_steps} frames \u00b7 ${((data.n_steps - 1) / (data.step_hz || 8)).toFixed(1)}s${took}`);
+        } else if (data.status === "error" && hasFrames) {
+          // A failed rollout (timeout / non-finite latents) still plays back the frames it produced.
+          setBranch(data);
+          showToast(`Dream stopped early (${data.frames.length} frames): ${data.message || "error"}`, 7000);
+        } else {
+          showToast(data.message || `Branch ${data.status}`, 7000);
+        }
       } catch (err) {
-        showToast(`Branch request failed: ${err.message}`);
+        const msg = err.name === "TimeoutError" ? `timed out after ${BRANCH_TIMEOUT_MS / 1000}s` : err.message;
+        showToast(`Branch failed: ${msg}`, 7000);
+      } finally {
+        branchBusy = false;
+        syncBranchControls();
       }
+    },
+  });
+
+  // Dream HUD: badge, controller, per-frame reward / drift readout and a sparkline.
+  function updateDreamHud() {
+    const b = Sandbox.state.branch;
+    els.dreamHud.classList.toggle("on", Boolean(b));
+    if (!b) return;
+    const backend = String(b.backend || (b.summary && b.summary.backend) || "").toUpperCase();
+    els.dreamBadge.textContent = `DREAM \u00b7 ${backend}`;
+    els.dreamCtrl.textContent = `${controllerLabel(b.controller)} \u00b7 #${b.player_id}`;
+    els.dreamCtrl.title = b.message || "";
+    for (const btn of els.dreamHud.querySelectorAll("[data-bmode]")) {
+      btn.classList.toggle("on", btn.dataset.bmode === Sandbox.state.branchMode);
+    }
+    const step = Sandbox.state.step;
+    const n = b.frames.length;
+    const before = step < b.start_step;
+    const k = before ? null : Math.max(0, Math.min(n - 1, Math.floor((step - b.start_step) / (b.replay_step_stride || 2))));
+    const f = k === null ? null : b.frames[k];
+    els.dreamK.textContent = k === null ? "pre" : `${k}/${n - 1}`;
+    els.dreamK.title = before ? "Before the branch point: showing the replay" : `Dream frame ${k}`;
+    const rew = f ? f.reward : null;
+    els.dreamReward.textContent = f ? `${fmtNum(rew, 2, true)} (\u03a3${fmtNum(b.cumReward[k], 2, true)})` : "--";
+    els.dreamReward.className = !f || !rew ? "" : rew > 0 ? "pos" : "neg";
+    els.dreamDrift.textContent = f ? `${fmtNum(f.drift, 2)}\u00d7` : "--";
+    els.dreamDrift.className = f && (!f.is_finite || f.drift > 2) ? "neg" : f && f.drift > 1.4 ? "warn" : "";
+    els.dreamSecs.textContent = f ? `t+${fmtNum(f.t_sec - b.frames[0].t_sec, 1)}s` : "";
+    drawDreamSpark(b, k);
+  }
+
+  function drawDreamSpark(b, k) {
+    const canvas = els.dreamSpark;
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(40, Math.round(rect.width));
+    const h = Math.max(16, Math.round(rect.height));
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.03)";
+    ctx.fillRect(0, 0, w, h);
+    const n = b.frames.length;
+    const xOf = (i) => (n > 1 ? (i / (n - 1)) * (w - 2) + 1 : w / 2);
+    const line = (vals, lo, hi, color) => {
+      const span = Math.max(1e-6, hi - lo);
+      ctx.beginPath();
+      vals.forEach((v, i) => {
+        const y = h - 2 - ((Number.isFinite(v) ? v : lo) - lo) / span * (h - 4);
+        if (i) ctx.lineTo(xOf(i), y); else ctx.moveTo(xOf(i), y);
+      });
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    };
+    const cr = b.cumReward;
+    const rLo = Math.min(0, ...cr);
+    const rHi = Math.max(0, ...cr);
+    line(b.frames.map((f) => f.drift), 0, b.maxDrift, THEME.dream);
+    line(cr, rLo, rHi, rgba(THEME.pos, 0.85));
+    if (k !== null) {
+      ctx.fillStyle = THEME.text;
+      ctx.fillRect(Math.round(xOf(k)) - 0.5, 0, 1, h);
+    }
+  }
+
+  // Dreamed players on the radar and in 3D. In "dream" mode the regular player drawing uses
+  // branchView().asFrame; this overlay adds trails and the controlled-player marker, and in
+  // "both" mode draws the dreamed players as ghosts over the replay.
+  Sandbox.registerOverlayRenderer(BRANCH_ID, {
+    drawRadar(ctx, { step, toRadar }) {
+      const bv = branchView(step);
+      if (!bv) return;
+      const both = bv.mode === "both";
+      const teamColor = (p) => (p.team === "CT" ? THEME.ct : THEME.t);
+      if (Sandbox.state.layers.trails) {
+        for (const p of bv.players) {
+          const pts = bv.trail(p.id);
+          if (pts.length < 2) continue;
+          ctx.beginPath();
+          pts.forEach(([x, y], i) => {
+            const [rx, ry] = toRadar(x, y);
+            if (i) ctx.lineTo(rx, ry); else ctx.moveTo(rx, ry);
+          });
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = rgba(p.controlled ? THEME.dream : teamColor(p), p.controlled ? 0.95 : 0.6);
+          ctx.lineWidth = p.controlled ? 2.2 : 1.4;
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+      for (const p of bv.players) {
+        if (!p.alive) continue;
+        const [rx, ry] = toRadar(p.x, p.y);
+        if (both) {
+          // Ghost: hollow dashed ring in team colour with a facing tick.
+          const rad = (-p.yaw * Math.PI) / 180;
+          ctx.beginPath();
+          ctx.arc(rx, ry, 7, 0, Math.PI * 2);
+          ctx.fillStyle = rgba(THEME.dream, 0.18);
+          ctx.fill();
+          ctx.setLineDash([2.5, 2]);
+          ctx.strokeStyle = teamColor(p);
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(rx + Math.cos(rad) * 7, ry + Math.sin(rad) * 7);
+          ctx.lineTo(rx + Math.cos(rad) * 14, ry + Math.sin(rad) * 14);
+          ctx.strokeStyle = rgba(teamColor(p), 0.9);
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+          if (Sandbox.state.layers.labels) {
+            ctx.fillStyle = THEME.dream;
+            ctx.font = monoFont(9, 700);
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(String(p.id), rx, ry + 0.5);
+          }
+        }
+        if (p.controlled) {
+          // The taken-over player: a violet diamond around the marker.
+          ctx.beginPath();
+          ctx.moveTo(rx, ry - 16); ctx.lineTo(rx + 16, ry); ctx.lineTo(rx, ry + 16); ctx.lineTo(rx - 16, ry);
+          ctx.closePath();
+          ctx.strokeStyle = THEME.dream;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+      }
+      if (bv.bomb.planted && bv.bomb.x !== null && bv.bomb.y !== null) {
+        const [bx, by] = toRadar(bv.bomb.x, bv.bomb.y);
+        ctx.beginPath();
+        ctx.arc(bx, by, 9, 0, Math.PI * 2);
+        ctx.fillStyle = rgba(THEME.neg, 0.85);
+        ctx.fill();
+        ctx.strokeStyle = THEME.dream;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = "#fff";
+        ctx.font = monoFont(8, 700);
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("C4", bx, by + 0.5);
+      }
+    },
+    draw3d({ gl, step, boxModel, drawBox, drawLines, heightOf, viewDir, eyeZ, teamRgb, playerWidth }) {
+      const bv = branchView(step, Sandbox.state.frac || 0);
+      if (!bv) return;
+      const dream = hexToRgb(THEME.dream);
+      if (Sandbox.state.layers.trails) {
+        for (const p of bv.players) {
+          const pts = bv.trail(p.id);
+          const seg = [];
+          for (let i = 1; i < pts.length; i++) {
+            const [a, c2] = [pts[i - 1], pts[i]];
+            seg.push(a[0], a[1], a[2] + 4, c2[0], c2[1], c2[2] + 4);
+          }
+          const c = p.controlled ? dream : teamRgb[p.team] || dream;
+          drawLines(seg, [c[0], c[1], c[2], 0.9]);
+        }
+      }
+      gl.depthMask(false);
+      for (const p of bv.players) {
+        if (!p.alive) continue;
+        if (bv.mode === "both") {
+          const c = teamRgb[p.team] || dream;
+          const yaw = (p.yaw * Math.PI) / 180;
+          drawBox(boxModel(p.x, p.y, p.z, playerWidth + 6, playerWidth + 6, heightOf(p) + 6, yaw), 2,
+            [(c[0] + dream[0]) / 2, (c[1] + dream[1]) / 2, (c[2] + dream[2]) / 2, 0.38]);
+          const d = viewDir(p);
+          const ez = eyeZ(p);
+          drawLines([p.x, p.y, ez, p.x + d[0] * 220, p.y + d[1] * 220, ez + d[2] * 220], [dream[0], dream[1], dream[2], 0.9]);
+        }
+        if (p.controlled) {
+          drawBox(boxModel(p.x, p.y, p.z + 2, 76, 76, 2, Math.PI / 4), 2, [dream[0], dream[1], dream[2], 0.8]);
+        }
+      }
+      gl.depthMask(true);
     },
   });
 
@@ -1561,7 +2012,10 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
 
     if (!rep || !rep.frames.length) return;
     const step = Sandbox.state.step;
-    const frame = rep.frames[step];
+    // Branch playback goes through branchView(); in "dream" mode it supplies the players.
+    const bv = branchView(step);
+    const dreamOnly = Boolean(bv && bv.mode === "dream");
+    const frame = dreamOnly ? bv.asFrame : rep.frames[step];
     const bounds = rep.bounds;
     const focusId = Sandbox.state.selectedPlayerId;
 
@@ -1625,7 +2079,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     for (const p of frame.players) pById.set(p.id, p);
 
     // 0. Smokes, fires and grenade detonations active at this step
-    if (Sandbox.state.layers.utility) {
+    if (Sandbox.state.layers.utility && !dreamOnly) {
       const unitsToPx = (w / Math.max(1, bounds.max_x - bounds.min_x)) * radarView.zoom;
       const style = {
         smoke: [144, "rgba(190, 198, 210, 0.42)", "rgba(220, 226, 235, 0.7)"],
@@ -1648,7 +2102,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     }
 
     // 1. Short motion trails (last 24 steps = 1.5s)
-    if (Sandbox.state.layers.trails) {
+    if (Sandbox.state.layers.trails && !dreamOnly) {
       const tStart = Math.max(0, step - 24);
       for (const r of rep.roster) {
         const pid = r.player_id;
@@ -1713,7 +2167,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
 
     // 3b. Stage 2b bot: where the focused player's policy would look next (dashed cyan ray).
     const botFocus = frame.players.find((p) => p.id === focusId && p.alive);
-    const botAim = botFocus ? botAimDelta(focusId, Sandbox.state.step) : null;
+    const botAim = botFocus && !dreamOnly ? botAimDelta(focusId, Sandbox.state.step) : null;
     if (botAim) {
       const [rx, ry] = worldToRadar(botFocus.x, botFocus.y, bounds, w, h);
       const rad = (-(botFocus.yaw + botAim.yaw) * Math.PI) / 180;
@@ -1755,7 +2209,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       if (!p.alive) continue;
       const [rx, ry] = worldToRadar(p.x, p.y, bounds, w, h);
       const isFocus = p.id === focusId;
-      const age = Sandbox.state.layers.shots ? shotAge(rep, step, p.id) : -1;
+      const age = Sandbox.state.layers.shots && !dreamOnly ? shotAge(rep, step, p.id) : -1;
       const radius = isFocus ? 10 : 8;
       const offLevel = levelOffset(p.z);
       if (offLevel !== 0) {
@@ -1843,7 +2297,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     const b = frame.bomb;
     const phase = bombPhase(frame, step);
     const bombPos = b && b.x !== null && b.y !== null ? b : phase !== "none" ? round.plantPos : null;
-    if (bombPos) {
+    if (bombPos && !dreamOnly) {
       const [bx, by] = worldToRadar(bombPos.x, bombPos.y, bounds, w, h);
       if (phase === "exploded") {
         drawBlast(ctx, bx, by);
@@ -1871,7 +2325,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    // Call any additional registered radar overlay renderers (Stage 2 / Stage 3c).
+    // Call any additional registered radar overlay renderers (Stage 2 policy, dreamed branch).
     for (const [oid, renderer] of Object.entries(Sandbox.overlayRenderers)) {
       if (renderer.drawRadar && Sandbox.state.overlays[oid]) {
         // `toRadar` applies the current zoom/pan, so overlays line up with the radar.
@@ -2668,6 +3122,15 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
         : `${ev.type.toUpperCase()}${ev.site ? " Site " + ev.site : ""} @ ${ev.time_sec}s`;
       return `<div class="marker-tick ${ev.type}" style="left:${pct.toFixed(2)}%" data-step="${ev.step}" title="${label}"></div>`;
     }).join("");
+    // Branch span: from the branch point to the last replay step the dream covers.
+    const br = Sandbox.state.branch;
+    if (br) {
+      const endStep = Math.min(n, br.start_step + (br.frames.length - 1) * (br.replay_step_stride || 2));
+      const left = (br.start_step / n) * 100;
+      const width = Math.max(0.4, ((endStep - br.start_step) / n) * 100);
+      els.markerTrack.insertAdjacentHTML("afterbegin",
+        `<div class="branch-span" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%"></div>`);
+    }
 
     // Killfeed entries: kills and bomb objectives (damage stays on the marker track).
     const teamOf = new Map((rep.roster || []).map((r) => [r.player_id, r.team === "CT" ? "ct" : "t"]));
@@ -2758,6 +3221,8 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     drawVTeamChart();
     drawAEgoChart();
     drawBotChart();
+    updateDreamHud();
+    syncBranchControls();
     for (const hook of Sandbox.renderHooks) hook();
   }
   Sandbox.requestRender = renderAll;
@@ -2818,6 +3283,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     setPlaying(false);
     const seq = ++loadSeq;
     stopBotPoll();
+    Sandbox.state.branch = null;
     baseStatus = ["", "idle"];
     setStatus(`Loading ${matchId} R${roundIdx}...`, "loading");
     try {
@@ -2874,6 +3340,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     const seq = ++roundsSeq;
     // Invalidate any in-flight round load from the previous match selection.
     loadSeq++;
+    clearBranch();
     try {
       const data = await apiGet(`/api/matches/${encodeURIComponent(matchId)}/rounds`);
       if (seq !== roundsSeq) return;
@@ -2926,13 +3393,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       els.mapSelect.innerHTML = maps.map((m) => `<option value="${m}">${m}</option>`).join("");
       if (maps.includes(urlParams.get("map"))) els.mapSelect.value = urlParams.get("map");
 
-      const roll = (caps.rollout_providers || [])[0];
-      if (roll && roll.supports_branching) {
-        els.branchBtn.disabled = false;
-        els.branchBtn.title = "Branch a rollout from the current frame";
-        els.branchBtn.classList.add("primary");
-        els.branchBtn.textContent = "Take Over / Branch";
-      }
+      setupBranchProvider(caps);
 
       applyMatchFilters();
     } catch (err) {
@@ -3159,12 +3620,20 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
   bindChartScrub(els.vTeamCanvas, CHART_PAD.l, CHART_PAD.r);
   bindChartScrub(els.aEgoCanvas, CHART_PAD.l, CHART_PAD.r);
 
-  // Branch Here button dispatches to active RolloutController
+  // Branch Here dispatches to the branching provider's RolloutController.
   els.branchBtn.addEventListener("click", () => {
-    const activeId = (Sandbox.state.rollout && Sandbox.state.rollout.active_provider) || "recorded_replay";
-    const ctrl = Sandbox.rolloutControllers[activeId] || Sandbox.rolloutControllers.recorded_replay;
+    const ctrl = branchProvider && Sandbox.rolloutControllers[branchProvider.provider_id];
     if (ctrl && ctrl.triggerBranch) ctrl.triggerBranch();
+    else showToast("No rollout controller for this provider");
   });
+  els.branchController.addEventListener("change", syncBranchControls);
+  els.dreamHud.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-bmode]");
+    if (!btn) return;
+    Sandbox.state.branchMode = btn.dataset.bmode;
+    renderAll();
+  });
+  els.branchExit.addEventListener("click", clearBranch);
 
   // Keyboard: playback keys win wherever focus is (pickers, buttons, the scrubber), so a click
   // never steals arrow/space control. Cmd/Ctrl/Alt combinations stay with the browser.

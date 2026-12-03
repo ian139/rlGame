@@ -57,6 +57,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable the Stage 2b policy overlay",
     )
     parser.add_argument(
+        "--world-backend",
+        choices=("mock", "factdit"),
+        default="mock",
+        help="World engine for Stage 3c Take Over / Branch Here rollouts (default: mock)",
+    )
+    parser.add_argument(
+        "--world-checkpoint",
+        default=None,
+        help="FactDiT world-model checkpoint; implies --world-backend factdit",
+    )
+    parser.add_argument("--world-config", default=None, help="FactDiT model config YAML (optional)")
+    parser.add_argument(
+        "--world-vae",
+        choices=("diffusers", "mock"),
+        default="diffusers",
+        help="VAE for FactDiT RGB decode; 'diffusers' loads only from the local HF cache",
+    )
+    parser.add_argument(
+        "--world-latents-dir",
+        default=None,
+        help="Packed Stage 3 latent shards (scripts/pack_latents.py --out-dir) for FactDiT context",
+    )
+    parser.add_argument(
+        "--rollout-timeout",
+        type=float,
+        default=SandboxConfig.rollout_timeout_sec,
+        help="Wall-clock limit per branch rollout in seconds",
+    )
+    parser.add_argument(
+        "--no-rollout", action="store_true", help="Disable Stage 3c branch rollouts"
+    )
+    parser.add_argument(
         "--open-browser",
         action="store_true",
         help="Open the local sandbox URL in the default browser on startup",
@@ -104,6 +136,13 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         map_assets_dir=args.map_assets_dir,
         policy_checkpoint_path=None if args.no_policy else args.policy_checkpoint,
+        rollout_enabled=not args.no_rollout,
+        world_backend=args.world_backend,
+        world_checkpoint=args.world_checkpoint,
+        world_config=args.world_config,
+        world_vae=args.world_vae,
+        world_latents_dir=args.world_latents_dir,
+        rollout_timeout_sec=args.rollout_timeout,
     )
     service = SandboxService.from_config(cfg)
     caps = service.capabilities()

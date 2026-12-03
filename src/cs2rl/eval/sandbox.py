@@ -6,8 +6,8 @@ Serves cached CounterStrike-Dataset Parquet rounds and Stage 1 `SetIQLCritic` di
 Architecture:
 - `OverlayProvider`: pluggable per-round data/annotation providers (Stage 1 critic today;
   Stage 2 POV video + predicted crosshair/boxes/buttons attaches here without UI rewrites).
-- `RolloutProvider`: pluggable branching/rollout providers (replay-only today; Stage 3c
-  "Take Over / Branch Here" neural rollouts attach here via `/api/rollout/branch`).
+- `RolloutProvider`: pluggable branching/rollout providers (`recorded_replay` placeholder plus the
+  Stage 3c `dreamed_rollout` "Take Over / Branch Here" world-engine provider via `/api/rollout/branch`).
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
@@ -51,6 +51,9 @@ from cs2rl.eval.sandbox_policy import Stage2PolicyOverlayProvider
 from cs2rl.models.critic import SetIQLCritic
 from cs2rl.train.device import configure_mps_watermarks, device_memory_mb, pick_device
 from cs2rl.train.train_critic import LoadedCriticCheckpoint, load_critic_checkpoint
+
+if TYPE_CHECKING:
+    from cs2rl.eval.sandbox_rollout import DreamedRolloutProvider
 
 logger = logging.getLogger(__name__)
 
@@ -197,6 +200,13 @@ class SandboxConfig:
     map_assets_dir: str | None = None
     policy_checkpoint_path: str | None = "runs/stage2b_awr/best.pt"
     policy_result_dir: str = "runs/sandbox/stage2_policy"
+    rollout_enabled: bool = True
+    world_backend: str = "mock"
+    world_checkpoint: str | None = None
+    world_config: str | None = None
+    world_vae: str = "diffusers"
+    world_latents_dir: str | None = None
+    rollout_timeout_sec: float = 120.0
 
 
 @dataclass(frozen=True)
@@ -1339,6 +1349,38 @@ def build_replay_payload(round_ctx: SandboxRoundContext) -> dict[str, Any]:
     }
 
 
+def _build_dreamed_rollout_provider(
+    cfg: SandboxConfig,
+    policy_overlay: Stage2PolicyOverlayProvider | None,
+) -> DreamedRolloutProvider:
+    """Stage 3c provider: `factdit` when a world checkpoint is given, else the mock engine."""
+    # Lazy: `cs2rl.env` imports this module (replay export), so a top-level import would cycle.
+    from cs2rl.eval.sandbox_rollout import DreamedRolloutProvider
+
+    backend = (
+        "factdit" if cfg.world_checkpoint is not None else str(cfg.world_backend).strip().lower()
+    )
+    shared: dict[str, Any] = {
+        "policy": policy_overlay.policy if policy_overlay is not None else None,
+        "gpu_lock": policy_overlay.gpu_lock if policy_overlay is not None else None,
+        "latents_dir": cfg.world_latents_dir,
+        "timeout_sec": cfg.rollout_timeout_sec,
+    }
+    if backend == "mock":
+        return DreamedRolloutProvider(backend="mock", **shared)
+    if backend != "factdit":
+        raise ValueError(f"world_backend must be 'mock' or 'factdit', got {cfg.world_backend!r}")
+    if cfg.world_checkpoint is None:
+        raise ValueError("world_backend='factdit' requires world_checkpoint")
+    return DreamedRolloutProvider.from_world_checkpoint(
+        cfg.world_checkpoint,
+        world_config=cfg.world_config,
+        vae_backend=cfg.world_vae,
+        device=cfg.device,
+        **shared,
+    )
+
+
 class SandboxService:
     """High-level coordinator for the Stage 1.5 sandbox API and pluggable providers."""
 
@@ -1390,23 +1432,26 @@ class SandboxService:
             else:
                 logger.warning("Critic checkpoint not found at %s; running without critic overlay.", ckpt_p)
 
+        policy_overlay: Stage2PolicyOverlayProvider | None = None
         if cfg.policy_checkpoint_path is not None:
             policy_p = Path(cfg.policy_checkpoint_path)
             if policy_p.exists():
-                registry.register_overlay(
-                    Stage2PolicyOverlayProvider.from_checkpoint(
-                        policy_p,
-                        cache_dir=cfg.cache_dir,
-                        result_dir=cfg.policy_result_dir,
-                        device=cfg.device,
-                        mps_high=cfg.mps_high,
-                        mps_low=cfg.mps_low,
-                    )
+                policy_overlay = Stage2PolicyOverlayProvider.from_checkpoint(
+                    policy_p,
+                    cache_dir=cfg.cache_dir,
+                    result_dir=cfg.policy_result_dir,
+                    device=cfg.device,
+                    mps_high=cfg.mps_high,
+                    mps_low=cfg.mps_low,
                 )
+                registry.register_overlay(policy_overlay)
             else:
                 logger.warning(
                     "Policy checkpoint not found at %s; running without Stage 2 policy overlay.", policy_p
                 )
+
+        if cfg.rollout_enabled:
+            registry.register_rollout(_build_dreamed_rollout_provider(cfg, policy_overlay))
 
         map_assets = MapAssetStore.discover(cfg.map_assets_dir)
         if not map_assets.available:

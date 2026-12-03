@@ -367,8 +367,11 @@ void main() {
     const rep = Sandbox.state.replay;
     const info = Sandbox.state.mapInfo;
     if (!rep || !rep.frames.length) { setStatus("No round loaded"); renderLabels(w, h); return; }
-    const frame = rep.frames[Sandbox.state.step];
-    const players = interpolatedPlayers(rep, Sandbox.state.step, Sandbox.state.frac || 0);
+    // Branch playback: in "dream" mode the dreamed players replace the replay ones.
+    const bv = Sandbox.branchView ? Sandbox.branchView(Sandbox.state.step, Sandbox.state.frac || 0) : null;
+    const dreamOnly = Boolean(bv && bv.mode === "dream");
+    const frame = dreamOnly ? bv.asFrame : rep.frames[Sandbox.state.step];
+    const players = dreamOnly ? bv.players : interpolatedPlayers(rep, Sandbox.state.step, Sandbox.state.frac || 0);
     const focusId = Sandbox.state.selectedPlayerId;
     const focus = players.find((p) => p.id === focusId) || null;
     const alive = players.filter((p) => p.alive);
@@ -402,7 +405,7 @@ void main() {
       proj = perspective((fovDeg * Math.PI) / 180, w / h, 4, 30000);
       // Stage 2b ghost crosshair: the bot's predicted aim delta projected onto the screen
       // (yaw + turns left, so it moves the ghost left; pitch + looks down).
-      const bot = Sandbox.botAimDelta ? Sandbox.botAimDelta(focusId, Sandbox.state.step) : null;
+      const bot = !dreamOnly && Sandbox.botAimDelta ? Sandbox.botAimDelta(focusId, Sandbox.state.step) : null;
       if (botXhairEl) {
         botXhairEl.style.display = bot ? "block" : "none";
         if (bot) {
@@ -522,7 +525,7 @@ void main() {
     if (focus && focus.alive && !pov) {
       drawBox(boxModel(focus.x, focus.y, focus.z + 1.5, 64, 64, 2, 0), 2, [1, 1, 1, 0.75]);
     }
-    if (Sandbox.state.layers.utility !== false) {
+    if (Sandbox.state.layers.utility !== false && !dreamOnly) {
       const utilStyle = {
         smoke: [288, 150, [0.78, 0.8, 0.84, 0.5]],
         fire: [240, 26, [0.98, 0.5, 0.15, 0.55]],
@@ -540,7 +543,7 @@ void main() {
     gl.disable(gl.CULL_FACE);
 
     // Movement trails over the last 1.5 s
-    if (Sandbox.state.layers.trails) {
+    if (Sandbox.state.layers.trails && !dreamOnly) {
       const step = Sandbox.state.step;
       const start = Math.max(0, step - 24);
       for (const team of ["CT", "T"]) {
@@ -576,7 +579,7 @@ void main() {
     }
     // Gunshots: a fading tracer from the muzzle along the view direction and a muzzle flash.
     // The POV player is skipped (it would sit on the camera); their crosshair kicks instead.
-    const shotsOn = Boolean(Sandbox.shotAge) && Sandbox.state.layers.shots !== false;
+    const shotsOn = !dreamOnly && Boolean(Sandbox.shotAge) && Sandbox.state.layers.shots !== false;
     if (shotsOn) {
       for (const p of drawn) {
         const age = Sandbox.shotAge(rep, Sandbox.state.step, p.id);
@@ -660,7 +663,7 @@ void main() {
       gl.enable(gl.BLEND);
       renderer.draw3d({
         gl, vp, eye, frame, players, step: Sandbox.state.step, overlay: Sandbox.state.overlays[oid],
-        project, boxModel, drawBox, drawLines, eyeZ,
+        project, boxModel, drawBox, drawLines, eyeZ, heightOf, viewDir, teamRgb: TEAM_RGB, playerWidth: PLAYER_WIDTH,
       });
       gl.disable(gl.BLEND);
       gl.bindVertexArray(null);

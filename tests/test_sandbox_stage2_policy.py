@@ -21,6 +21,7 @@ from test_sandbox_stage15 import _write_synthetic_cached_match
 
 from cs2rl.data.schema import BUTTON_NAMES
 from cs2rl.eval.offline_action import _extract_gt_player_actions_k10, build_round_observations
+from cs2rl.eval.policy_eval import Stage2PolicyActionPredictor
 from cs2rl.eval.sandbox import (
     RecordedReplayRolloutProvider,
     SandboxDataStore,
@@ -76,7 +77,9 @@ def _mp4_bytes(tmp_path: Path, n_frames: int) -> bytes:
         st.height = 64
         st.pix_fmt = "yuv420p"
         for i in range(n_frames):
-            frame = av.VideoFrame.from_ndarray(np.full((64, 64, 3), (i * 7) % 255, dtype=np.uint8), format="rgb24")
+            frame = av.VideoFrame.from_ndarray(
+                np.full((64, 64, 3), (i * 7) % 255, dtype=np.uint8), format="rgb24"
+            )
             for pkt in st.encode(frame):
                 cont.mux(pkt)
         for pkt in st.encode():
@@ -84,7 +87,9 @@ def _mp4_bytes(tmp_path: Path, n_frames: int) -> bytes:
     return path.read_bytes()
 
 
-def _write_local_clips(cache_dir: Path, members: dict[str, bytes], rows: list[dict[str, Any]]) -> None:
+def _write_local_clips(
+    cache_dir: Path, members: dict[str, bytes], rows: list[dict[str, Any]]
+) -> None:
     """Write `members` into one shard tar + `.idx.json` sidecar and `rows` into `metadata/clips.parquet`."""
     shard_dir = cache_dir / "shards" / "map=de_dust2" / "match=any"
     shard_dir.mkdir(parents=True, exist_ok=True)
@@ -116,10 +121,14 @@ def _clip_row(match_id: str, pid: int, *, frame0_tick: int, num_frames: int) -> 
 
 
 def _round_ctx(cache_dir: Path, match_id: str) -> SandboxRoundContext:
-    return SandboxDataStore(cache_dir=cache_dir, release="1k", tick_stride=4).load_round_context(match_id, 0)
+    return SandboxDataStore(cache_dir=cache_dir, release="1k", tick_stride=4).load_round_context(
+        match_id, 0
+    )
 
 
-def _wait_terminal(provider: Stage2PolicyOverlayProvider, ctx: SandboxRoundContext, timeout: float = 120.0) -> dict[str, Any]:
+def _wait_terminal(
+    provider: Stage2PolicyOverlayProvider, ctx: SandboxRoundContext, timeout: float = 120.0
+) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         res = provider.compute(ctx)
@@ -181,7 +190,12 @@ def test_policy_overlay_scores_local_povs_in_background(synth_cache: Path, tmp_p
     k_len = len(er.ticks)
     result_dir = tmp_path / "results"
     provider = Stage2PolicyOverlayProvider(
-        _tiny_policy(), LocalClipIndex(synth_cache), device="cpu", result_dir=result_dir, chunk_size=4, context_len=8
+        _tiny_policy(),
+        LocalClipIndex(synth_cache),
+        device="cpu",
+        result_dir=result_dir,
+        chunk_size=4,
+        context_len=8,
     )
     try:
         first = provider.compute(ctx)
@@ -200,7 +214,13 @@ def test_policy_overlay_scores_local_povs_in_background(synth_cache: Path, tmp_p
     gt = _extract_gt_player_actions_k10(er)
     for pid_s, pl in res["players"].items():
         pid = int(pid_s)
-        series = [pl["yaw"], pl["pitch"], pl["human_yaw"], pl["human_pitch"], *pl["buttons"].values()]
+        series = [
+            pl["yaw"],
+            pl["pitch"],
+            pl["human_yaw"],
+            pl["human_pitch"],
+            *pl["buttons"].values(),
+        ]
         assert set(pl["buttons"]) == set(BUTTON_NAMES)
         assert all(len(s) == k_len for s in series)
         expected = valid[pid].copy()
@@ -242,6 +262,79 @@ def test_corrupt_clip_errors_and_worker_keeps_serving(synth_cache: Path) -> None
     assert provider.compute(bad_ctx) == bad
 
 
+@pytest.mark.parametrize(("chunk_size", "context_len"), [(4, 8), (3, 7), (5, 5)])
+def test_fast_scoring_matches_windowed_predictor(
+    tmp_path: Path, chunk_size: int, context_len: int
+) -> None:
+    """Encode-once + batched windows gives the same outputs as the chunked `Stage2PolicyActionPredictor`."""
+    _write_synthetic_cached_match(tmp_path)
+    er = _round_ctx(tmp_path, GOOD_MATCH).raw_round
+    obs = build_round_observations(er)
+    pid = 5
+    valid = np.asarray(obs["valid_frames"], dtype=bool)[pid].copy()
+    valid[1] = False  # a hole before the player dies
+    k_len = valid.shape[0]
+    assert k_len > context_len and not valid.all()
+    policy = _tiny_policy()
+    rgb = np.random.default_rng(0).integers(
+        0, 256, (k_len, 3, policy.cfg.img_height, policy.cfg.img_width), dtype=np.uint8
+    )
+    prev = {k: v[pid] for k, v in obs["prev_action"].items()}
+
+    provider = Stage2PolicyOverlayProvider(
+        policy,
+        LocalClipIndex(tmp_path),
+        device="cpu",
+        chunk_size=chunk_size,
+        context_len=context_len,
+        frame_batch=7,
+    )
+    yaw, pitch, probs = provider._score_pov(rgb, prev, valid)
+    ref = Stage2PolicyActionPredictor(
+        policy, device="cpu", chunk_size=chunk_size, context_len=context_len, use_expected_aim=True
+    ).predict(
+        {
+            "rgb": rgb[None],
+            "prev_action": {k: v[pid : pid + 1] for k, v in obs["prev_action"].items()},
+            "valid_frames": valid[None],
+        }
+    )
+    np.testing.assert_allclose(yaw, ref.delta_yaw[0], atol=1e-4)
+    np.testing.assert_allclose(pitch, ref.delta_pitch[0], atol=1e-4)
+    np.testing.assert_allclose(probs, ref.button_probs[0], atol=1e-5)
+
+
+def test_out_of_memory_halves_frame_batch_and_rescores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = _tiny_policy()
+    provider = Stage2PolicyOverlayProvider(
+        policy, LocalClipIndex(tmp_path), device="cpu", frame_batch=16
+    )
+    rgb = np.random.default_rng(1).integers(
+        0, 256, (13, 3, policy.cfg.img_height, policy.cfg.img_width), dtype=np.uint8
+    )
+    expected = provider._encode_frames(rgb)
+
+    real_encode = policy.encode_frames
+
+    def limited(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if x.shape[0] > 4:
+            raise RuntimeError("MPS backend out of memory (MPS allocated: 1 GB)")
+        return real_encode(x)
+
+    monkeypatch.setattr(policy, "encode_frames", limited)
+    torch.testing.assert_close(provider._encode_frames(rgb), expected)
+    assert provider.frame_batch == 4
+
+    monkeypatch.setattr(
+        policy, "encode_frames", lambda x: (_ for _ in ()).throw(RuntimeError("shape mismatch"))
+    )
+    with pytest.raises(RuntimeError, match="shape mismatch"):
+        provider._encode_frames(rgb)
+    assert provider.frame_batch == 4
+
+
 class _SwitchableOverlay:
     provider_id = "switchable"
     label = "Switchable"
@@ -266,7 +359,9 @@ def test_round_payload_not_cached_while_pending_and_overlay_endpoint(tmp_path: P
     registry = SandboxProviderRegistry()
     registry.register_overlay(overlay)
     registry.register_rollout(RecordedReplayRolloutProvider())
-    service = SandboxService(SandboxDataStore(cache_dir=tmp_path, release="1k", tick_stride=4), registry)
+    service = SandboxService(
+        SandboxDataStore(cache_dir=tmp_path, release="1k", tick_stride=4), registry
+    )
 
     assert service.get_round_payload(GOOD_MATCH, 0)["overlays"]["switchable"]["status"] == "pending"
     overlay.status = "ready"

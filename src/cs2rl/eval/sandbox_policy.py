@@ -3,10 +3,15 @@
 Frames come only from the local cache (`shards/**/*.tar` + `.tar.idx.json`, `metadata/clips.parquet`);
 nothing here touches the network. Inference runs on one background worker thread, so `compute()`
 always returns immediately with a `ready`, `pending`, `unavailable`, or `error` result.
+
+Scoring encodes each POV frame once (fp16 autocast on MPS/CUDA, batched), then runs the causal temporal
+stage over the same windows as `Stage2PolicyActionPredictor` in one batch. The next POV decodes on a
+helper thread while the current one is scored.
 """
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
 import json
@@ -17,6 +22,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -28,7 +34,12 @@ import torch
 from cs2rl.data.parquet_trajectory import EvalRoundData
 from cs2rl.data.schema import BUTTON_NAMES, DEMO_TICK_RATE
 from cs2rl.eval.offline_action import _extract_gt_player_actions_k10, build_round_observations
-from cs2rl.eval.policy_eval import Stage2PolicyActionPredictor, load_round_rgb_from_clips
+from cs2rl.eval.policy_eval import (
+    _PREV_ACTION_SCALAR_FLOAT_KEYS,
+    _PREV_ACTION_SCALAR_INT_KEYS,
+    load_round_rgb_from_clips,
+)
+from cs2rl.models.action_space import ActionSpace
 from cs2rl.models.policy import VisualActionPolicy
 from cs2rl.train.device import configure_mps_watermarks, pick_device
 from cs2rl.train.train_policy import load_policy_checkpoint
@@ -76,7 +87,16 @@ class LocalClipIndex:
         self.clips_path = self.cache_dir / "metadata" / "clips.parquet"
         self.has_clips_table = self.clips_path.exists()
         self.clips = pd.DataFrame(
-            columns=["match_id", "round_idx", "player_id", "sample_key", "fps", "frame0_tick", "frame_tick_stride", "num_frames"]
+            columns=[
+                "match_id",
+                "round_idx",
+                "player_id",
+                "sample_key",
+                "fps",
+                "frame0_tick",
+                "frame_tick_stride",
+                "num_frames",
+            ]
         )
         if self.has_clips_table and self._members:
             self.clips = pd.read_parquet(
@@ -103,7 +123,9 @@ class LocalClipIndex:
             return "No POV video cached locally for this round"
         return None
 
-    def locate(self, match_id: str, sample_key: str) -> tuple[Path, Mapping[str, Sequence[int]]] | None:
+    def locate(
+        self, match_id: str, sample_key: str
+    ) -> tuple[Path, Mapping[str, Sequence[int]]] | None:
         return self._members.get(sample_key)
 
 
@@ -149,10 +171,20 @@ class Stage2PolicyOverlayProvider:
         context_len: int = 32,
         job_timeout_sec: float = 600.0,
         max_memory_results: int = 8,
+        frame_batch: int = 64,
     ) -> None:
-        self._policy = policy
-        self.frames = frames
         self.device = torch.device(device)
+        self._policy = policy.to(device=self.device, dtype=torch.float32).eval()
+        self.frames = frames
+        self.frame_batch = max(1, int(frame_batch))
+        self.precision = "fp16" if self.device.type in ("mps", "cuda") else "fp32"
+        space = ActionSpace(policy.cfg.action_space)
+        self._pitch_centers = torch.as_tensor(
+            space.pitch_centers, dtype=torch.float32, device=self.device
+        )
+        self._yaw_centers = torch.as_tensor(
+            space.yaw_centers, dtype=torch.float32, device=self.device
+        )
         self.checkpoint_meta = dict(checkpoint_meta or {})
         self.checkpoint_identity = str(checkpoint_identity)
         self.result_dir = Path(result_dir) if result_dir is not None else None
@@ -164,11 +196,12 @@ class Stage2PolicyOverlayProvider:
         self.img_width = int(policy.cfg.img_width)
 
         self._lock = threading.Lock()
+        # Serializes device use with other policy consumers (e.g. the Stage 3c rollout provider).
+        self.gpu_lock = threading.Lock()
         self._jobs: dict[tuple[str, int, int], _Job] = {}
         self._results: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
         self._queue: queue.Queue[_Job | None] = queue.Queue()
         self._worker: threading.Thread | None = None
-        self._predictor: Stage2PolicyActionPredictor | None = None
 
     @classmethod
     def from_checkpoint(
@@ -205,6 +238,11 @@ class Stage2PolicyOverlayProvider:
             chunk_size=chunk_size,
             context_len=context_len,
         )
+
+    @property
+    def policy(self) -> VisualActionPolicy:
+        """The loaded policy; hold `gpu_lock` while running it outside the overlay worker."""
+        return self._policy
 
     def capabilities(self) -> dict[str, Any]:
         return {
@@ -273,7 +311,9 @@ class Stage2PolicyOverlayProvider:
         """Caller holds `_lock`. A running job past its wall-clock limit is reported as an error."""
         if job.status == "running" and job.started is not None:
             if time.monotonic() - job.started > self.job_timeout_sec:
-                self._finish_locked(job, self._error(f"Timed out after {self.job_timeout_sec:.0f} s"))
+                self._finish_locked(
+                    job, self._error(f"Timed out after {self.job_timeout_sec:.0f} s")
+                )
 
     def _remember(self, key: tuple[str, int, int], result: dict[str, Any]) -> None:
         self._results[key] = result
@@ -382,16 +422,107 @@ class Stage2PolicyOverlayProvider:
         if time.monotonic() - float(job.started or 0.0) > self.job_timeout_sec:
             raise TimeoutError(f"Timed out after {self.job_timeout_sec:.0f} s")
 
-    def _get_predictor(self) -> Stage2PolicyActionPredictor:
-        if self._predictor is None:
-            self._predictor = Stage2PolicyActionPredictor(
-                self._policy,
-                device=self.device,
-                chunk_size=self.chunk_size,
-                context_len=self.context_len,
-                use_expected_aim=True,
+    def _autocast(self) -> contextlib.AbstractContextManager[Any]:
+        if self.precision == "fp16":
+            return torch.autocast(device_type=self.device.type, dtype=torch.float16)
+        return contextlib.nullcontext()
+
+    def _encode_frames(self, rgb: np.ndarray) -> torch.Tensor:
+        """`(T, 3, H, W)` uint8 -> `(T, d_model)` float32 per-frame features on `self.device`.
+
+        Runs the backbone in batches of `frame_batch` frames. An out-of-memory error halves the batch
+        (kept for later POVs and jobs) and retries the same frames; at batch 1 it propagates.
+        """
+        n = int(rgb.shape[0])
+        feats = torch.empty((n, self._policy.cfg.d_model), dtype=torch.float32, device=self.device)
+        start = 0
+        while start < n:
+            stop = min(n, start + self.frame_batch)
+            try:
+                with self._autocast():
+                    out, _ = self._policy.encode_frames(
+                        torch.from_numpy(rgb[start:stop]).to(self.device)
+                    )
+            except RuntimeError as exc:
+                if "out of memory" not in str(exc).lower() or self.frame_batch <= 1:
+                    raise
+                self.frame_batch = max(1, self.frame_batch // 2)
+                if self.device.type == "mps":
+                    torch.mps.empty_cache()
+                elif self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                logger.warning(
+                    "Stage 2 policy overlay ran out of memory; frame batch -> %d", self.frame_batch
+                )
+                continue
+            feats[start:stop] = out.float()
+            start = stop
+        return feats
+
+    @torch.inference_mode()
+    def _score_pov(
+        self, rgb: np.ndarray, prev: Mapping[str, np.ndarray], valid: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Score one POV: `rgb (T, 3, H, W)` uint8, per-step `prev` action arrays, `valid (T,)`.
+
+        Returns expected `delta_yaw (T,)`, `delta_pitch (T,)` and `button_probs (T, B)`. Windows match
+        `Stage2PolicyActionPredictor`: window `w` emits steps `[w*s, min(T, (w+1)*s))` (`s` =
+        min(chunk_size, context_len)) and sees up to `context_len` steps ending there. Short windows are
+        right-padded; causal attention keeps the padding invisible to the emitted steps.
+        """
+        n = int(rgb.shape[0])
+        step = min(self.chunk_size, self.context_len)
+        emit_start = np.arange(0, n, step)
+        ends = np.minimum(emit_start + step, n)
+        starts = np.maximum(0, ends - self.context_len)
+        pos = starts[:, None] + np.arange(int((ends - starts).max()))[None, :]
+        in_win = pos < ends[:, None]
+        emit = in_win & (pos >= emit_start[:, None])
+        pos = np.minimum(pos, n - 1)
+
+        def window(arr: np.ndarray, dtype: torch.dtype) -> torch.Tensor:
+            return torch.from_numpy(np.ascontiguousarray(np.asarray(arr)[pos])).to(
+                device=self.device, dtype=dtype
             )
-        return self._predictor
+
+        prev_w: dict[str, torch.Tensor] = {}
+        for key in (*_PREV_ACTION_SCALAR_FLOAT_KEYS, "buttons"):
+            if prev.get(key) is not None:
+                prev_w[key] = window(prev[key], torch.float32)
+        for key in _PREV_ACTION_SCALAR_INT_KEYS:
+            if prev.get(key) is not None:
+                prev_w[key] = window(prev[key], torch.long)
+        if prev.get("valid") is not None:
+            prev_w["valid"] = window(prev["valid"], torch.bool)
+
+        feats = self._encode_frames(rgb)
+        out = self._policy.forward_from_frame_features(
+            feats[torch.from_numpy(pos).to(self.device)],
+            prev_w,
+            valid_frames=torch.from_numpy(np.asarray(valid, dtype=bool)[pos] & in_win).to(
+                self.device
+            ),
+        )
+        sel = torch.from_numpy(emit).to(self.device)
+        yaw = torch.softmax(out["yaw_logits"][sel], dim=-1) @ self._yaw_centers
+        pitch = torch.softmax(out["pitch_logits"][sel], dim=-1) @ self._pitch_centers
+        probs = torch.sigmoid(out["button_logits"][sel])
+        return yaw.cpu().numpy(), pitch.cpu().numpy(), probs.cpu().numpy()
+
+    def _decode_pov(
+        self, clips: pd.DataFrame, er: EvalRoundData, target_fps: int, pid: int
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        t0 = time.monotonic()
+        rgb, rgb_valid = load_round_rgb_from_clips(
+            clips,
+            er,
+            self.frames.locate,
+            width=self.img_width,
+            height=self.img_height,
+            target_fps=target_fps,
+            player_ids=[pid],
+        )
+        return rgb[0], rgb_valid[0], time.monotonic() - t0
 
     def _run_job(self, job: _Job) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -402,7 +533,6 @@ class Stage2PolicyOverlayProvider:
         pids = sorted({int(p) for p in clips["player_id"] if 0 <= int(p) < 10})
         target_fps = int(round(DEMO_TICK_RATE / max(1, int(ctx.tick_stride))))
 
-        predictor = self._get_predictor()
         obs = build_round_observations(er)
         gt = _extract_gt_player_actions_k10(er)
         valid_vt = np.asarray(obs["valid_frames"], dtype=bool)
@@ -410,42 +540,45 @@ class Stage2PolicyOverlayProvider:
 
         players: dict[str, Any] = {}
         frames_scored = 0
-        for i, pid in enumerate(pids):
-            self._progress(job, done=i, message=f"Decoding POV {pid} ({i + 1}/{len(pids)})")
-            rgb, rgb_valid = load_round_rgb_from_clips(
-                clips,
-                er,
-                self.frames.locate,
-                width=self.img_width,
-                height=self.img_height,
-                target_fps=target_fps,
-                player_ids=[pid],
-            )
-            if not rgb_valid.any():
-                continue
-            self._progress(job, done=i, message=f"Scoring POV {pid} ({i + 1}/{len(pids)}) on {self.device}")
-            pred = predictor.predict(
-                {
-                    "rgb": rgb,
-                    "prev_action": {k: v[pid : pid + 1] for k, v in prev_all.items()},
-                    "valid_frames": valid_vt[pid : pid + 1],
-                    "rgb_valid": rgb_valid,
+        decode_sec = 0.0
+        infer_sec = 0.0
+        # One decode runs ahead on a helper thread while the current POV is on the device.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage2-pov-decode") as pool:
+            ahead = pool.submit(self._decode_pov, clips, er, target_fps, pids[0]) if pids else None
+            for i, pid in enumerate(pids):
+                self._progress(job, done=i, message=f"Decoding POV {pid} ({i + 1}/{len(pids)})")
+                assert ahead is not None
+                rgb, rgb_valid, dt = ahead.result()
+                decode_sec += dt
+                ahead = (
+                    pool.submit(self._decode_pov, clips, er, target_fps, pids[i + 1])
+                    if i + 1 < len(pids)
+                    else None
+                )
+                if not rgb_valid.any():
+                    continue
+                self._progress(
+                    job, done=i, message=f"Scoring POV {pid} ({i + 1}/{len(pids)}) on {self.device}"
+                )
+                mask = valid_vt[pid] & rgb_valid
+                t_inf = time.monotonic()
+                with self.gpu_lock:
+                    yaw, pitch, probs = self._score_pov(
+                        rgb, {k: v[pid] for k, v in prev_all.items()}, mask
+                    )
+                infer_sec += time.monotonic() - t_inf
+                del rgb
+                frames_scored += int(mask.sum())
+                players[str(pid)] = {
+                    "yaw": _round_list(yaw, mask),
+                    "pitch": _round_list(pitch, mask),
+                    "human_yaw": _round_list(gt["delta_yaw"][:, pid], mask),
+                    "human_pitch": _round_list(gt["delta_pitch"][:, pid], mask),
+                    "buttons": {
+                        name: _round_list(probs[:, b], mask) for b, name in enumerate(BUTTON_NAMES)
+                    },
                 }
-            )
-            del rgb
-            mask = valid_vt[pid] & rgb_valid[0]
-            frames_scored += int(mask.sum())
-            probs = np.asarray(pred.button_probs, dtype=np.float32)[0]
-            players[str(pid)] = {
-                "yaw": _round_list(np.asarray(pred.delta_yaw)[0], mask),
-                "pitch": _round_list(np.asarray(pred.delta_pitch)[0], mask),
-                "human_yaw": _round_list(gt["delta_yaw"][:, pid], mask),
-                "human_pitch": _round_list(gt["delta_pitch"][:, pid], mask),
-                "buttons": {
-                    name: _round_list(probs[:, b], mask) for b, name in enumerate(BUTTON_NAMES)
-                },
-            }
-            self._progress(job, done=i + 1, message=f"Scored POV {pid} ({i + 1}/{len(pids)})")
+                self._progress(job, done=i + 1, message=f"Scored POV {pid} ({i + 1}/{len(pids)})")
 
         if not players:
             return {
@@ -453,6 +586,22 @@ class Stage2PolicyOverlayProvider:
                 "status": "unavailable",
                 "message": "Locally cached POV clips do not overlap this round's replay steps",
             }
+        seconds = round(time.monotonic() - t0, 2)
+        logger.info(
+            "Stage 2 policy scored %s r%d: %d POVs, %d frames in %.1f s (%.0f frames/s; decode %.1f s overlapped, "
+            "infer %.1f s; %s %s, frame batch %d)",
+            ctx.match_id,
+            int(er.round_idx),
+            len(players),
+            frames_scored,
+            seconds,
+            frames_scored / max(seconds, 1e-6),
+            decode_sec,
+            infer_sec,
+            self.device,
+            self.precision,
+            self.frame_batch,
+        )
         return {
             "provider_id": self.provider_id,
             "status": "ready",
@@ -464,7 +613,11 @@ class Stage2PolicyOverlayProvider:
                 "global_step": int(self.checkpoint_meta.get("global_step", 0)),
                 "povs": len(players),
                 "frames_scored": frames_scored,
-                "seconds": round(time.monotonic() - t0, 2),
+                "seconds": seconds,
+                "decode_seconds": round(decode_sec, 2),
+                "infer_seconds": round(infer_sec, 2),
+                "precision": self.precision,
+                "frame_batch": self.frame_batch,
                 "split": str(ctx.split),
             },
             "players": players,

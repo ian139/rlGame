@@ -103,7 +103,9 @@ class VisualActionPolicyConfig:
 
         assert self.img_height is not None and self.img_width is not None
         if self.img_height <= 0 or self.img_width <= 0:
-            raise ValueError(f"img_height and img_width must be positive, got {(self.img_height, self.img_width)}")
+            raise ValueError(
+                f"img_height and img_width must be positive, got {(self.img_height, self.img_width)}"
+            )
         if self.spatial_pool_h <= 0 or self.spatial_pool_w <= 0:
             raise ValueError(
                 f"spatial_pool_h and spatial_pool_w must be positive, got {(self.spatial_pool_h, self.spatial_pool_w)}"
@@ -123,14 +125,18 @@ class VisualActionPolicyConfig:
         if self.d_model <= 0 or self.n_layers <= 0 or self.n_heads <= 0:
             raise ValueError("d_model, n_layers, and n_heads must be positive")
         if self.d_model % self.n_heads != 0:
-            raise ValueError(f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})")
+            raise ValueError(
+                f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})"
+            )
         head_dim = self.d_model // self.n_heads
         if head_dim < 4 or head_dim % 2 != 0:
             raise ValueError(f"head_dim ({head_dim}) must be even and >= 4 for 1D RoPE")
         if not (0.0 <= self.dropout < 1.0):
             raise ValueError(f"dropout must be in [0, 1), got {self.dropout}")
         if not (0.0 <= self.prev_action_dropout <= 1.0):
-            raise ValueError(f"prev_action_dropout must be in [0, 1], got {self.prev_action_dropout}")
+            raise ValueError(
+                f"prev_action_dropout must be in [0, 1], got {self.prev_action_dropout}"
+            )
         if self.mlp_ratio <= 0.0:
             raise ValueError(f"mlp_ratio must be positive, got {self.mlp_ratio}")
         if self.num_vital_targets <= 0:
@@ -144,7 +150,9 @@ def _build_1d_rope(
     dtype: torch.dtype,
     theta: float = 10000.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))
+    inv_freq = 1.0 / (
+        theta ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim)
+    )
     pos = torch.arange(seq_len, device=device, dtype=torch.float32)
     freqs = torch.outer(pos, inv_freq)
     return freqs.cos().to(dtype=dtype), freqs.sin().to(dtype=dtype)
@@ -181,7 +189,9 @@ class _SpatialResidualBlock(nn.Module):
 class _SpatialAttentionPool(nn.Module):
     """Multi-head learned-query attention pooling over dense spatial tokens."""
 
-    def __init__(self, d_model: int, n_heads: int, num_queries: int = 4, dropout: float = 0.0) -> None:
+    def __init__(
+        self, d_model: int, n_heads: int, num_queries: int = 4, dropout: float = 0.0
+    ) -> None:
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
@@ -288,7 +298,9 @@ class VisualActionPolicy(nn.Module):
             attn_drop_rate=0.0,
         )
         self.num_prefix_tokens = int(getattr(self.backbone, "num_prefix_tokens", 1))
-        backbone_dim = int(getattr(self.backbone, "num_features", getattr(self.backbone, "embed_dim", 384)))
+        backbone_dim = int(
+            getattr(self.backbone, "num_features", getattr(self.backbone, "embed_dim", 384))
+        )
 
         patch_embed = getattr(self.backbone, "patch_embed", None)
         if patch_embed is not None and hasattr(patch_embed, "grid_size"):
@@ -463,8 +475,12 @@ class VisualActionPolicy(nn.Module):
 
         dp = _align_scalar("delta_pitch", default=0.0, dtype=torch.float32)
         dy = _align_scalar("delta_yaw", default=0.0, dtype=torch.float32)
-        dp = torch.where(prev_valid, torch.nan_to_num(dp, nan=0.0, posinf=0.0, neginf=0.0), torch.zeros_like(dp))
-        dy = torch.where(prev_valid, torch.nan_to_num(dy, nan=0.0, posinf=0.0, neginf=0.0), torch.zeros_like(dy))
+        dp = torch.where(
+            prev_valid, torch.nan_to_num(dp, nan=0.0, posinf=0.0, neginf=0.0), torch.zeros_like(dp)
+        )
+        dy = torch.where(
+            prev_valid, torch.nan_to_num(dy, nan=0.0, posinf=0.0, neginf=0.0), torch.zeros_like(dy)
+        )
 
         if "buttons" in prev_action and prev_action["buttons"] is not None:
             btns = prev_action["buttons"]
@@ -473,17 +489,23 @@ class VisualActionPolicy(nn.Module):
                 raise ValueError(
                     f"prev_action['buttons'] expected shape {expected_btn_shape}, got {tuple(btns.shape)}"
                 )
-            btns_f = btns.to(device=device, dtype=torch.float32).reshape(b_eff, seq_len, as_cfg.num_buttons)
+            btns_f = btns.to(device=device, dtype=torch.float32).reshape(
+                b_eff, seq_len, as_cfg.num_buttons
+            )
             btns_f = torch.where(
                 prev_valid.unsqueeze(-1),
                 torch.nan_to_num(btns_f, nan=0.0, posinf=0.0, neginf=0.0),
                 torch.zeros_like(btns_f),
             )
         else:
-            btns_f = torch.zeros((b_eff, seq_len, as_cfg.num_buttons), device=device, dtype=torch.float32)
+            btns_f = torch.zeros(
+                (b_eff, seq_len, as_cfg.num_buttons), device=device, dtype=torch.float32
+            )
 
         wpn = _align_scalar("weapon_class", default=0, dtype=torch.long)
-        wpn = torch.where(prev_valid, wpn.clamp(0, as_cfg.num_weapon_classes - 1), torch.zeros_like(wpn))
+        wpn = torch.where(
+            prev_valid, wpn.clamp(0, as_cfg.num_weapon_classes - 1), torch.zeros_like(wpn)
+        )
 
         if "pitch_bin" in prev_action and prev_action["pitch_bin"] is not None:
             pbin = _align_scalar("pitch_bin", default=0, dtype=torch.long)
@@ -548,15 +570,58 @@ class VisualActionPolicy(nn.Module):
                 f"got {(channels, height, width)}"
             )
 
-        device = rgb.device
+        frame_visual, spatial_map = self.encode_frames(
+            rgb.reshape(b_eff * seq_len, channels, height, width)
+        )
+        h = self._temporal(
+            frame_visual.reshape(b_eff, seq_len, self.cfg.d_model),
+            prev_action,
+            valid_frames=valid_frames,
+            leading_shape=leading_shape,
+        )
+        outputs = self._action_heads(h, leading_shape)
+
+        if return_aux and self.cfg.use_aux_heads:
+            gh = self.cfg.spatial_pool_h
+            gw = self.cfg.spatial_pool_w
+            heatmap_logits = (
+                self.aux_heatmap_head(spatial_map)
+                .squeeze(1)
+                .float()
+                .reshape(*leading_shape, gh, gw)
+            )
+            outputs["aux_enemy_heatmap_logits"] = heatmap_logits
+            outputs["aux_enemy_los_logits"] = (
+                self.aux_enemy_los_head(h).squeeze(-1).float().reshape(*leading_shape)
+            )
+            outputs["aux_crosshair_enemy_logits"] = (
+                self.aux_crosshair_enemy_head(h).squeeze(-1).float().reshape(*leading_shape)
+            )
+            outputs["aux_vital_preds"] = (
+                self.aux_vital_head(h).float().reshape(*leading_shape, self.cfg.num_vital_targets)
+            )
+            outputs["aux_weapon_logits"] = (
+                self.aux_weapon_head(h)
+                .float()
+                .reshape(*leading_shape, self.cfg.action_space.num_weapon_classes)
+            )
+
+        return outputs
+
+    def encode_frames(self, rgb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-frame visual encoding of `(N, 3, H, W)` RGB (uint8, or float in [0, 1]).
+
+        Returns `frame_visual (N, d_model)` and `spatial_map (N, d_model, gh, gw)`. Frames are encoded
+        independently, so a stream can be encoded once and its features reused by overlapping
+        temporal windows (`forward_from_frame_features`).
+        """
         if not rgb.is_floating_point():
             x_rgb = rgb.to(dtype=torch.float32) / 255.0
         else:
             # Avoid float64 everywhere (including MPS) while preserving float32 inputs.
             x_rgb = rgb.to(dtype=torch.float32)
-
-        rgb_flat = x_rgb.reshape(b_eff * seq_len, 3, height, width)
-        rgb_norm = (rgb_flat - self.rgb_mean) / self.rgb_std
+        rgb_norm = (x_rgb - self.rgb_mean) / self.rgb_std
+        n_frames = rgb_norm.shape[0]
 
         feats = self.backbone.forward_features(rgb_norm)
         spatial_tokens = feats[:, self.num_prefix_tokens :, :]
@@ -569,7 +634,7 @@ class VisualActionPolicy(nn.Module):
             )
 
         spatial_proj = self.spatial_proj(spatial_tokens) + self.spatial_pos_embed
-        spatial_2d = spatial_proj.transpose(1, 2).reshape(b_eff * seq_len, self.cfg.d_model, gh, gw)
+        spatial_2d = spatial_proj.transpose(1, 2).reshape(n_frames, self.cfg.d_model, gh, gw)
         spatial_map = self.spatial_conv(spatial_2d)
 
         # Pool dense spatial map: global mean + center 2x2 crosshair + learned attention queries.
@@ -580,9 +645,45 @@ class VisualActionPolicy(nn.Module):
         sl_x = slice(max(0, cx - 1), min(gw, cx + 1))
         crosshair_pool = spatial_map[:, :, sl_y, sl_x].mean(dim=(-2, -1))
         attn_pool = self.spatial_attn_pool(spatial_map.flatten(2).transpose(1, 2))
-        frame_visual = self.frame_pool_proj(torch.cat([mean_pool, crosshair_pool, attn_pool], dim=-1))
-        frame_visual = frame_visual.reshape(b_eff, seq_len, self.cfg.d_model)
+        frame_visual = self.frame_pool_proj(
+            torch.cat([mean_pool, crosshair_pool, attn_pool], dim=-1)
+        )
+        return frame_visual, spatial_map
 
+    def forward_from_frame_features(
+        self,
+        frame_visual: torch.Tensor,
+        prev_action: dict[str, torch.Tensor] | None = None,
+        *,
+        valid_frames: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Action logits from precomputed `encode_frames` features shaped `(B, T, D)` or `(B, V, T, D)`."""
+        if frame_visual.ndim not in (3, 4) or frame_visual.shape[-1] != self.cfg.d_model:
+            raise ValueError(
+                f"Expected frame_visual shape (B, T, {self.cfg.d_model}) or (B, V, T, {self.cfg.d_model}), "
+                f"got {tuple(frame_visual.shape)}"
+            )
+        leading_shape = tuple(int(x) for x in frame_visual.shape[:-1])
+        b_eff = math.prod(leading_shape[:-1])
+        h = self._temporal(
+            frame_visual.reshape(b_eff, leading_shape[-1], self.cfg.d_model),
+            prev_action,
+            valid_frames=valid_frames,
+            leading_shape=leading_shape,
+        )
+        return self._action_heads(h, leading_shape)
+
+    def _temporal(
+        self,
+        frame_visual: torch.Tensor,
+        prev_action: dict[str, torch.Tensor] | None,
+        *,
+        valid_frames: torch.Tensor | None,
+        leading_shape: tuple[int, ...],
+    ) -> torch.Tensor:
+        """Fuse `(b_eff, T, D)` frame features with previous actions and run the causal temporal blocks."""
+        b_eff, seq_len, _ = frame_visual.shape
+        device = frame_visual.device
         prev_tok = self._encode_prev_action(
             prev_action=prev_action,
             leading_shape=leading_shape,
@@ -590,7 +691,9 @@ class VisualActionPolicy(nn.Module):
             seq_len=seq_len,
             device=device,
         )
-        fused = self.fuse_norm(frame_visual + self.fuse_proj(torch.cat([frame_visual, prev_tok], dim=-1)))
+        fused = self.fuse_norm(
+            frame_visual + self.fuse_proj(torch.cat([frame_visual, prev_tok], dim=-1))
+        )
 
         if valid_frames is None:
             valid_flat = torch.ones((b_eff, seq_len), device=device, dtype=torch.bool)
@@ -613,33 +716,27 @@ class VisualActionPolicy(nn.Module):
         h = fused
         for block in self.temporal_blocks:
             h = block(h, cos=cos, sin=sin, causal_mask=causal_mask)
-        h = self.final_norm(h)
+        return self.final_norm(h)
 
-        outputs: dict[str, torch.Tensor] = {
-            "pitch_logits": self.pitch_head(h).float().reshape(*leading_shape, self.cfg.action_space.pitch_bins),
-            "yaw_logits": self.yaw_head(h).float().reshape(*leading_shape, self.cfg.action_space.yaw_bins),
-            "button_logits": self.button_head(h).float().reshape(*leading_shape, self.cfg.action_space.num_buttons),
-            "weapon_logits": self.weapon_head(h).float().reshape(*leading_shape, self.cfg.action_space.num_weapon_classes),
+    def _action_heads(
+        self, h: torch.Tensor, leading_shape: tuple[int, ...]
+    ) -> dict[str, torch.Tensor]:
+        as_cfg = self.cfg.action_space
+        return {
+            "pitch_logits": self.pitch_head(h).float().reshape(*leading_shape, as_cfg.pitch_bins),
+            "yaw_logits": self.yaw_head(h).float().reshape(*leading_shape, as_cfg.yaw_bins),
+            "button_logits": self.button_head(h)
+            .float()
+            .reshape(*leading_shape, as_cfg.num_buttons),
+            "weapon_logits": self.weapon_head(h)
+            .float()
+            .reshape(*leading_shape, as_cfg.num_weapon_classes),
         }
 
-        if return_aux and self.cfg.use_aux_heads:
-            heatmap_logits = self.aux_heatmap_head(spatial_map).squeeze(1).float().reshape(*leading_shape, gh, gw)
-            outputs["aux_enemy_heatmap_logits"] = heatmap_logits
-            outputs["aux_enemy_los_logits"] = self.aux_enemy_los_head(h).squeeze(-1).float().reshape(*leading_shape)
-            outputs["aux_crosshair_enemy_logits"] = (
-                self.aux_crosshair_enemy_head(h).squeeze(-1).float().reshape(*leading_shape)
-            )
-            outputs["aux_vital_preds"] = (
-                self.aux_vital_head(h).float().reshape(*leading_shape, self.cfg.num_vital_targets)
-            )
-            outputs["aux_weapon_logits"] = (
-                self.aux_weapon_head(h).float().reshape(*leading_shape, self.cfg.action_space.num_weapon_classes)
-            )
 
-        return outputs
-
-
-def build_policy_from_config(cfg: dict[str, Any] | str | Path) -> tuple[VisualActionPolicy, VisualActionPolicyConfig]:
+def build_policy_from_config(
+    cfg: dict[str, Any] | str | Path,
+) -> tuple[VisualActionPolicy, VisualActionPolicyConfig]:
     """Build `VisualActionPolicy` and `VisualActionPolicyConfig` from a YAML path or config dict."""
     if isinstance(cfg, (str, Path)):
         with open(cfg, encoding="utf-8") as f:
@@ -649,8 +746,12 @@ def build_policy_from_config(cfg: dict[str, Any] | str | Path) -> tuple[VisualAc
     else:
         raise TypeError(f"Expected dict, str, or Path for cfg, got {type(cfg)!r}")
 
-    model_section = dict(raw["model"]) if "model" in raw and isinstance(raw["model"], dict) else dict(raw)
-    as_section = dict(raw.get("action_space", {})) if isinstance(raw.get("action_space"), dict) else {}
+    model_section = (
+        dict(raw["model"]) if "model" in raw and isinstance(raw["model"], dict) else dict(raw)
+    )
+    as_section = (
+        dict(raw.get("action_space", {})) if isinstance(raw.get("action_space"), dict) else {}
+    )
 
     as_field_names = {f.name for f in fields(ActionSpaceConfig)}
     as_kwargs = {k: v for k, v in as_section.items() if k in as_field_names}
@@ -733,7 +834,9 @@ def compute_policy_losses(
         valid_mask = torch.ones(leading_shape, device=device, dtype=torch.bool)
 
     if button_pos_weight is None:
-        pos_w = action_space.default_button_pos_weight(device=device).clamp(min=0.0, max=float(button_pos_weight_cap))
+        pos_w = action_space.default_button_pos_weight(device=device).clamp(
+            min=0.0, max=float(button_pos_weight_cap)
+        )
     else:
         pos_w = button_pos_weight.to(device=device, dtype=torch.float32).clamp(
             min=0.0, max=float(button_pos_weight_cap)
@@ -794,14 +897,18 @@ def compute_policy_losses(
             gh, gw = hm_logits.shape[-2:]
             enemy_mask = batch["enemy_mask"].to(device=device, dtype=torch.float32)
             h_img, w_img = enemy_mask.shape[-2:]
-            pooled = F.adaptive_max_pool2d(enemy_mask.reshape(-1, 1, h_img, w_img), (gh, gw)).reshape(
-                *leading_shape, gh, gw
-            )
+            pooled = F.adaptive_max_pool2d(
+                enemy_mask.reshape(-1, 1, h_img, w_img), (gh, gw)
+            ).reshape(*leading_shape, gh, gw)
             hm_target = (pooled > 0.5).to(dtype=torch.float32)
             pos_w_t = torch.tensor([hm_pos_w], device=device, dtype=torch.float32)
-            hm_raw = F.binary_cross_entropy_with_logits(hm_logits, hm_target, pos_weight=pos_w_t, reduction="none")
+            hm_raw = F.binary_cross_entropy_with_logits(
+                hm_logits, hm_target, pos_weight=pos_w_t, reduction="none"
+            )
             hm_mask_f = valid_mask.unsqueeze(-1).unsqueeze(-1).to(dtype=torch.float32)
-            aux_heatmap_loss = (hm_raw * hm_mask_f).sum() / (valid_mask.to(torch.float32).sum() * (gh * gw)).clamp_min(1.0)
+            aux_heatmap_loss = (hm_raw * hm_mask_f).sum() / (
+                valid_mask.to(torch.float32).sum() * (gh * gw)
+            ).clamp_min(1.0)
             aux_total = aux_total + w_heatmap * aux_heatmap_loss
 
         vis = batch.get("visibility")
