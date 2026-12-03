@@ -427,33 +427,48 @@ def decode_clip_rgb_strided(
     return frames
 
 
-def load_round_rgb_from_hub(
-    hub: CounterStrikeHub,
+ClipLocator = Callable[[str, str], tuple[Path, Mapping[str, Sequence[int]]] | None]
+"""`locate(match_id, sample_key) -> (tar_path, tar_index) | None`; `tar_index` maps member name -> `(offset, size)`."""
+
+
+def _read_tar_member(tar_path: Path, offset: int, size: int) -> bytes:
+    with open(tar_path, "rb") as fh:
+        fh.seek(int(offset))
+        return fh.read(int(size))
+
+
+def load_round_rgb_from_clips(
+    clips: pd.DataFrame,
     er: EvalRoundData,
+    locate: ClipLocator,
     *,
     width: int,
     height: int,
     target_fps: int = 16,
+    player_ids: Sequence[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Lazily load `(10, K, 3, H, W)` uint8 RGB and `rgb_valid` `(10, K)` from HF tar clips.
+    """Load step-aligned RGB `(V, K, 3, H, W)` uint8 and `rgb_valid` `(V, K)` from `{sample_key}.rgb.mp4` clips.
 
-    Tolerates rounds with `<10` POVs in `hub.clips` and decodes only strided target frames.
+    `V = len(player_ids)` (default all 10 POVs, view `i` is `player_ids[i]`). Clips are aligned to the
+    round steps via `frame0_tick` / `frame_tick_stride`, and only strided target frames are decoded.
+    Clips whose `locate` returns `None` or whose tar index lacks the RGB member are skipped.
     """
+    pids = list(range(10)) if player_ids is None else [int(p) for p in player_ids]
+    view_of = {pid: v for v, pid in enumerate(pids)}
     k_len = len(er.ticks)
-    rgb = np.zeros((10, k_len, 3, height, width), dtype=np.uint8)
-    rgb_valid = np.zeros((10, k_len), dtype=bool)
-    if k_len == 0:
+    rgb = np.zeros((len(pids), k_len, 3, height, width), dtype=np.uint8)
+    rgb_valid = np.zeros((len(pids), k_len), dtype=bool)
+    if k_len == 0 or not pids:
         return rgb, rgb_valid
 
-    clips = hub.clips
     rows = clips[(clips["match_id"] == er.match_id) & (clips["round_idx"] == int(er.round_idx))]
     if len(rows) == 0:
         return rgb, rgb_valid
 
     start_tick = int(er.ticks[0])
     for row in rows.itertuples(index=False):
-        pid = int(row.player_id)
-        if not (0 <= pid < 10):
+        view = view_of.get(int(row.player_id))
+        if view is None:
             continue
 
         fps = int(row.fps)
@@ -481,14 +496,16 @@ def load_round_rgb_from_hub(
             continue
 
         sample_key = str(row.sample_key)
-        _, tar_path, tar_index = hub.find_shard_for_sample(er.match_id, sample_key)
-        member_name = f"{sample_key}.rgb.mp4"
-        if member_name not in tar_index:
+        located = locate(er.match_id, sample_key)
+        if located is None:
             continue
-        off, sz = tar_index[member_name]
-        raw_bytes = hub.read_tar_bytes(tar_path, off, sz)
+        tar_path, tar_index = located
+        member = tar_index.get(f"{sample_key}.rgb.mp4")
+        if member is None:
+            continue
+        off, sz = member
         decoded_steps = decode_clip_rgb_strided(
-            raw_bytes,
+            _read_tar_member(Path(tar_path), off, sz),
             start_frame=clip_start_raw,
             num_frames=clip_len_raw,
             stride=temporal_stride,
@@ -499,10 +516,32 @@ def load_round_rgb_from_hub(
         for step_idx, frame_chw in decoded_steps.items():
             k_pos = first_step + int(step_idx)
             if 0 <= k_pos < k_len:
-                rgb[pid, k_pos] = frame_chw
-                rgb_valid[pid, k_pos] = True
+                rgb[view, k_pos] = frame_chw
+                rgb_valid[view, k_pos] = True
 
     return rgb, rgb_valid
+
+
+def load_round_rgb_from_hub(
+    hub: CounterStrikeHub,
+    er: EvalRoundData,
+    *,
+    width: int,
+    height: int,
+    target_fps: int = 16,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lazily load `(10, K, 3, H, W)` uint8 RGB and `rgb_valid` `(10, K)` from HF tar clips.
+
+    Tolerates rounds with `<10` POVs in `hub.clips`; may download shards via `hub.find_shard_for_sample`.
+    """
+
+    def _locate(match_id: str, sample_key: str) -> tuple[Path, Mapping[str, Sequence[int]]]:
+        _, tar_path, tar_index = hub.find_shard_for_sample(match_id, sample_key)
+        return tar_path, tar_index
+
+    return load_round_rgb_from_clips(
+        hub.clips, er, _locate, width=width, height=height, target_fps=target_fps
+    )
 
 
 def _decode_shard_mp4(mp4_path: Path) -> np.ndarray:
@@ -1072,11 +1111,13 @@ def evaluate_stage2_policy(
 
 
 __all__ = [
+    "ClipLocator",
     "ShardRoundRGBIndex",
     "Stage2PolicyActionPredictor",
     "decode_clip_rgb_strided",
     "evaluate_stage2_policy",
     "load_eval_rounds_from_shards",
+    "load_round_rgb_from_clips",
     "load_round_rgb_from_hub",
     "make_lazy_rgb_obs_transform",
 ]

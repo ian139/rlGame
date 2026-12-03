@@ -20,11 +20,8 @@ import yaml
 from cs2rl.data.parquet_trajectory import (
     _KNIFE_IDS,
     _P_IDX,
-    _PISTOL_IDS,
-    _RIFLE_IDS,
-    _SMG_SHOTGUN_IDS,
-    _SNIPER_IDS,
     _UTIL_C4_IDS,
+    FIREARM_IDS,
     PLAYER_FEATURE_DIM,
     EvalRoundData,
     MatchTrajectory,
@@ -37,7 +34,6 @@ from cs2rl.models.action_space import ActionSpace
 from cs2rl.models.critic import SetIQLCritic
 from cs2rl.train.device import configure_mps_watermarks, device_memory_mb, pick_device
 
-_FIREARM_IDS: frozenset[int] = _RIFLE_IDS | _SNIPER_IDS | _SMG_SHOTGUN_IDS | _PISTOL_IDS
 _WASD_INDICES: tuple[int, ...] = tuple(BUTTON_INDEX[b] for b in ("forward", "back", "left", "right"))
 _MODIFIER_INDICES: tuple[int, ...] = tuple(BUTTON_INDEX[b] for b in ("jump", "duck", "walk"))
 _FIRE_IDX: int = BUTTON_INDEX["fire"]
@@ -1008,7 +1004,7 @@ def _is_firearm_weapon_id(wid: int) -> bool:
         return False
     if wid in _KNIFE_IDS or (500 <= wid <= 530) or wid in _UTIL_C4_IDS:
         return False
-    if wid in _FIREARM_IDS:
+    if wid in FIREARM_IDS:
         return True
     return False
 

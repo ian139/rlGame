@@ -41,11 +41,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--device",
         default=None,
         choices=(None, "cpu", "mps", "cuda"),
-        help="Device for Stage 1 critic scoring (default: auto MPS/CUDA/CPU)",
+        help="Device for Stage 1 critic and Stage 2b policy scoring (default: auto MPS/CUDA/CPU)",
     )
     parser.add_argument("--mps-high", type=float, default=0.25, help="MPS high watermark ratio")
     parser.add_argument("--mps-low", type=float, default=0.15, help="MPS low watermark ratio")
     parser.add_argument("--batch-size", type=int, default=2048, help="Critic inference batch size")
+    parser.add_argument(
+        "--policy-checkpoint",
+        default=SandboxConfig.policy_checkpoint_path,
+        help="Stage 2b VisualActionPolicy checkpoint for the bot-vs-human policy overlay",
+    )
+    parser.add_argument(
+        "--no-policy",
+        action="store_true",
+        help="Disable the Stage 2b policy overlay",
+    )
     parser.add_argument(
         "--open-browser",
         action="store_true",
@@ -93,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         mps_low=args.mps_low,
         batch_size=args.batch_size,
         map_assets_dir=args.map_assets_dir,
+        policy_checkpoint_path=None if args.no_policy else args.policy_checkpoint,
     )
     service = SandboxService.from_config(cfg)
     caps = service.capabilities()

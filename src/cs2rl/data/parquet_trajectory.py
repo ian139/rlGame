@@ -183,6 +183,8 @@ _PISTOL_IDS: frozenset[int] = frozenset({1, 4, 61, 32, 36, 30, 3, 2, 63, 64, 31}
 _KNIFE_IDS: frozenset[int] = frozenset({42, 59})
 _UTIL_C4_IDS: frozenset[int] = frozenset({43, 44, 45, 46, 47, 48, 49})
 _HE_MOLO_IDS: frozenset[int] = frozenset({44, 46, 48})
+# Weapons that fire bullets (rifles, snipers, SMGs/shotguns, pistols incl. Zeus).
+FIREARM_IDS: frozenset[int] = _RIFLE_IDS | _SNIPER_IDS | _SMG_SHOTGUN_IDS | _PISTOL_IDS
 
 _STATE_PROJECTED_COLS: tuple[str, ...] = (
     "tick",
@@ -3020,6 +3022,7 @@ def compute_eval_round_rewards(
 
 __all__ = [
     "EvalRoundData",
+    "FIREARM_IDS",
     "GLOBAL_FEATURE_DIM",
     "GLOBAL_UNSCALED_MASK",
     "MAP_NAMES",

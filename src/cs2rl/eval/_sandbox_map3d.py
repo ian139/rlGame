@@ -14,6 +14,8 @@ MAP3D_JS = r"""
   const canvas = document.getElementById("map3dCanvas");
   const radarCanvas = document.getElementById("radarCanvas");
   const labelsEl = document.getElementById("map3dLabels");
+  const crosshairEl = document.getElementById("povCrosshair");
+  const botXhairEl = document.getElementById("povBotXhair");
   const statusEl = document.getElementById("map3dStatus");
   const controlsEl = document.getElementById("map3dControls");
   const viewBar = document.getElementById("viewBar");
@@ -28,8 +30,12 @@ MAP3D_JS = r"""
   const PLAYER_WIDTH = 32;
   const CUT_MARGIN = 130;
   const CUT_MODES = ["all", "focus", "off"];
-  const TEAM_RGB = { CT: [0.29, 0.64, 1.0], T: [0.96, 0.65, 0.14] };
-  const BG = [0.04, 0.055, 0.08];
+  const hexRgb = (hex) => {
+    const n = parseInt(hex.slice(1), 16);
+    return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+  };
+  const TEAM_RGB = { CT: hexRgb(Sandbox.theme.ct), T: hexRgb(Sandbox.theme.t) };
+  const BG = hexRgb(Sandbox.theme.inset);
 
   const view = {
     mode: "2d",
@@ -381,6 +387,10 @@ void main() {
 
     // Camera
     const pov = view.cam === "pov" && focus && focus.alive;
+    if (crosshairEl) {
+      crosshairEl.style.display = pov ? "flex" : "none";
+      crosshairEl.classList.toggle("scoped", Boolean(pov && focus.scoped));
+    }
     let eye;
     let viewM;
     let proj;
@@ -390,6 +400,19 @@ void main() {
       viewM = lookAt(eye, [eye[0] + d[0], eye[1] + d[1], eye[2] + d[2]], [0, 0, 1]);
       const fovDeg = focus.scoped ? (SCOPED_FOV_DEG[focus.zoom] || SCOPED_FOV_DEG[0]) : POV_FOV_DEG;
       proj = perspective((fovDeg * Math.PI) / 180, w / h, 4, 30000);
+      // Stage 2b ghost crosshair: the bot's predicted aim delta projected onto the screen
+      // (yaw + turns left, so it moves the ghost left; pitch + looks down).
+      const bot = Sandbox.botAimDelta ? Sandbox.botAimDelta(focusId, Sandbox.state.step) : null;
+      if (botXhairEl) {
+        botXhairEl.style.display = bot ? "block" : "none";
+        if (bot) {
+          const f = h / 2 / Math.tan((fovDeg * Math.PI) / 360);
+          const clampTo = (v, lim) => Math.max(-lim, Math.min(lim, v));
+          const dx = clampTo(-f * Math.tan((bot.yaw * Math.PI) / 180), w / 2 - 10);
+          const dy = clampTo(f * Math.tan((bot.pitch * Math.PI) / 180), h / 2 - 10);
+          botXhairEl.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
+        }
+      }
     } else {
       if (view.follow && focusPlaced) {
         view.target = [focus.x, focus.y, focus.z + 40];
@@ -551,6 +574,36 @@ void main() {
       const c = TEAM_RGB[team];
       drawLines(pts, [c[0], c[1], c[2], 0.9]);
     }
+    // Gunshots: a fading tracer from the muzzle along the view direction and a muzzle flash.
+    // The POV player is skipped (it would sit on the camera); their crosshair kicks instead.
+    const shotsOn = Boolean(Sandbox.shotAge) && Sandbox.state.layers.shots !== false;
+    if (shotsOn) {
+      for (const p of drawn) {
+        const age = Sandbox.shotAge(rep, Sandbox.state.step, p.id);
+        if (age < 0) continue;
+        const fade = 1 - age / Sandbox.SHOT_FADE_STEPS;
+        const d = viewDir(p);
+        const tgt = p.aim_err != null && p.aim_err <= 10 ? byId.get(p.aim_target) : null;
+        const range = tgt
+          ? Math.hypot(tgt.x - p.x, tgt.y - p.y, eyeZ(tgt) - eyeZ(p))
+          : Sandbox.TRACER_UNITS;
+        const mz = eyeZ(p) - 6;
+        const m = [p.x + d[0] * 30, p.y + d[1] * 30, mz + d[2] * 30];
+        drawLines(
+          [m[0], m[1], m[2], m[0] + d[0] * range, m[1] + d[1] * range, m[2] + d[2] * range],
+          // Near-white so tracers stand apart from the faint yellow line-of-sight links.
+          [1.0, 0.98, 0.88, fade],
+        );
+        const s = 6 + 10 * fade;
+        drawBox(boxModel(m[0], m[1], m[2] - s / 2, s, s, s, 0), 2, [1.0, 0.92, 0.6, 0.85 * fade]);
+      }
+    }
+    if (crosshairEl) {
+      crosshairEl.classList.toggle(
+        "firing",
+        Boolean(pov && shotsOn && Sandbox.shotAge(rep, Sandbox.state.step, focusId) === 0),
+      );
+    }
     if (Sandbox.state.layers.los && frame.los_links) {
       const pts = [];
       for (const [a, b] of frame.los_links) {
@@ -675,7 +728,10 @@ void main() {
     const is3d = view.mode === "3d";
     canvas.style.display = is3d ? "block" : "none";
     if (labelsEl) labelsEl.style.display = is3d ? "block" : "none";
+    if (crosshairEl && !is3d) crosshairEl.style.display = "none";
     if (radarCanvas) radarCanvas.style.display = is3d ? "none" : "block";
+    const zoomCtl = document.getElementById("radarZoomCtl");
+    if (zoomCtl) zoomCtl.style.display = is3d ? "none" : "";
     if (controlsEl) controlsEl.style.display = is3d ? "inline-flex" : "none";
     if (!is3d) setStatus("");
   }

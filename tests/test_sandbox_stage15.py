@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import urllib.error
 import urllib.request
@@ -29,6 +30,8 @@ from cs2rl.eval.sandbox import (
     SandboxRoundContext,
     SandboxService,
     Stage1CriticOverlayProvider,
+    _extract_shots,
+    aim_error_deg,
     build_replay_payload,
     create_sandbox_server,
     weapon_name,
@@ -126,12 +129,24 @@ def _write_synthetic_cached_match(
                 act[b] = b == "fire" and pid == 0 and tk == 1028
             action_rows.append(act)
 
-    pq.write_table(pa.Table.from_pandas(pd.DataFrame(state_rows), preserve_index=False), lbl_dir / "states.parquet")
-    pq.write_table(pa.Table.from_pandas(pd.DataFrame(action_rows), preserve_index=False), lbl_dir / "actions.parquet")
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame(state_rows), preserve_index=False),
+        lbl_dir / "states.parquet",
+    )
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame(action_rows), preserve_index=False),
+        lbl_dir / "actions.parquet",
+    )
 
     events_rows = [
         {"tick": 980, "round_idx": 0, "event": "round_start", "winner": None, "reason": None},
-        {"tick": freeze_tick, "round_idx": 0, "event": "round_freeze_end", "winner": None, "reason": None},
+        {
+            "tick": freeze_tick,
+            "round_idx": 0,
+            "event": "round_freeze_end",
+            "winner": None,
+            "reason": None,
+        },
         {
             "tick": 1020,
             "round_idx": 0,
@@ -181,7 +196,10 @@ def _write_synthetic_cached_match(
             "reason": "bomb_defused",
         },
     ]
-    pq.write_table(pa.Table.from_pandas(pd.DataFrame(events_rows), preserve_index=False), lbl_dir / "events.parquet")
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame(events_rows), preserve_index=False),
+        lbl_dir / "events.parquet",
+    )
 
     # Visibility annotation: CT player 0 sees T player 5 at tick 1028.
     vis_schema = pa.schema(
@@ -426,3 +444,50 @@ def test_pluggable_overlay_and_rollout_providers_over_http(tmp_path: Path) -> No
         server.shutdown()
         server.server_close()
         thread.join(timeout=3.0)
+
+
+def _player(
+    x: float, y: float, z: float, *, yaw: float = 0.0, pitch: float = 0.0, duck: float = 0.0
+) -> dict[str, Any]:
+    return {"x": x, "y": y, "z": z, "yaw": yaw, "pitch": pitch, "duck": duck}
+
+
+def test_aim_error_uses_cs2_angle_conventions() -> None:
+    target = _player(1000.0, 0.0, 0.0)
+    # Standing at the same height, looking straight down +x: crosshair is on the head.
+    assert aim_error_deg(_player(0.0, 0.0, 0.0), target) == pytest.approx(0.0, abs=1e-6)
+    # Yaw 90 looks down +y, a quarter turn away from a target on +x.
+    assert aim_error_deg(_player(0.0, 0.0, 0.0, yaw=90.0), target) == pytest.approx(90.0)
+    # Target 1000 units above eye level: positive pitch looks down (away), negative looks up (onto it).
+    high = _player(1000.0, 0.0, 1000.0)
+    assert aim_error_deg(_player(0.0, 0.0, 0.0, pitch=-45.0), high) == pytest.approx(0.0, abs=1e-6)
+    assert aim_error_deg(_player(0.0, 0.0, 0.0, pitch=45.0), high) == pytest.approx(90.0)
+    # A fully crouched target's head drops by the crouch amount (18 units over 1000 units).
+    crouched = _player(1000.0, 0.0, 0.0, duck=1.0)
+    assert aim_error_deg(_player(0.0, 0.0, 0.0), crouched) == pytest.approx(
+        math.degrees(math.atan2(18.0, 1000.0))
+    )
+
+
+def test_shots_keep_gunfire_only_and_map_to_next_sample() -> None:
+    ticks = np.array([100, 104, 108, 112], dtype=np.int64)
+    events = pd.DataFrame(
+        {
+            "event": [
+                "weapon_fire",
+                "weapon_fire",
+                "weapon_fire",
+                "weapon_fire",
+                "player_hurt",
+                "weapon_fire",
+            ],
+            "tick": [101, 104, 109, 110, 105, 99],
+            "player_id": [3, 7, 3, 4, 7, 3],
+            # USP-S, AK-47, knife, smoke grenade, (hurt), USP-S before the first sample
+            "weapon_id": [61, 7, 515, 45, 7, 61],
+        }
+    )
+    # 101 rounds up to the sample at 104; 104 lands on its own sample; knife, grenade,
+    # non-fire rows and shots outside the sampled range are dropped.
+    assert _extract_shots(events, ticks=ticks) == {(1, 3), (1, 7)}
+    assert _extract_shots(events.drop(columns=["weapon_id"]), ticks=ticks) == set()

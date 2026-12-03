@@ -23,26 +23,39 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>CS2RL Sandbox — Stage 1.5 Replay & Telemetry Inspector</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<!-- Non-blocking: offline or firewalled clients render immediately with fallback fonts. -->
+<link rel="stylesheet" media="print" onload="this.media='all'" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Saira+Condensed:wght@500;600;700;800&family=Saira+Semi+Condensed:wght@400;500;600;700&family=Saira+Stencil+One&display=swap" />
 <style>
+  /* CS2's UI face is Valve's proprietary Stratum2: used when installed locally, else the
+     open Saira family (closest squared-condensed match) carries the same HUD feel. */
   :root {
-    --bg: #0c1017;
-    --panel: #141a23;
-    --panel-alt: #1a2230;
-    --border: #283244;
-    --text: #e6edf3;
-    --muted: #8b98ac;
-    --ct: #4aa3ff;
-    --ct-bg: rgba(74, 163, 255, 0.14);
-    --t: #f5a623;
-    --t-bg: rgba(245, 166, 35, 0.14);
-    --pos: #3fb950;
-    --neg: #f85149;
-    --warn: #e3b341;
-    --cyan: #56d4dd;
-    --accent: #7c9cff;
-    --radius: 8px;
-    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --bg: #050608;
+    --panel: #0a0c0f;
+    --panel-alt: #0e1115;
+    --inset: #07090b;
+    --line: #1a1f26;
+    --line-strong: #2a313b;
+    --tick: #56606d;
+    --text: #ece9e2;
+    --muted: #9ba3ae;
+    --dim: #6b7380;
+    --ct: #5e9bea;
+    --ct-bg: rgba(94, 155, 234, 0.12);
+    --t: #e8a93c;
+    --t-bg: rgba(232, 169, 60, 0.12);
+    --pos: #4fd17a;
+    --neg: #ff4d4d;
+    --warn: #ffc23d;
+    --cyan: #4fd6e0;
+    --hurt: #ff8a3d;
+    --xhair: #39ff14;
+    --font-display: "Stratum2", "Saira Condensed", "Barlow Condensed", "Arial Narrow", sans-serif;
+    --font-sans: "Stratum2", "Saira Semi Condensed", "Saira", system-ui, sans-serif;
+    --font-stencil: "Saira Stencil One", "Stratum2", "Saira Condensed", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
   }
   * { box-sizing: border-box; }
   html, body {
@@ -54,106 +67,191 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     font-size: 13px;
     line-height: 1.4;
     overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
   }
+  /* Dot-grid field with faint CT (left) / T (right) glow behind everything. */
+  body::before,
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+  }
+  body::before {
+    background-image: radial-gradient(rgba(255, 255, 255, 0.07) 1px, transparent 1.3px);
+    background-size: 22px 22px;
+    -webkit-mask-image: radial-gradient(ellipse 85% 70% at 50% 20%, #000 25%, transparent 80%);
+    mask-image: radial-gradient(ellipse 85% 70% at 50% 20%, #000 25%, transparent 80%);
+  }
+  body::after {
+    background:
+      radial-gradient(900px 520px at -5% -10%, rgba(94, 155, 234, 0.09), transparent 60%),
+      radial-gradient(900px 520px at 105% -10%, rgba(232, 169, 60, 0.07), transparent 60%);
+  }
+  ::selection { background: var(--t); color: #000; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--line-strong); }
+
   button, select {
-    font-family: inherit;
+    font-family: var(--font-display);
     font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
     color: var(--text);
     background: var(--panel-alt);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 5px 9px;
+    border: 1px solid var(--line-strong);
+    border-radius: 0;
+    padding: 6px 12px;
     cursor: pointer;
     outline: none;
+    transition: border-color 0.15s var(--ease), background 0.15s var(--ease), color 0.15s var(--ease);
   }
-  button:hover, select:hover { border-color: #465775; }
+  select {
+    -webkit-appearance: none;
+    appearance: none;
+    font-family: var(--font-mono);
+    font-weight: 500;
+    font-size: 11.5px;
+    letter-spacing: 0.02em;
+    text-transform: none;
+    padding-right: 26px;
+    max-width: 340px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='5'%3E%3Cpath d='M0 0l4 5 4-5z' fill='%237c838d'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 9px center;
+  }
+  select option { background: var(--panel); color: var(--text); }
+  button:hover, select:hover { border-color: var(--muted); }
+  button:focus-visible, select:focus-visible { outline: 1px solid var(--text); outline-offset: 2px; }
   button.primary {
-    background: #1f4b8f;
-    border-color: #3b76d4;
-    color: #fff;
-    font-weight: 600;
+    background: var(--text);
+    border-color: var(--text);
+    color: var(--bg);
   }
-  button.primary:hover { background: #295cab; }
-  button.active {
-    background: rgba(124, 156, 255, 0.22);
-    border-color: var(--accent);
-    color: #fff;
-  }
-  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.primary:hover { background: #fff; border-color: #fff; }
+  button.active { border-color: var(--text); color: #fff; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
 
   .app {
+    position: relative;
+    z-index: 1;
     display: flex;
     flex-direction: column;
     min-height: 100vh;
-    padding: 10px 12px 14px;
-    gap: 10px;
-    max-width: 1680px;
+    padding: 0 16px 18px;
+    gap: 12px;
+    max-width: 1720px;
     margin: 0 auto;
   }
 
   /* Top control bar */
   .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 8px 12px;
+    align-items: stretch;
+    margin: 0 -16px;
+    background: rgba(5, 6, 8, 0.82);
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
   }
   .brand {
-    font-weight: 700;
-    font-size: 14px;
-    letter-spacing: 0.3px;
-    margin-right: 6px;
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 11px;
+    padding: 10px 20px 10px 18px;
+    border-right: 1px solid var(--line);
   }
-  .badge {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    padding: 2px 6px;
-    border-radius: 999px;
-    background: rgba(124, 156, 255, 0.16);
-    border: 1px solid rgba(124, 156, 255, 0.4);
-    color: #b7c8ff;
+  .brand-mark { width: 26px; height: 26px; color: var(--t); flex-shrink: 0; }
+  .brand-word {
+    font-family: var(--font-stencil);
+    font-size: 24px;
+    line-height: 1;
+    letter-spacing: 0.03em;
   }
-  .badge.ct { background: var(--ct-bg); border-color: var(--ct); color: var(--ct); }
-  .badge.t { background: var(--t-bg); border-color: var(--t); color: var(--t); }
-  .badge.ok { background: rgba(63,185,80,0.16); border-color: var(--pos); color: var(--pos); }
-  .badge.warn { background: rgba(227,179,65,0.16); border-color: var(--warn); color: var(--warn); }
-
+  .brand-word em { font-style: normal; color: var(--t); }
   .picker-group {
     display: flex;
-    align-items: center;
-    gap: 6px;
+    align-items: stretch;
     flex-wrap: wrap;
   }
-  .picker-group label {
-    color: var(--muted);
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.4px;
+  .field {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    padding: 6px 14px;
+    border-right: 1px solid var(--line);
   }
+  .field label {
+    font-family: var(--font-mono);
+    font-size: 9px;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .field select {
+    border-color: transparent;
+    background-color: transparent;
+    padding: 1px 20px 1px 0;
+    background-position: right 3px center;
+  }
+  .field select:hover { border-color: transparent; color: #fff; }
   .topbar-right {
     margin-left: auto;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 14px;
+    padding: 0 16px;
   }
+  .status-wrap { display: inline-flex; align-items: center; gap: 8px; }
+  /* Status light: amber pulsing while loading, green when the critic is live,
+     grey for replay-only (no critic), red on errors. */
+  .live-dot {
+    width: 7px;
+    height: 7px;
+    background: var(--warn);
+    box-shadow: 0 0 8px var(--warn);
+    animation: blink 1s infinite;
+  }
+  .live-dot[data-state="ok"] { background: var(--pos); box-shadow: 0 0 8px var(--pos); animation: none; }
+  .live-dot[data-state="idle"] { background: var(--dim); box-shadow: none; animation: none; }
+  .live-dot[data-state="error"] { background: var(--neg); box-shadow: 0 0 8px var(--neg); animation: none; }
+  @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
   .status-text {
     color: var(--muted);
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 12px;
+    letter-spacing: 0.02em;
   }
+
+  .badge {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 500;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    padding: 2px 7px;
+    border: 1px solid var(--line-strong);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .badge.ct { background: var(--ct-bg); border-color: rgba(94, 155, 234, 0.5); color: var(--ct); }
+  .badge.t { background: var(--t-bg); border-color: rgba(232, 169, 60, 0.5); color: var(--t); }
+  .badge.ok { background: rgba(79, 209, 122, 0.1); border-color: rgba(79, 209, 122, 0.45); color: var(--pos); }
+  .badge.warn { background: rgba(255, 194, 61, 0.1); border-color: rgba(255, 194, 61, 0.45); color: var(--warn); }
 
   /* Main content grid */
   .main-grid {
     display: grid;
     grid-template-columns: minmax(420px, 1.05fr) minmax(380px, 0.95fr);
-    gap: 10px;
+    gap: 12px;
     align-items: stretch;
   }
   @media (max-width: 1060px) {
@@ -161,95 +259,215 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
   }
 
   .card {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
+    position: relative;
+    background: linear-gradient(180deg, rgba(14, 17, 21, 0.94), rgba(8, 10, 12, 0.94));
+    border: 1px solid var(--line);
     display: flex;
     flex-direction: column;
-    overflow: hidden;
   }
-  .card-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 7px 11px;
-    background: var(--panel-alt);
-    border-bottom: 1px solid var(--border);
-    font-weight: 600;
-    font-size: 12px;
+  /* Registration brackets on opposite corners. */
+  .card::before,
+  .card::after {
+    content: "";
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    border: 0 solid var(--tick);
+    pointer-events: none;
   }
-  .card-header .controls {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
+  .card::before { top: -1px; left: -1px; border-top-width: 1px; border-left-width: 1px; }
+  .card::after { bottom: -1px; right: -1px; border-bottom-width: 1px; border-right-width: 1px; }
   .toggle-chip {
+    font-family: var(--font-mono);
     font-size: 11px;
-    padding: 2px 7px;
-    border-radius: 5px;
-    border: 1px solid var(--border);
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    padding: 3px 8px;
+    border: 1px solid var(--line);
     background: transparent;
-    color: var(--muted);
+    color: var(--dim);
+  }
+  .toggle-chip::before {
+    content: "";
+    display: inline-block;
+    width: 5px;
+    height: 5px;
+    margin-right: 6px;
+    vertical-align: 1px;
+    background: var(--line-strong);
+    transition: background 0.15s var(--ease), box-shadow 0.15s var(--ease);
   }
   .toggle-chip.on {
     color: var(--text);
-    border-color: var(--accent);
-    background: rgba(124, 156, 255, 0.16);
+    border-color: var(--line-strong);
+    background: rgba(255, 255, 255, 0.03);
   }
+  .toggle-chip.on::before { background: var(--xhair); box-shadow: 0 0 6px rgba(57, 255, 20, 0.6); }
 
   /* Radar panel */
   .radar-wrap {
     position: relative;
-    padding: 8px;
+    padding: 10px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
     flex: 1;
   }
+  /* CS2-style top HUD: team blocks flank the round clock. */
   .score-banner {
     display: grid;
     grid-template-columns: 1fr auto 1fr;
-    align-items: center;
-    background: #10151e;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 6px 12px;
-    font-family: var(--font-mono);
+    align-items: stretch;
+    background: var(--inset);
+    border: 1px solid var(--line);
   }
-  .score-side { display: flex; align-items: center; gap: 10px; }
-  .score-side.right { justify-content: flex-end; }
-  .score-num { font-size: 18px; font-weight: 700; }
+  .score-side {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 6px 14px;
+  }
+  .score-side.left {
+    background: linear-gradient(90deg, rgba(94, 155, 234, 0.18), transparent 85%);
+    box-shadow: inset 3px 0 0 var(--ct);
+  }
+  .score-side.right {
+    justify-content: flex-end;
+    background: linear-gradient(270deg, rgba(232, 169, 60, 0.18), transparent 85%);
+    box-shadow: inset -3px 0 0 var(--t);
+  }
+  .team-tag {
+    font-family: var(--font-display);
+    font-weight: 800;
+    font-size: 13px;
+    letter-spacing: 0.16em;
+  }
+  .team-tag.ct { color: var(--ct); }
+  .team-tag.t { color: var(--t); }
+  .score-num {
+    font-family: var(--font-display);
+    font-size: 32px;
+    font-weight: 800;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
   .score-num.ct { color: var(--ct); }
   .score-num.t { color: var(--t); }
-  .pips { display: flex; gap: 4px; }
-  .pip { width: 8px; height: 8px; border-radius: 2px; background: #263144; }
-  .pip.ct.alive { background: var(--ct); }
-  .pip.t.alive { background: var(--t); }
+  .pips { display: flex; gap: 3px; }
+  .pip { width: 6px; height: 16px; background: #262c35; transform: skewX(-14deg); }
+  .pip.ct.alive { background: var(--ct); box-shadow: 0 0 6px rgba(94, 155, 234, 0.5); }
+  .pip.t.alive { background: var(--t); box-shadow: 0 0 6px rgba(232, 169, 60, 0.5); }
   .clock-box {
+    position: relative;
     text-align: center;
-    padding: 0 12px;
+    min-width: 160px;
+    padding: 6px 20px;
+    background: #0d1014;
+    border-left: 1px solid var(--line);
+    border-right: 1px solid var(--line);
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.15s var(--ease);
   }
-  .clock-time { font-size: 16px; font-weight: 700; }
-  .clock-sub { font-size: 10px; color: var(--muted); }
-  .bomb-alert {
-    color: var(--neg);
+  .clock-box:hover { background: #151a21; }
+  /* Count direction marker; click the clock to flip it. */
+  .clock-mode { position: absolute; top: 5px; right: 7px; font-size: 9px; color: var(--dim); }
+  .clock-box:hover .clock-mode { color: var(--text); }
+  .clock-time {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 30px;
+    font-family: var(--font-display);
+    font-size: 28px;
     font-weight: 700;
-    animation: pulse 1s infinite;
+    line-height: 1;
+    letter-spacing: 0.04em;
+    font-variant-numeric: tabular-nums;
   }
-  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+  .clock-sub {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-top: 4px;
+  }
+  /* Round clock states (data-bomb on .clock-box). The timer keeps its slot; the bomb shows as
+     an icon on the line below, blinking through the last 10 s (faster in the last 5 s). */
+  .clock-box.low #roundClock,
+  .clock-box[data-bomb="planted"] #roundClock,
+  .clock-box[data-bomb="critical"] #roundClock,
+  .clock-box[data-bomb="exploded"] #roundClock { color: var(--neg); }
+  .clock-box[data-bomb="defused"] #roundClock { color: var(--cyan); }
+  .clock-sub { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 16px; }
+  .c4-icon, .boom-icon { display: none; height: 15px; width: auto; flex-shrink: 0; }
+  .clock-sub.planted .c4-icon,
+  .clock-sub.critical .c4-icon { display: block; color: var(--neg); }
+  .clock-sub.defused .c4-icon { display: block; color: var(--cyan); }
+  .clock-sub.critical .c4-icon {
+    filter: drop-shadow(0 0 4px var(--neg));
+    animation: c4-blink var(--c4-blink, 0.6s) steps(1, end) infinite;
+  }
+  @keyframes c4-blink { 0% { opacity: 1; } 50% { opacity: 0.12; } }
+  .clock-box[data-bomb="exploded"] { animation: boom-flash 0.8s ease-out; }
+  .clock-sub.exploded .boom-icon {
+    display: block;
+    height: 18px;
+    color: var(--warn);
+    animation: boom-pop 0.6s var(--ease) both, boom-glow 1.4s ease-in-out 0.6s infinite;
+  }
+  @keyframes boom-pop {
+    0% { transform: scale(0.3) rotate(-25deg); opacity: 0; }
+    60% { transform: scale(1.4); opacity: 1; }
+    100% { transform: scale(1); }
+  }
+  @keyframes boom-glow {
+    0%, 100% { filter: drop-shadow(0 0 2px var(--warn)); }
+    50% { filter: drop-shadow(0 0 7px var(--neg)); }
+  }
+  @keyframes boom-flash { 0% { background: rgba(255, 194, 61, 0.45); } 100% { background: #0d1014; } }
+  .clock-sub.planted, .clock-sub.critical { color: var(--neg); font-weight: 700; }
+  .clock-sub.defused { color: var(--cyan); font-weight: 700; }
+  .clock-sub.exploded { color: var(--warn); font-weight: 700; }
 
   .radar-canvas-box {
     position: relative;
     width: 100%;
     aspect-ratio: 1 / 1;
-    max-height: 540px;
-    background: #0a0e14;
-    border: 1px solid var(--border);
-    border-radius: 6px;
+    max-height: 560px;
+    background: var(--inset);
+    border: 1px solid var(--line);
     overflow: hidden;
     margin: 0 auto;
+  }
+  /* Vignette + faint scanlines, then corner reticle brackets, above the canvases. */
+  .radar-canvas-box::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 2;
+    background:
+      radial-gradient(ellipse at center, transparent 58%, rgba(0, 0, 0, 0.5)),
+      repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.018) 0 1px, transparent 1px 3px);
+  }
+  .radar-canvas-box::before {
+    content: "";
+    position: absolute;
+    inset: 10px;
+    pointer-events: none;
+    z-index: 3;
+    opacity: 0.7;
+    background:
+      linear-gradient(var(--tick), var(--tick)) left top / 16px 1px no-repeat,
+      linear-gradient(var(--tick), var(--tick)) left top / 1px 16px no-repeat,
+      linear-gradient(var(--tick), var(--tick)) right top / 16px 1px no-repeat,
+      linear-gradient(var(--tick), var(--tick)) right top / 1px 16px no-repeat,
+      linear-gradient(var(--tick), var(--tick)) left bottom / 16px 1px no-repeat,
+      linear-gradient(var(--tick), var(--tick)) left bottom / 1px 16px no-repeat,
+      linear-gradient(var(--tick), var(--tick)) right bottom / 16px 1px no-repeat,
+      linear-gradient(var(--tick), var(--tick)) right bottom / 1px 16px no-repeat;
   }
   #radarCanvas {
     width: 100%;
@@ -257,6 +475,36 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     display: block;
     cursor: crosshair;
   }
+  .radar-canvas-box.zoomed #radarCanvas { cursor: grab; }
+  #radarCanvas.panning { cursor: grabbing; }
+  /* 2D zoom controls, bottom-left (the killfeed owns the top-right). */
+  .zoom-ctl {
+    position: absolute;
+    left: 12px;
+    bottom: 12px;
+    z-index: 5;
+    display: flex;
+    border: 1px solid var(--line-strong);
+    background: rgba(5, 6, 8, 0.78);
+    -webkit-backdrop-filter: blur(4px);
+    backdrop-filter: blur(4px);
+  }
+  .zoom-ctl button {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0;
+    text-transform: none;
+    padding: 3px 9px;
+    border: 0;
+    border-right: 1px solid var(--line);
+    background: transparent;
+    color: var(--text);
+  }
+  .zoom-ctl button:last-child { border-right: 0; }
+  .zoom-ctl button:hover { background: rgba(255, 255, 255, 0.07); }
+  .zoom-ctl #zoomLevel { min-width: 52px; color: var(--muted); }
+  .zoom-ctl #zoomFollow.on { background: var(--text); color: var(--bg); }
   #map3dCanvas {
     position: absolute;
     inset: 0;
@@ -269,6 +517,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
   #map3dLabels {
     position: absolute;
     inset: 0;
+    z-index: 4;
     display: none;
     pointer-events: none;
     overflow: hidden;
@@ -278,21 +527,78 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     transform: translate(-50%, -100%);
     font-family: var(--font-mono);
     font-size: 10px;
-    padding: 0 4px;
-    border-radius: 3px;
-    background: rgba(10, 14, 20, 0.72);
+    font-weight: 700;
+    padding: 0 5px;
+    background: rgba(5, 6, 8, 0.78);
+    border-left: 2px solid currentColor;
     white-space: nowrap;
   }
   .map3d-label.ct { color: var(--ct); }
   .map3d-label.t { color: var(--t); }
   .map3d-label.focus { color: #fff; outline: 1px solid rgba(255, 255, 255, 0.55); }
+  #povCrosshair {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    display: none;
+    pointer-events: none;
+    align-items: center;
+    justify-content: center;
+  }
+  #povCrosshair .xhair-normal {
+    position: relative;
+    width: 22px;
+    height: 22px;
+  }
+  #povCrosshair .xhair-normal { transition: transform 0.06s ease-out; }
+  #povCrosshair .xhair-arm {
+    position: absolute;
+    background: var(--xhair);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.85);
+  }
+  /* Recoil kick on the POV crosshair while the focused player is firing. */
+  #povCrosshair.firing .xhair-normal { transform: scale(1.6); }
+  #povCrosshair.firing .xhair-arm { background: #fff; box-shadow: 0 0 6px var(--warn), 0 0 0 1px rgba(0, 0, 0, 0.85); }
+  #povCrosshair .xhair-arm.top    { left: 10px; top: 0; width: 2px; height: 7px; }
+  #povCrosshair .xhair-arm.bottom { left: 10px; bottom: 0; width: 2px; height: 7px; }
+  #povCrosshair .xhair-arm.left   { top: 10px; left: 0; width: 7px; height: 2px; }
+  #povCrosshair .xhair-arm.right  { top: 10px; right: 0; width: 7px; height: 2px; }
+  #povCrosshair .xhair-scope {
+    display: none;
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(circle, transparent 42%, rgba(0, 0, 0, 0.82) 52%);
+  }
+  #povCrosshair .xhair-scope::before,
+  #povCrosshair .xhair-scope::after {
+    content: "";
+    position: absolute;
+    background: rgba(0, 0, 0, 0.85);
+  }
+  #povCrosshair .xhair-scope::before { left: 0; right: 0; top: 50%; height: 1px; }
+  #povCrosshair .xhair-scope::after  { top: 0; bottom: 0; left: 50%; width: 1px; }
+  #povCrosshair.scoped .xhair-normal { display: none; }
+  #povCrosshair.scoped .xhair-scope  { display: block; }
+  /* Where the Stage 2b bot would aim next, relative to the human crosshair. */
+  #povBotXhair {
+    display: none;
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 14px;
+    height: 14px;
+    margin: -7px 0 0 -7px;
+    border: 1.5px dashed var(--cyan);
+    border-radius: 50%;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6);
+  }
   .view-bar {
     display: flex;
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
   }
-  .view-bar .group { display: inline-flex; gap: 6px; align-items: center; }
+  .view-bar .group { display: inline-flex; gap: 4px; align-items: center; }
   .view-status {
     margin-left: auto;
     font-family: var(--font-mono);
@@ -302,74 +608,105 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
 
   /* Telemetry HUD panel */
   .hud-body {
-    padding: 8px 10px;
+    padding: 10px 12px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 12px;
     flex: 1;
   }
-  .team-table-title {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.5px;
-    text-transform: uppercase;
-    margin-bottom: 4px;
-    display: flex;
-    justify-content: space-between;
+  /* Team header rows inside the single roster table, so CT and T columns stay aligned. */
+  .roster-table .team-head th {
+    padding: 2px 8px 4px;
+    border-bottom: 0;
+    font-family: var(--font-display);
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: 0.14em;
   }
-  .team-table-title.ct { color: var(--ct); }
-  .team-table-title.t { color: var(--t); }
+  .roster-table .team-head.t th { padding-top: 12px; }
+  .roster-table .team-head .alive { font-family: var(--font-mono); font-size: 12px; font-weight: 500; letter-spacing: 0.12em; }
+  .roster-table .team-head.ct th { color: var(--ct); }
+  .roster-table .team-head.t th { color: var(--t); }
 
   .roster-table {
     width: 100%;
     border-collapse: collapse;
     font-family: var(--font-mono);
-    font-size: 11.5px;
+    font-size: 13px;
   }
   .roster-table th {
     text-align: left;
     color: var(--muted);
     font-weight: 500;
-    font-size: 10px;
-    padding: 3px 5px;
-    border-bottom: 1px solid var(--border);
+    font-size: 10.5px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--line);
   }
   .roster-table td {
-    padding: 4px 5px;
-    border-bottom: 1px solid rgba(40, 50, 68, 0.5);
+    padding: 6px 8px;
+    border-bottom: 1px solid rgba(26, 31, 38, 0.8);
     white-space: nowrap;
   }
+  .roster-table td:nth-child(4) {
+    font-family: var(--font-display);
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+  .roster-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .roster-table .sub { color: var(--dim); }
+  .flag {
+    display: inline-block;
+    margin-right: 3px;
+    padding: 0 4px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    border: 1px solid var(--line-strong);
+    color: var(--text);
+  }
+  .flag.c4 { color: var(--warn); border-color: rgba(255, 194, 61, 0.55); }
+  .flag.kit { color: var(--cyan); border-color: rgba(79, 214, 224, 0.55); }
+  .flag.flash { background: var(--text); color: var(--bg); border-color: var(--text); }
+  #ctRosterBody .roster-row td:first-child { box-shadow: inset 2px 0 0 var(--ct); }
+  #tRosterBody .roster-row td:first-child { box-shadow: inset 2px 0 0 var(--t); }
   .roster-row {
     cursor: pointer;
-    transition: background 0.08s;
+    transition: background 0.1s;
   }
-  .roster-row:hover { background: rgba(255, 255, 255, 0.04); }
+  .roster-row:hover { background: rgba(255, 255, 255, 0.035); }
   .roster-row.selected {
-    background: rgba(124, 156, 255, 0.18);
-    outline: 1px solid var(--accent);
+    background: rgba(255, 255, 255, 0.07);
+    outline: 1px solid var(--text);
+    outline-offset: -1px;
   }
-  .roster-row.dead { opacity: 0.42; }
+  .roster-row.dead { opacity: 0.36; }
+  .roster-row.dead td:first-child strong { text-decoration: line-through; }
 
   .hp-bar-wrap {
-    width: 58px;
-    height: 12px;
-    background: #1d2635;
-    border-radius: 3px;
+    width: 76px;
+    height: 16px;
+    background: #14181e;
     overflow: hidden;
     position: relative;
     display: inline-block;
     vertical-align: middle;
   }
   .hp-bar-fill {
+    display: block;
     height: 100%;
-    transition: width 0.05s linear;
+    transition: width 0.08s linear;
   }
   .hp-bar-text {
     position: absolute;
     inset: 0;
-    text-align: center;
-    font-size: 10px;
-    line-height: 12px;
+    padding-left: 5px;
+    font-family: var(--font-display);
+    font-size: 13px;
+    line-height: 16px;
     font-weight: 700;
     color: #fff;
     text-shadow: 0 1px 2px #000;
@@ -377,138 +714,232 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
 
   .adv-pill {
     display: inline-block;
-    padding: 1px 5px;
-    border-radius: 4px;
-    font-size: 10.5px;
-    min-width: 54px;
+    padding: 1px 6px;
+    font-size: 12px;
+    min-width: 66px;
     text-align: right;
+    border-left: 2px solid transparent;
   }
-  .adv-pill.pos { background: rgba(63, 185, 80, 0.18); color: var(--pos); }
-  .adv-pill.neg { background: rgba(248, 81, 73, 0.18); color: var(--neg); }
-  .adv-pill.neu { background: rgba(139, 152, 172, 0.12); color: var(--muted); }
+  .adv-pill.pos { background: rgba(79, 209, 122, 0.12); border-left-color: var(--pos); color: var(--pos); }
+  .adv-pill.neg { background: rgba(255, 77, 77, 0.12); border-left-color: var(--neg); color: var(--neg); }
+  .adv-pill.neu { background: rgba(124, 131, 141, 0.1); border-left-color: var(--dim); color: var(--muted); }
 
   /* Focused player card */
   .focus-box {
-    background: #10151e;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 8px 10px;
+    background: var(--inset);
+    border: 1px solid var(--line);
+    padding: 10px 12px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
   }
   .focus-header {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     justify-content: space-between;
-    font-weight: 600;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
+  #focusTitle {
+    font-family: var(--font-display);
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
   }
   .focus-metrics {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 6px;
-    font-family: var(--font-mono);
+    grid-template-columns: repeat(5, 1fr);
+    gap: 1px;
+    background: var(--line);
+    border: 1px solid var(--line);
   }
   .metric-tile {
     background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 5px;
-    padding: 5px 7px;
+    padding: 7px 10px;
   }
-  .metric-tile .k { font-size: 10px; color: var(--muted); }
-  .metric-tile .v { font-size: 13px; font-weight: 700; margin-top: 1px; }
+  .metric-tile .k {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .metric-tile .v {
+    font-family: var(--font-display);
+    font-size: 24px;
+    font-weight: 700;
+    line-height: 1.1;
+    margin-top: 2px;
+    font-variant-numeric: tabular-nums;
+  }
+  /* Button state rendered as keycaps. */
   .btn-flags {
     display: flex;
     flex-wrap: wrap;
     gap: 4px;
     font-family: var(--font-mono);
-    font-size: 10px;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
   }
   .btn-flag {
-    padding: 2px 5px;
-    border-radius: 4px;
-    border: 1px solid var(--border);
-    color: var(--muted);
+    padding: 3px 6px;
+    border: 1px solid var(--line-strong);
+    border-bottom-width: 2px;
+    color: var(--dim);
+    background: var(--panel);
   }
   .btn-flag.on {
-    background: rgba(124, 156, 255, 0.24);
-    border-color: var(--accent);
-    color: #fff;
-    font-weight: 600;
+    background: var(--text);
+    border-color: var(--text);
+    border-bottom-color: #9a978f;
+    color: var(--bg);
+    font-weight: 700;
   }
   .spike-row {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 4px;
     align-items: center;
-    font-size: 11px;
+    min-width: 0;
+    overflow: hidden;
   }
   .spike-btn {
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    padding: 2px 6px;
-  }
-  .spike-btn.pos { border-color: rgba(63,185,80,0.45); color: var(--pos); }
-  .spike-btn.neg { border-color: rgba(248,81,73,0.45); color: var(--neg); }
-
-  /* Event feed */
-  .event-feed {
-    background: #10151e;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    max-height: 128px;
-    overflow-y: auto;
+    white-space: nowrap;
     font-family: var(--font-mono);
     font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0;
+    text-transform: none;
+    padding: 1px 6px;
+    background: transparent;
+  }
+  .spike-btn.pos { border-color: rgba(79, 209, 122, 0.4); color: var(--pos); }
+  .spike-btn.neg { border-color: rgba(255, 77, 77, 0.4); color: var(--neg); }
+  .spike-btn.pos:hover { background: rgba(79, 209, 122, 0.1); }
+  .spike-btn.neg:hover { background: rgba(255, 77, 77, 0.1); }
+
+  /* Killfeed overlay: only the last few seconds of events, top-right of the radar like CS2. */
+  .killfeed {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 3px;
+    max-width: 64%;
+    pointer-events: none;
   }
   .event-item {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 4px 8px;
-    border-bottom: 1px solid rgba(40,50,68,0.45);
+    padding: 2px 3px 2px 8px;
+    background: rgba(5, 6, 8, 0.72);
+    white-space: nowrap;
     cursor: pointer;
+    pointer-events: auto;
   }
-  .event-item:hover { background: rgba(255,255,255,0.04); }
-  .event-item.near { background: rgba(124,156,255,0.16); }
-  .ev-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
-  .ev-dot.kill { background: var(--neg); }
-  .ev-dot.hurt { background: #f0883e; }
-  .ev-dot.plant { background: var(--warn); }
-  .ev-dot.defuse { background: var(--cyan); }
-  .ev-dot.explode { background: #ff4444; }
+  .event-item:hover { background: rgba(22, 26, 32, 0.92); }
+  .ev-time { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+  .kf {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 1px 8px;
+    background: rgba(0, 0, 0, 0.55);
+    border: 1px solid transparent;
+    font-family: var(--font-display);
+    font-size: 14.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+  }
+  .event-item.kill .kf { border-color: rgba(255, 77, 77, 0.6); }
+  .event-item.plant .kf, .event-item.explode .kf { border-color: rgba(255, 194, 61, 0.45); }
+  .event-item.defuse .kf { border-color: rgba(79, 214, 224, 0.45); }
+  .kf-id.ct { color: var(--ct); }
+  .kf-id.t { color: var(--t); }
+  .kf-wpn { color: var(--muted); font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.08em; }
+  .kf-hs {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--neg);
+    border: 1px solid rgba(255, 77, 77, 0.6);
+    padding: 0 3px;
+  }
+  .kf-dmg { color: var(--hurt); font-family: var(--font-mono); font-size: 12px; }
+  .kf-note { color: var(--text); text-transform: uppercase; letter-spacing: 0.08em; font-size: 13px; }
+  .kf-swing { font-family: var(--font-mono); font-size: 11px; font-weight: 700; padding: 0 4px; }
+  .kf-swing.ct { color: var(--ct); background: rgba(94, 155, 234, 0.14); }
+  .kf-swing.t { color: var(--t); background: rgba(232, 169, 60, 0.14); }
 
   /* Timeline + Charts panel */
   .timeline-card {
-    padding: 10px 12px;
-    gap: 10px;
+    padding: 12px 14px 14px;
+    gap: 12px;
   }
   .transport-bar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
   }
+  #playBtn { min-width: 84px; }
   .scrubber-wrap {
     position: relative;
     flex: 1;
     min-width: 240px;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
+    padding: 0 6px;
   }
   #timelineSlider {
+    --pct: 0%;
+    -webkit-appearance: none;
+    appearance: none;
     width: 100%;
+    height: 18px;
     margin: 0;
-    accent-color: var(--accent);
+    background: transparent;
     cursor: pointer;
+  }
+  #timelineSlider::-webkit-slider-runnable-track {
+    height: 2px;
+    background: linear-gradient(90deg, var(--text) var(--pct), var(--line-strong) var(--pct));
+  }
+  #timelineSlider::-moz-range-track {
+    height: 2px;
+    background: linear-gradient(90deg, var(--text) var(--pct), var(--line-strong) var(--pct));
+  }
+  #timelineSlider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 10px;
+    height: 18px;
+    margin-top: -8px;
+    background: var(--text);
+    border: 0;
+    box-shadow: 0 0 0 3px rgba(5, 6, 8, 0.9), 0 0 14px rgba(255, 255, 255, 0.35);
+  }
+  #timelineSlider::-moz-range-thumb {
+    width: 10px;
+    height: 18px;
+    background: var(--text);
+    border: 0;
+    border-radius: 0;
+    box-shadow: 0 0 0 3px rgba(5, 6, 8, 0.9), 0 0 14px rgba(255, 255, 255, 0.35);
   }
   .marker-track {
     position: relative;
-    height: 12px;
-    background: #0d121a;
-    border: 1px solid var(--border);
-    border-radius: 4px;
+    height: 14px;
+    background:
+      repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.05) 0 1px, transparent 1px 10%),
+      var(--inset);
+    border: 1px solid var(--line);
     overflow: hidden;
     cursor: pointer;
   }
@@ -517,28 +948,39 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     top: 1px;
     bottom: 1px;
     width: 3px;
-    border-radius: 1px;
     transform: translateX(-50%);
   }
-  .marker-tick.kill { background: var(--neg); z-index: 3; width: 4px; }
-  .marker-tick.hurt { background: rgba(240, 136, 62, 0.72); z-index: 1; width: 2px; }
+  .marker-tick.kill { background: var(--neg); z-index: 3; width: 3px; }
+  .marker-tick.hurt { background: rgba(255, 138, 61, 0.6); z-index: 1; width: 1px; }
   .marker-tick.plant { background: var(--warn); z-index: 4; width: 5px; }
   .marker-tick.defuse { background: var(--cyan); z-index: 4; width: 5px; }
-  .marker-tick.explode { background: #ff4444; z-index: 4; width: 5px; }
+  .marker-tick.explode { background: var(--neg); z-index: 4; width: 5px; box-shadow: 0 0 6px var(--neg); }
+  #stepReadout { min-width: 170px; text-align: right; }
+  .kbd-hint {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+  .kbd-hint kbd {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 0 4px;
+    border: 1px solid var(--line-strong);
+    border-bottom-width: 2px;
+    background: var(--panel);
+    color: var(--text);
+  }
+  .kbd-hint .sep { color: var(--dim); margin: 0 2px; }
+  @media (max-width: 1365px) { .kbd-hint { display: none; } }
 
-  .charts-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-  }
-  @media (max-width: 960px) {
-    .charts-grid { grid-template-columns: 1fr; }
-  }
   .chart-box {
-    background: #0f141d;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 6px 8px 4px;
+    background: var(--inset);
+    border: 1px solid var(--line);
+    padding: 8px 10px 4px;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -547,30 +989,95 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 11.5px;
-    font-weight: 600;
+    gap: 10px;
+    min-height: 22px;
+    font-family: var(--font-display);
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
   }
+  .chart-title > span:first-child { white-space: nowrap; }
+  .chart-title.track-head { margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--line); }
+  /* Two tracks share one time axis; --chart-h is their combined height. */
   .chart-canvas {
     width: 100%;
-    height: 150px;
     display: block;
     cursor: ew-resize;
   }
+  .chart-canvas.track-v { height: calc(var(--chart-h, 260px) * 0.56); }
+  .chart-canvas.track-a { height: calc(var(--chart-h, 260px) * 0.44); }
+  /* Stage 2b bot track under the critic tracks: shown only while the policy overlay is ready.
+     It scales with --chart-h (fitLayout budgets BOT_TRACK_SHARE of it) and shares their x-axis. */
+  .bot-box { display: none; }
+  .bot-box.on { display: block; }
+  .chart-canvas.track-b { height: calc(var(--chart-h, 260px) * 0.55); }
+  #botReadout { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #botReadout b { color: var(--cyan); font-weight: 600; }
+  .bot-head { justify-content: flex-start; gap: 8px; }
+  .bot-head #botReadout { margin-left: auto; }
+  .bot-head .toggle-chip { padding: 0 6px; font-size: 10px; line-height: 16px; }
 
   .toast {
     position: fixed;
-    bottom: 16px;
-    right: 16px;
-    background: #1a2333;
-    border: 1px solid var(--accent);
+    bottom: 18px;
+    right: 18px;
+    background: var(--panel-alt);
+    border: 1px solid var(--line-strong);
+    border-left: 3px solid var(--t);
     color: var(--text);
-    padding: 8px 12px;
-    border-radius: 6px;
-    font-size: 12px;
+    padding: 9px 14px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
     max-width: 420px;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
     display: none;
     z-index: 50;
+  }
+
+  /* One-screen desktop layout: nothing scrolls; fitLayout() in JS sets --radar and --chart-h
+     from the space left over. Smaller windows keep the stacked, scrolling layout. */
+  @media (min-width: 1280px) and (min-height: 800px) {
+    html, body { height: 100%; overflow: hidden; }
+    .app { height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; gap: 10px; padding-bottom: 10px; }
+    .topbar, .picker-group { flex-wrap: nowrap; }
+    .topbar-right { min-width: 0; }
+    .status-wrap { min-width: 0; }
+    #providerStatus { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .main-grid { min-height: 0; grid-template-columns: max-content minmax(460px, 1fr); gap: 10px; }
+    .main-grid > .card { min-height: 0; }
+    .radar-wrap { width: calc(var(--radar, 480px) + 16px); padding: 8px; gap: 6px; }
+    .radar-canvas-box { width: var(--radar, 480px); height: var(--radar, 480px); max-height: none; aspect-ratio: auto; }
+    .score-side { padding: 4px 12px; }
+    .score-num { font-size: 26px; }
+    .clock-time { font-size: 24px; }
+    .hud-body { overflow-y: auto; gap: 10px; padding: 8px 12px 10px; }
+    .roster-table td { padding: 3px 8px; }
+    .roster-table .team-head.t th { padding-top: 8px; }
+    .btn-flags { gap: 3px; font-size: 10px; }
+    .btn-flag { padding: 2px 5px; }
+    .focus-box { gap: 7px; padding: 8px 12px; }
+    /* Bot rounds: tighter roster rows make room for the bot track. */
+    .hud-body.has-bot .roster-table td, .hud-body.has-bot .roster-table th { padding-top: 1px; padding-bottom: 1px; line-height: 15px; }
+    .hud-body.has-bot .roster-table .team-head.t th { padding-top: 4px; }
+    .hud-body.has-bot .hp-bar-wrap { height: 14px; }
+    .hud-body.has-bot .focus-box { gap: 5px; padding: 6px 12px; }
+    .hud-body.has-bot { gap: 6px; }
+    .hud-body.has-bot .metric-tile { padding: 4px 10px; }
+    .hud-body.has-bot .metric-tile .v { font-size: 20px; }
+    .lower-row { margin-top: auto; }
+    .timeline-card { padding: 8px 12px; }
+  }
+  @media (min-width: 1280px) and (min-height: 1000px) {
+    .roster-table td { padding: 6px 8px; }
+  }
+  @keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  .card { animation: rise 0.7s var(--ease) both; }
+  .main-grid > .card:nth-child(1) { animation-delay: 0.1s; }
+  .main-grid > .card:nth-child(2) { animation-delay: 0.17s; }
+  .timeline-card { animation-delay: 0.24s; }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
   }
 </style>
 </head>
@@ -579,59 +1086,62 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
   <!-- Top Bar -->
   <header class="topbar">
     <div class="brand">
-      <span>CS2RL Sandbox</span>
-      <span class="badge">Stage 1.5</span>
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+        <circle cx="16" cy="16" r="10.5" fill="none" stroke="currentColor" stroke-width="2" />
+        <path d="M16 1v9M16 22v9M1 16h9M22 16h9" stroke="currentColor" stroke-width="2" />
+        <rect x="14.5" y="14.5" width="3" height="3" fill="currentColor" />
+      </svg>
+      <div>
+        <div class="brand-word">CS2<em>RL</em></div>
+      </div>
     </div>
     <div class="picker-group">
-      <label for="splitSelect">Split</label>
-      <select id="splitSelect"></select>
-      <label for="mapSelect">Map</label>
-      <select id="mapSelect"></select>
-      <label for="matchSelect">Match</label>
-      <select id="matchSelect"></select>
-      <label for="roundSelect">Round</label>
-      <select id="roundSelect"></select>
+      <div class="field"><label for="splitSelect">Split</label><select id="splitSelect"></select></div>
+      <div class="field"><label for="mapSelect">Map</label><select id="mapSelect"></select></div>
+      <div class="field"><label for="matchSelect">Match</label><select id="matchSelect"></select></div>
+      <div class="field"><label for="roundSelect">Round</label><select id="roundSelect"></select></div>
     </div>
     <div class="topbar-right">
-      <span id="providerStatus" class="status-text">Loading...</span>
-      <button id="branchBtn" title="Stage 3c Take Over / Branch Here hook">Branch Here</button>
+      <span id="winnerBadge" class="badge">--</span>
+      <span class="status-wrap"><span id="liveDot" class="live-dot" data-state="loading"></span><span id="providerStatus" class="status-text">Loading...</span></span>
+      <button id="branchBtn" disabled title="Needs a Stage 3c rollout model">Branch Here</button>
     </div>
   </header>
 
-  <!-- Main 2-Column Layout -->
   <section class="main-grid">
-    <!-- Left: 2D Radar -->
+    <!-- Left: radar / 3D view with killfeed overlay -->
     <div class="card">
-      <div class="card-header">
-        <div>
-          <span>2D Tactical Radar</span>
-          <span id="mapBadge" class="badge" style="margin-left:6px;">--</span>
-          <span id="visBadge" class="badge" style="margin-left:4px;">LOS: --</span>
-        </div>
-        <div class="controls" id="radarToggles">
-          <button class="toggle-chip on" data-layer="map">Map</button>
-          <button class="toggle-chip on" data-layer="utility">Utility</button>
-          <button class="toggle-chip on" data-layer="cones">Cones</button>
-          <button class="toggle-chip on" data-layer="los">LOS Links</button>
-          <button class="toggle-chip on" data-layer="trails">Trails</button>
-          <button class="toggle-chip on" data-layer="labels">HP/ID</button>
-        </div>
-      </div>
       <div class="radar-wrap">
         <div class="score-banner">
-          <div class="score-side">
-            <span class="badge ct">CT</span>
+          <div class="score-side left">
+            <span class="team-tag ct">CT</span>
             <span id="ctScore" class="score-num ct">0</span>
             <div id="ctPips" class="pips"></div>
           </div>
-          <div class="clock-box">
-            <div id="roundClock" class="clock-time">0:00.0</div>
-            <div id="bombStatus" class="clock-sub">Live Round</div>
+          <div id="clockBox" class="clock-box" data-bomb="none" title="Click to switch between counting down and counting up">
+            <span id="clockModeGlyph" class="clock-mode" aria-hidden="true">&#9660;</span>
+            <div class="clock-time"><span id="roundClock">1:55</span></div>
+            <div id="bombLine" class="clock-sub">
+              <svg class="c4-icon" viewBox="0 0 48 32" aria-label="C4">
+                <path d="M11 6V2M19 6V1M27 6V2" stroke="currentColor" stroke-width="2" />
+                <rect x="3" y="6" width="42" height="23" rx="3" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="2" />
+                <rect x="8" y="11" width="18" height="9" rx="1" fill="currentColor" />
+                <circle cx="32" cy="14" r="2.3" fill="currentColor" />
+                <circle cx="39" cy="14" r="2.3" fill="currentColor" />
+                <circle cx="32" cy="22" r="2.3" fill="currentColor" />
+                <circle cx="39" cy="22" r="2.3" fill="currentColor" />
+              </svg>
+              <svg class="boom-icon" viewBox="0 0 48 48" aria-label="C4 exploded">
+                <path d="M24 2l5 14 15-6-10 12 12 8-15 1 3 15-10-11-10 11 3-15-15-1 12-8L4 10l15 6z" fill="currentColor" />
+                <circle cx="24" cy="25" r="6" fill="#fff" />
+              </svg>
+              <span id="bombStatus">&nbsp;</span>
+            </div>
           </div>
           <div class="score-side right">
             <div id="tPips" class="pips"></div>
             <span id="tScore" class="score-num t">0</span>
-            <span class="badge t">T</span>
+            <span class="team-tag t">T</span>
           </div>
         </div>
         <div class="view-bar" id="viewBar">
@@ -647,84 +1157,107 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
             <button class="toggle-chip on" data-opt="xray">X-ray</button>
             <button class="toggle-chip on" data-opt="follow">Follow</button>
           </span>
+          <span class="group" id="radarToggles">
+            <button class="toggle-chip on" data-layer="map">Map</button>
+            <button class="toggle-chip on" data-layer="utility">Utility</button>
+            <button class="toggle-chip on" data-layer="cones">Cones</button>
+            <button class="toggle-chip on" data-layer="los" id="losChip">LOS</button>
+            <button class="toggle-chip on" data-layer="trails">Trails</button>
+            <button class="toggle-chip on" data-layer="labels">IDs</button>
+            <button class="toggle-chip on" data-layer="shots">Shots</button>
+          </span>
           <span id="map3dStatus" class="view-status"></span>
         </div>
         <div class="radar-canvas-box">
           <canvas id="radarCanvas"></canvas>
           <canvas id="map3dCanvas"></canvas>
           <div id="map3dLabels"></div>
+          <div id="povCrosshair" aria-hidden="true">
+            <div class="xhair-normal">
+              <span class="xhair-arm top"></span>
+              <span class="xhair-arm bottom"></span>
+              <span class="xhair-arm left"></span>
+              <span class="xhair-arm right"></span>
+            </div>
+            <div class="xhair-scope"></div>
+            <div id="povBotXhair"></div>
+          </div>
+          <div id="eventFeed" class="killfeed"></div>
+          <div id="radarZoomCtl" class="zoom-ctl" title="Scroll or pinch to zoom, drag to pan, double-click to reset">
+            <button type="button" data-zoom="out" aria-label="Zoom out">&minus;</button>
+            <button type="button" data-zoom="reset" id="zoomLevel" aria-label="Reset zoom">1.0&times;</button>
+            <button type="button" data-zoom="in" aria-label="Zoom in">+</button>
+            <button type="button" data-zoom="follow" id="zoomFollow" title="Keep the focused player centred">Follow</button>
+          </div>
         </div>
       </div>
     </div>
 
-    <!-- Right: Telemetry HUD + Focused Player + Event Feed -->
+    <!-- Right: rosters, focused player, critic charts -->
     <div class="card">
-      <div class="card-header">
-        <span>Telemetry HUD &amp; Player Inspector</span>
-        <span id="winnerBadge" class="badge">--</span>
-      </div>
       <div class="hud-body">
-        <div>
-          <div class="team-table-title ct">
-            <span>Counter-Terrorists (Click row or radar to focus)</span>
-            <span id="ctAliveText">5 alive</span>
-          </div>
-          <table class="roster-table">
-            <thead>
-              <tr>
-                <th>ID</th><th>HP</th><th>ARM</th><th>Weapon</th><th>Ammo</th><th>K</th><th>Flags</th><th style="text-align:right">A_ego</th>
-              </tr>
-            </thead>
-            <tbody id="ctRosterBody"></tbody>
-          </table>
-        </div>
-
-        <div>
-          <div class="team-table-title t">
-            <span>Terrorists</span>
-            <span id="tAliveText">5 alive</span>
-          </div>
-          <table class="roster-table">
-            <thead>
-              <tr>
-                <th>ID</th><th>HP</th><th>ARM</th><th>Weapon</th><th>Ammo</th><th>K</th><th>Flags</th><th style="text-align:right">A_ego</th>
-              </tr>
-            </thead>
-            <tbody id="tRosterBody"></tbody>
-          </table>
-        </div>
+        <table class="roster-table">
+          <thead>
+            <tr class="team-head ct"><th colspan="10">Counter-Terrorists</th><th id="ctAliveText" class="num alive">5 alive</th></tr>
+            <tr>
+              <th>ID</th><th>HP</th><th class="num">Arm</th><th>Weapon</th><th class="num">Ammo</th><th class="num">K</th>
+              <th class="num" title="Damage dealt to enemies this round, each hit capped at the victim's remaining HP">Dmg</th>
+              <th class="num">Money</th><th>Flags</th>
+              <th class="num" title="Crosshair placement: angle from the crosshair to the nearest on-screen enemy's head. Blank when no enemy is in view">Aim</th>
+              <th class="num" title="Advantage (A_ego) of this frame's action. Green / red: top / bottom 10% of this round">Adv</th>
+            </tr>
+          </thead>
+          <tbody id="ctRosterBody"></tbody>
+          <tbody><tr class="team-head t"><th colspan="10">Terrorists</th><th id="tAliveText" class="num alive">5 alive</th></tr></tbody>
+          <tbody id="tRosterBody"></tbody>
+        </table>
 
         <div class="focus-box">
           <div class="focus-header">
-            <span id="focusTitle">Focused Player: --</span>
+            <span id="focusTitle">--</span>
             <span id="focusSub" class="status-text"></span>
           </div>
           <div class="focus-metrics">
-            <div class="metric-tile"><div class="k">V_team (CT)</div><div id="mVteam" class="v">--</div></div>
-            <div class="metric-tile"><div class="k">V_ego</div><div id="mVego" class="v">--</div></div>
-            <div class="metric-tile"><div class="k">Q_ego</div><div id="mQego" class="v">--</div></div>
-            <div class="metric-tile"><div class="k">A_ego = Q-V</div><div id="mAego" class="v">--</div></div>
+            <div class="metric-tile" title="V_team: chance CT wins the round from this frame"><div class="k">CT win</div><div id="mVteam" class="v">--</div></div>
+            <div class="metric-tile" title="V_ego: points this player is expected to earn from here with typical play"><div class="k">Player value</div><div id="mVego" class="v">--</div></div>
+            <div class="metric-tile" title="Q_ego: expected points given the action this player actually took"><div class="k">Action value</div><div id="mQego" class="v">--</div></div>
+            <div class="metric-tile" title="A_ego = Q_ego - V_ego: was this action better (+) or worse (-) than typical"><div class="k">Advantage</div><div id="mAego" class="v">--</div></div>
+            <div class="metric-tile" title="Angle from the crosshair to the nearest on-screen enemy's head; the label shows this player's median over the round while an enemy was in view"><div id="mAimK" class="k">Aim error</div><div id="mAim" class="v">--</div></div>
           </div>
           <div id="btnFlags" class="btn-flags"></div>
-          <div id="spikeRow" class="spike-row"></div>
         </div>
 
-        <div>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-            <span style="font-size:11px;color:var(--muted);text-transform:uppercase;font-weight:600;">Round Events (Click to jump)</span>
-            <span id="eventCount" class="status-text">0 events</span>
+        <div class="lower-row">
+          <div class="chart-box">
+            <div class="chart-title">
+              <span>CT win probability</span>
+              <span id="vChartReadout" class="status-text">--</span>
+            </div>
+            <canvas id="vTeamCanvas" class="chart-canvas track-v"></canvas>
+            <div class="chart-title track-head">
+              <span id="aChartTitle">Advantage</span>
+              <div id="spikeRow" class="spike-row"></div>
+            </div>
+            <canvas id="aEgoCanvas" class="chart-canvas track-a"></canvas>
+            <div class="bot-box" id="botBox">
+              <div class="chart-title track-head bot-head">
+                <span id="botChartTitle">Bot vs human</span>
+                <button class="toggle-chip on" id="botChip" title="Show the bot's predicted aim on the radar and in POV">Bot aim</button>
+                <span id="botReadout" class="status-text">--</span>
+              </div>
+              <canvas id="botCanvas" class="chart-canvas track-b"></canvas>
+            </div>
           </div>
-          <div id="eventFeed" class="event-feed"></div>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- Bottom: Timeline + Critic Charts -->
+  <!-- Bottom: transport + scrubber -->
   <section class="card timeline-card">
     <div class="transport-bar">
-      <button id="playBtn" class="primary">Play</button>
-      <button id="stepBackBtn" title="Step back 1 frame (Left Arrow)">-1</button>
+      <button id="playBtn" class="primary" title="Play / pause (Space)">Play</button>
+      <button id="stepBackBtn" title="Step back 1 frame (Left Arrow)">&minus;1</button>
       <button id="stepFwdBtn" title="Step forward 1 frame (Right Arrow)">+1</button>
       <select id="speedSelect" title="Playback speed">
         <option value="0.25">0.25x</option>
@@ -736,23 +1269,14 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
         <input id="timelineSlider" type="range" min="0" max="0" value="0" />
         <div id="markerTrack" class="marker-track" title="Event markers: Red=Kill, Orange=Hurt, Yellow=Plant, Cyan=Defuse"></div>
       </div>
-      <div id="stepReadout" class="status-text" style="min-width:165px;text-align:right;">Step 0 / 0 (0.00s)</div>
-    </div>
-
-    <div class="charts-grid">
-      <div class="chart-box">
-        <div class="chart-title">
-          <span>Stage 1 Critic: CT Win Probability V_team(t)</span>
-          <span id="vChartReadout" class="status-text">--</span>
-        </div>
-        <canvas id="vTeamCanvas" class="chart-canvas"></canvas>
-      </div>
-      <div class="chart-box">
-        <div class="chart-title">
-          <span id="aChartTitle">Selected Player Advantage A_ego(t) = Q_ego - V_ego</span>
-          <span id="aChartReadout" class="status-text">--</span>
-        </div>
-        <canvas id="aEgoCanvas" class="chart-canvas"></canvas>
+      <div id="stepReadout" class="status-text">Step 0 / 0 (0.00s)</div>
+      <div class="kbd-hint">
+        <kbd>Space</kbd> play<span class="sep">&middot;</span>
+        <kbd>&larr;</kbd><kbd>&rarr;</kbd> frame<span class="sep">&middot;</span>
+        <kbd>&#8679;</kbd> 1s<span class="sep">&middot;</span>
+        <kbd>&uarr;</kbd><kbd>&darr;</kbd> event<span class="sep">&middot;</span>
+        <kbd>0</kbd>&ndash;<kbd>9</kbd> player<span class="sep">&middot;</span>
+        <kbd>+</kbd><kbd>&minus;</kbd> zoom
       </div>
     </div>
   </section>
@@ -762,6 +1286,8 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
 
 <script>
 (() => {
+  const CLOCK_MODE_KEY = "cs2rl.clockMode";
+
   // Pluggable sandbox state and provider registries (Stage 2 & Stage 3c attach here).
   const Sandbox = {
     state: {
@@ -776,9 +1302,17 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       playing: false,
       speed: 1.0,
       selectedPlayerId: null,
-      layers: { map: true, utility: true, cones: true, los: true, trails: true, labels: true },
+      layers: { map: true, utility: true, cones: true, los: true, trails: true, labels: true, shots: true, bot: true },
       mapInfo: null,
       radarLevelMode: "auto",
+      // Round clock direction: "down" (CS2 style) or "up" (time elapsed); remembered per browser.
+      clockMode: (() => {
+        try {
+          return localStorage.getItem(CLOCK_MODE_KEY) === "up" ? "up" : "down";
+        } catch {
+          return "down";
+        }
+      })(),
       frac: 0,
     },
     overlayRenderers: {},
@@ -790,6 +1324,28 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
   window.CS2Sandbox = Sandbox;
 
   const $ = (id) => document.getElementById(id);
+  // Canvas palette mirrors the CSS custom properties so radar and charts track the theme.
+  const rootCss = getComputedStyle(document.documentElement);
+  const cssVar = (name) => rootCss.getPropertyValue(name).trim();
+  const THEME = {
+    inset: cssVar("--inset"),
+    text: cssVar("--text"),
+    muted: cssVar("--muted"),
+    ct: cssVar("--ct"),
+    t: cssVar("--t"),
+    pos: cssVar("--pos"),
+    neg: cssVar("--neg"),
+    warn: cssVar("--warn"),
+    cyan: cssVar("--cyan"),
+    mono: cssVar("--font-mono"),
+  };
+  Sandbox.theme = THEME;
+  function rgba(hex, a) {
+    const n = parseInt(hex.slice(1), 16);
+    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+  }
+  const monoFont = (px, weight = 400) => `${weight} ${px}px ${THEME.mono}`;
+
   const els = {
     splitSelect: $("splitSelect"),
     mapSelect: $("mapSelect"),
@@ -797,15 +1353,20 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     roundSelect: $("roundSelect"),
     providerStatus: $("providerStatus"),
     branchBtn: $("branchBtn"),
-    mapBadge: $("mapBadge"),
-    visBadge: $("visBadge"),
+    liveDot: $("liveDot"),
+    losChip: $("losChip"),
     winnerBadge: $("winnerBadge"),
     ctScore: $("ctScore"),
     tScore: $("tScore"),
     ctPips: $("ctPips"),
     tPips: $("tPips"),
+    clockBox: $("clockBox"),
     roundClock: $("roundClock"),
     bombStatus: $("bombStatus"),
+    bombLine: $("bombLine"),
+    clockModeGlyph: $("clockModeGlyph"),
+    zoomLevel: $("zoomLevel"),
+    zoomFollow: $("zoomFollow"),
     radarCanvas: $("radarCanvas"),
     radarLevelChip: $("radarLevelChip"),
     ctAliveText: $("ctAliveText"),
@@ -818,9 +1379,10 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     mVego: $("mVego"),
     mQego: $("mQego"),
     mAego: $("mAego"),
+    mAim: $("mAim"),
+    mAimK: $("mAimK"),
     btnFlags: $("btnFlags"),
     spikeRow: $("spikeRow"),
-    eventCount: $("eventCount"),
     eventFeed: $("eventFeed"),
     playBtn: $("playBtn"),
     stepBackBtn: $("stepBackBtn"),
@@ -833,7 +1395,11 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     aEgoCanvas: $("aEgoCanvas"),
     vChartReadout: $("vChartReadout"),
     aChartTitle: $("aChartTitle"),
-    aChartReadout: $("aChartReadout"),
+    botBox: $("botBox"),
+    botCanvas: $("botCanvas"),
+    botChartTitle: $("botChartTitle"),
+    botReadout: $("botReadout"),
+    botChip: $("botChip"),
     toast: $("toast"),
   };
 
@@ -843,6 +1409,11 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     els.toast.style.display = "block";
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { els.toast.style.display = "none"; }, ms);
+  }
+
+  function setStatus(text, state) {
+    els.providerStatus.textContent = text;
+    els.liveDot.dataset.state = state;
   }
 
   function fmtTime(sec) {
@@ -858,11 +1429,18 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     return signed && v > 0 ? `+${s}` : s;
   }
 
+  // Every request is bounded so a stalled server surfaces as an error instead of hanging.
+  const REQUEST_TIMEOUT_MS = 30000;
   async function apiGet(url) {
-    const res = await fetch(url);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    return data;
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    } catch (err) {
+      if (err.name === "TimeoutError") throw new Error(`timed out after ${REQUEST_TIMEOUT_MS / 1000}s`);
+      throw err;
+    }
   }
 
   // Register default Stage 3c placeholder controller.
@@ -874,6 +1452,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
         const res = await fetch("/api/rollout/branch", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
           body: JSON.stringify({
             match_id: rep.match_id,
             round_idx: rep.round_idx,
@@ -927,10 +1506,22 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
   }
 
   // --- Coordinate transform for 2D radar ---
+  // The view zooms about a centre (cx, cy) in normalised map coordinates (y down). Positions
+  // and world-sized things (map image, utility, tracers) scale; markers keep their pixel size.
+  const RADAR_ZOOM_MAX = 8;
+  const RADAR_ZOOM_STEP = 1.5;
+  const radarView = { zoom: 1, cx: 0.5, cy: 0.5, follow: false };
+  let radarSide = 0;
   function worldToRadar(x, y, bounds, w, h) {
     const nx = (x - bounds.min_x) / Math.max(1, bounds.max_x - bounds.min_x);
     const ny = (y - bounds.min_y) / Math.max(1, bounds.max_y - bounds.min_y);
-    return [nx * w, (1 - ny) * h];
+    const z = radarView.zoom;
+    return [(nx - radarView.cx) * z * w + w / 2, (1 - ny - radarView.cy) * z * h + h / 2];
+  }
+  function clampRadarView() {
+    const half = 0.5 / radarView.zoom;
+    radarView.cx = Math.min(1 - half, Math.max(half, radarView.cx));
+    radarView.cy = Math.min(1 - half, Math.max(half, radarView.cy));
   }
 
   // Track last rendered player radar positions for click-to-focus.
@@ -956,9 +1547,9 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     ctx.clearRect(0, 0, w, h);
 
     // Subtle tactical grid
-    ctx.fillStyle = "#0a0e14";
+    ctx.fillStyle = THEME.inset;
     ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = "rgba(139, 152, 172, 0.10)";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.035)";
     ctx.lineWidth = 1;
     const gridN = 8;
     for (let i = 1; i < gridN; i++) {
@@ -977,9 +1568,24 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     // Draw in a centred square so the map keeps its 1:1 aspect ratio and cone angles stay true.
     const side = Math.min(w, h);
     radarOffset = [(w - side) / 2, (h - side) / 2];
+    radarSide = side;
+    ctx.save();
     ctx.translate(radarOffset[0], radarOffset[1]);
+    ctx.beginPath();
+    ctx.rect(0, 0, side, side);
+    ctx.clip();
     w = side;
     h = side;
+
+    // Follow: keep the focused player centred while zoomed in.
+    if (radarView.follow && radarView.zoom > 1) {
+      const fp = frame.players.find((p) => p.id === focusId);
+      if (fp && fp.alive) {
+        radarView.cx = (fp.x - bounds.min_x) / Math.max(1, bounds.max_x - bounds.min_x);
+        radarView.cy = 1 - (fp.y - bounds.min_y) / Math.max(1, bounds.max_y - bounds.min_y);
+        clampRadarView();
+      }
+    }
 
     const radarInfo = Sandbox.state.mapInfo && Sandbox.state.mapInfo.radar;
     // On multi-level maps, the level whose image is showing; players elsewhere are dimmed.
@@ -1005,8 +1611,12 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       els.radarLevelChip.classList.toggle("on", mode !== "auto");
       const img = lv && radarImageCache.get(lv.url);
       if (img && img.complete && img.naturalWidth) {
-        ctx.globalAlpha = 0.92;
-        ctx.drawImage(img, 0, 0, w, h);
+        // Cool, desaturated underlay so team colors and utility read first.
+        ctx.globalAlpha = 0.9;
+        ctx.filter = "saturate(0.35) brightness(0.8) contrast(1.15)";
+        const z = radarView.zoom;
+        ctx.drawImage(img, -radarView.cx * z * w + w / 2, -radarView.cy * z * h + h / 2, w * z, h * z);
+        ctx.filter = "none";
         ctx.globalAlpha = 1;
       }
     }
@@ -1016,7 +1626,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
 
     // 0. Smokes, fires and grenade detonations active at this step
     if (Sandbox.state.layers.utility) {
-      const unitsToPx = w / Math.max(1, bounds.max_x - bounds.min_x);
+      const unitsToPx = (w / Math.max(1, bounds.max_x - bounds.min_x)) * radarView.zoom;
       const style = {
         smoke: [144, "rgba(190, 198, 210, 0.42)", "rgba(220, 226, 235, 0.7)"],
         fire: [120, "rgba(245, 120, 40, 0.38)", "rgba(255, 160, 70, 0.8)"],
@@ -1052,8 +1662,8 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
           if (!started) { ctx.moveTo(rx, ry); started = true; } else { ctx.lineTo(rx, ry); }
         }
         ctx.strokeStyle = r.team === "CT"
-          ? (isFocus ? "rgba(74, 163, 255, 0.72)" : "rgba(74, 163, 255, 0.25)")
-          : (isFocus ? "rgba(245, 166, 35, 0.72)" : "rgba(245, 166, 35, 0.25)");
+          ? rgba(THEME.ct, isFocus ? 0.72 : 0.25)
+          : rgba(THEME.t, isFocus ? 0.72 : 0.25);
         ctx.lineWidth = isFocus ? 2.2 : 1.3;
         ctx.stroke();
       }
@@ -1073,7 +1683,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
         ctx.setLineDash(involvesFocus ? [] : [5, 4]);
         ctx.moveTo(ax, ay);
         ctx.lineTo(bx, by);
-        ctx.strokeStyle = involvesFocus ? "rgba(255, 92, 92, 0.92)" : "rgba(255, 118, 118, 0.42)";
+        ctx.strokeStyle = rgba(THEME.neg, involvesFocus ? 0.92 : 0.42);
         ctx.lineWidth = involvesFocus ? 2.2 : 1.2;
         ctx.stroke();
         ctx.restore();
@@ -1095,10 +1705,34 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
         ctx.closePath();
         const isCt = p.team === "CT";
         ctx.fillStyle = isCt
-          ? (p.id === focusId ? "rgba(74, 163, 255, 0.28)" : "rgba(74, 163, 255, 0.13)")
-          : (p.id === focusId ? "rgba(245, 166, 35, 0.28)" : "rgba(245, 166, 35, 0.13)");
+          ? rgba(THEME.ct, p.id === focusId ? 0.28 : 0.13)
+          : rgba(THEME.t, p.id === focusId ? 0.28 : 0.13);
         ctx.fill();
       }
+    }
+
+    // 3b. Stage 2b bot: where the focused player's policy would look next (dashed cyan ray).
+    const botFocus = frame.players.find((p) => p.id === focusId && p.alive);
+    const botAim = botFocus ? botAimDelta(focusId, Sandbox.state.step) : null;
+    if (botAim) {
+      const [rx, ry] = worldToRadar(botFocus.x, botFocus.y, bounds, w, h);
+      const rad = (-(botFocus.yaw + botAim.yaw) * Math.PI) / 180;
+      const half = 5 * (Math.PI / 180);
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(rx, ry);
+      ctx.arc(rx, ry, 58, rad - half, rad + half);
+      ctx.closePath();
+      ctx.fillStyle = rgba(THEME.cyan, 0.16);
+      ctx.fill();
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx + Math.cos(rad) * 64, ry + Math.sin(rad) * 64);
+      ctx.strokeStyle = rgba(THEME.cyan, 0.95);
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.restore();
     }
 
     // 4. Players (dead markers first, then alive markers)
@@ -1107,7 +1741,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       if (p.alive) continue;
       if (p.x === 0 && p.y === 0) continue;
       const [rx, ry] = worldToRadar(p.x, p.y, bounds, w, h);
-      ctx.strokeStyle = p.team === "CT" ? "rgba(74,163,255,0.45)" : "rgba(245,166,35,0.45)";
+      ctx.strokeStyle = rgba(p.team === "CT" ? THEME.ct : THEME.t, 0.45);
       ctx.lineWidth = 2;
       const r = 5;
       ctx.beginPath();
@@ -1121,26 +1755,46 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       if (!p.alive) continue;
       const [rx, ry] = worldToRadar(p.x, p.y, bounds, w, h);
       const isFocus = p.id === focusId;
-      const isFiring = (p.buttons & (1 << 7)) !== 0;
+      const age = Sandbox.state.layers.shots ? shotAge(rep, step, p.id) : -1;
       const radius = isFocus ? 10 : 8;
       const offLevel = levelOffset(p.z);
       if (offLevel !== 0) {
         // Player is on a floor above or below the one shown.
         ctx.globalAlpha = 1;
-        ctx.fillStyle = "#e6edf3";
-        ctx.font = "bold 10px ui-monospace, monospace";
+        ctx.fillStyle = THEME.text;
+        ctx.font = monoFont(10, 700);
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(offLevel > 0 ? "\u25B2" : "\u25BC", rx + radius + 7, ry);
       }
       ctx.globalAlpha = offLevel !== 0 ? 0.4 : 1;
 
-      // Firing pulse
-      if (isFiring) {
-        ctx.beginPath();
-        ctx.arc(rx, ry, radius + 6, 0, Math.PI * 2);
-        ctx.fillStyle = "rgba(255, 224, 102, 0.35)";
-        ctx.fill();
+      // Gunshot: a short tracer along the facing direction and a muzzle flash, fading over
+      // SHOT_FADE_STEPS samples. The tracer stops at the aimed-at enemy's range when the
+      // crosshair is within 10 degrees of them; it is not a hit indicator.
+      if (age >= 0) {
+        const fade = 1 - age / SHOT_FADE_STEPS;
+        const rad = (-p.yaw * Math.PI) / 180;
+        const dx = Math.cos(rad);
+        const dy = Math.sin(rad);
+        const mx = rx + dx * (radius + 2);
+        const my = ry + dy * (radius + 2);
+        const pxPerUnit = (w / Math.max(1, bounds.max_x - bounds.min_x)) * radarView.zoom;
+        const tgt = p.aim_err != null && p.aim_err <= 10 ? pById.get(p.aim_target) : null;
+        const range = tgt ? Math.hypot(tgt.x - p.x, tgt.y - p.y) : TRACER_UNITS;
+        const len = Math.max(0, range * pxPerUnit - radius - 2);
+        const tracer = ctx.createLinearGradient(mx, my, mx + dx * len, my + dy * len);
+        tracer.addColorStop(0, rgba(THEME.warn, 0.95 * fade));
+        tracer.addColorStop(1, rgba(THEME.warn, 0));
+        ctx.strokeStyle = tracer;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(mx, my); ctx.lineTo(mx + dx * len, my + dy * len); ctx.stroke();
+        const flash = ctx.createRadialGradient(mx, my, 0, mx, my, 9);
+        flash.addColorStop(0, `rgba(255, 255, 255, ${0.95 * fade})`);
+        flash.addColorStop(0.4, rgba(THEME.warn, 0.8 * fade));
+        flash.addColorStop(1, rgba(THEME.warn, 0));
+        ctx.fillStyle = flash;
+        ctx.beginPath(); ctx.arc(mx, my, 9, 0, Math.PI * 2); ctx.fill();
       }
 
       // Focus halo
@@ -1155,9 +1809,9 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       // Player body circle
       ctx.beginPath();
       ctx.arc(rx, ry, radius, 0, Math.PI * 2);
-      ctx.fillStyle = p.team === "CT" ? "#4aa3ff" : "#f5a623";
+      ctx.fillStyle = p.team === "CT" ? THEME.ct : THEME.t;
       ctx.fill();
-      ctx.strokeStyle = "#0a0e14";
+      ctx.strokeStyle = THEME.inset;
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
@@ -1166,15 +1820,15 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       if (hpFrac < 1) {
         ctx.beginPath();
         ctx.arc(rx, ry, radius + 1.5, -Math.PI / 2, -Math.PI / 2 + hpFrac * Math.PI * 2);
-        ctx.strokeStyle = hpFrac > 0.4 ? "#3fb950" : "#f85149";
+        ctx.strokeStyle = hpFrac > 0.4 ? THEME.pos : THEME.neg;
         ctx.lineWidth = 2;
         ctx.stroke();
       }
 
       // ID label
       if (Sandbox.state.layers.labels) {
-        ctx.fillStyle = "#070b10";
-        ctx.font = "bold 10px ui-monospace, monospace";
+        ctx.fillStyle = "#050608";
+        ctx.font = monoFont(10, 700);
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(String(p.id), rx, ry + 0.5);
@@ -1185,29 +1839,33 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
 
     ctx.globalAlpha = 1;
 
-    // 5. Bomb icon
+    // 5. Bomb: carried / dropped square; planted (red) or defused (cyan) disc; blast once exploded.
     const b = frame.bomb;
-    if (b && b.x !== null && b.y !== null) {
-      const [bx, by] = worldToRadar(b.x, b.y, bounds, w, h);
-      if (b.planted) {
+    const phase = bombPhase(frame, step);
+    const bombPos = b && b.x !== null && b.y !== null ? b : phase !== "none" ? round.plantPos : null;
+    if (bombPos) {
+      const [bx, by] = worldToRadar(bombPos.x, bombPos.y, bounds, w, h);
+      if (phase === "exploded") {
+        drawBlast(ctx, bx, by);
+      } else if (phase !== "none") {
+        const color = phase === "defused" ? THEME.cyan : THEME.neg;
         ctx.beginPath();
         ctx.arc(bx, by, 13, 0, Math.PI * 2);
-        ctx.fillStyle = "rgba(248, 81, 73, 0.25)";
+        ctx.fillStyle = rgba(color, 0.25);
         ctx.fill();
         ctx.beginPath();
         ctx.arc(bx, by, 7, 0, Math.PI * 2);
-        ctx.fillStyle = "#f85149";
+        ctx.fillStyle = color;
         ctx.fill();
         ctx.fillStyle = "#fff";
-        ctx.font = "bold 9px ui-monospace, monospace";
+        ctx.font = monoFont(9, 700);
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(b.site || "C4", bx, by + 0.5);
       } else {
-        // Carried or dropped C4 square
-        ctx.fillStyle = b.carrier_id !== null ? "#ffdf6b" : "#f85149";
+        ctx.fillStyle = b.carrier_id !== null ? THEME.warn : THEME.neg;
         ctx.fillRect(bx + 7, by - 11, 7, 7);
-        ctx.strokeStyle = "#0a0e14";
+        ctx.strokeStyle = THEME.inset;
         ctx.lineWidth = 1;
         ctx.strokeRect(bx + 7, by - 11, 7, 7);
       }
@@ -1216,9 +1874,12 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     // Call any additional registered radar overlay renderers (Stage 2 / Stage 3c).
     for (const [oid, renderer] of Object.entries(Sandbox.overlayRenderers)) {
       if (renderer.drawRadar && Sandbox.state.overlays[oid]) {
-        renderer.drawRadar(ctx, { w, h, frame, step, bounds, overlay: Sandbox.state.overlays[oid] });
+        // `toRadar` applies the current zoom/pan, so overlays line up with the radar.
+        const toRadar = (x, y) => worldToRadar(x, y, bounds, w, h);
+        renderer.drawRadar(ctx, { w, h, frame, step, bounds, toRadar, overlay: Sandbox.state.overlays[oid] });
       }
     }
+    ctx.restore();
   }
 
   // --- Synchronized Critic Charts ---
@@ -1226,7 +1887,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     const rect = canvas.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
     const w = Math.max(200, Math.round(rect.width));
-    const h = Math.max(110, Math.round(rect.height));
+    const h = Math.max(40, Math.round(rect.height));
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
@@ -1237,95 +1898,132 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     return { ctx, w, h };
   }
 
+  // Both tracks share this horizontal frame so time, events and the playhead line up.
+  const CHART_PAD = { l: 44, r: 10 };
+  const chartX = (rep, w) => {
+    const pw = w - CHART_PAD.l - CHART_PAD.r;
+    const n = rep.n_steps;
+    return (k) => CHART_PAD.l + (n > 1 ? (k / (n - 1)) * pw : 0);
+  };
+
+  // Round-clock ticks (0:10, 0:20, ...) at a spacing that gives about 4-7 labels.
+  function timeTicks(rep) {
+    const hz = rep.sample_hz || 16;
+    const t0 = rep.frames[0].time_sec;
+    const t1 = rep.frames[rep.n_steps - 1].time_sec;
+    const every = [5, 10, 15, 20, 30, 60].find((s) => (t1 - t0) / s <= 7) || 60;
+    const ticks = [];
+    for (let t = Math.max(0, Math.ceil(t0 / every) * every); t <= t1; t += every) {
+      ticks.push({ step: Math.round((t - t0) * hz), label: `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}` });
+    }
+    return ticks;
+  }
+
+  function drawTimeGrid(ctx, rep, xOf, top, bottom) {
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.05)";
+    ctx.lineWidth = 1;
+    for (const tk of timeTicks(rep)) {
+      const x = Math.round(xOf(tk.step)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.stroke();
+    }
+  }
+
+  // Kills in the killer's team colour; plant / defuse / explode in objective colours.
+  function drawEventLines(ctx, rep, xOf, top, bottom, strength) {
+    for (const ev of rep.events) {
+      if (ev.type === "hurt") continue;
+      const color = ev.type === "kill" ? (round.teamById.get(ev.attacker_id) === "CT" ? THEME.ct : THEME.t)
+        : ev.type === "plant" ? THEME.warn
+        : ev.type === "defuse" ? THEME.cyan
+        : THEME.neg;
+      ctx.strokeStyle = rgba(color, (ev.type === "kill" ? 0.5 : 0.85) * strength);
+      ctx.lineWidth = ev.type === "kill" ? 1 : 1.5;
+      const x = Math.round(xOf(ev.step)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.stroke();
+    }
+  }
+
+  function drawPlayhead(ctx, x, top, bottom) {
+    ctx.strokeStyle = THEME.text;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.stroke();
+  }
+
   function drawVTeamChart() {
     const { ctx, w, h } = setupChartCanvas(els.vTeamCanvas);
     const rep = Sandbox.state.replay;
     const critic = Sandbox.state.overlays.stage1_critic;
-    const pad = { l: 38, r: 10, t: 10, b: 20 };
-    const pw = w - pad.l - pad.r;
-    const ph = h - pad.t - pad.b;
+    const top = 6;
+    const bottom = h - 4;
+    const ph = bottom - top;
+    const yOf = (v) => top + (1 - Math.max(0, Math.min(1, v))) * ph;
 
-    ctx.fillStyle = "#0c1119";
-    ctx.fillRect(pad.l, pad.t, pw, ph);
-
-    // Horizontal guides (0, 0.5, 1.0)
-    ctx.font = "10px ui-monospace, monospace";
+    ctx.fillStyle = "rgba(255, 255, 255, 0.015)";
+    ctx.fillRect(CHART_PAD.l, top, w - CHART_PAD.l - CHART_PAD.r, ph);
+    ctx.font = monoFont(10);
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     for (const [val, lbl] of [[1.0, "100%"], [0.5, "50%"], [0.0, "0%"]]) {
-      const y = pad.t + (1 - val) * ph;
-      ctx.strokeStyle = val === 0.5 ? "rgba(139,152,172,0.35)" : "rgba(139,152,172,0.14)";
+      const y = Math.round(yOf(val)) + 0.5;
+      ctx.strokeStyle = val === 0.5 ? "rgba(255, 255, 255, 0.2)" : "rgba(255, 255, 255, 0.06)";
       ctx.setLineDash(val === 0.5 ? [4, 4] : []);
-      ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + pw, y); ctx.stroke();
-      ctx.fillStyle = "#8b98ac";
-      ctx.fillText(lbl, pad.l - 5, y);
+      ctx.beginPath(); ctx.moveTo(CHART_PAD.l, y); ctx.lineTo(w - CHART_PAD.r, y); ctx.stroke();
+      ctx.fillStyle = THEME.muted;
+      ctx.fillText(lbl, CHART_PAD.l - 6, Math.min(bottom - 5, Math.max(top + 5, y)));
     }
     ctx.setLineDash([]);
 
     if (!rep || !rep.n_steps) return;
-    const n = rep.n_steps;
-    const xOf = (k) => pad.l + (n > 1 ? (k / (n - 1)) * pw : 0);
-
-    // Event vertical lines
-    for (const ev of rep.events) {
-      if (ev.type === "hurt") continue;
-      const ex = xOf(ev.step);
-      ctx.strokeStyle = ev.type === "kill" ? "rgba(248,81,73,0.35)"
-        : ev.type === "plant" ? "rgba(227,179,65,0.65)"
-        : "rgba(86,212,221,0.65)";
-      ctx.lineWidth = ev.type === "kill" ? 1 : 1.5;
-      ctx.beginPath(); ctx.moveTo(ex, pad.t); ctx.lineTo(ex, pad.t + ph); ctx.stroke();
-    }
+    const xOf = chartX(rep, w);
+    drawTimeGrid(ctx, rep, xOf, top, bottom);
+    drawEventLines(ctx, rep, xOf, top, bottom, 1);
 
     if (critic && critic.v_team && critic.v_team.length) {
       const arr = critic.v_team;
-      // Fill area under curve
-      ctx.beginPath();
-      let started = false;
-      for (let k = 0; k < arr.length; k++) {
-        const v = arr[k];
-        if (v === null || v === undefined) continue;
-        const x = xOf(k);
-        const y = pad.t + (1 - Math.max(0, Math.min(1, v))) * ph;
-        if (!started) { ctx.moveTo(x, pad.t + ph); ctx.lineTo(x, y); started = true; }
-        else { ctx.lineTo(x, y); }
-      }
-      if (started) {
-        ctx.lineTo(xOf(arr.length - 1), pad.t + ph);
+      // T-side tint across the plot; the CT win share fills up from the bottom.
+      ctx.fillStyle = rgba(THEME.t, 0.06);
+      ctx.fillRect(CHART_PAD.l, top, w - CHART_PAD.l - CHART_PAD.r, ph);
+      const trace = (withFloor) => {
+        ctx.beginPath();
+        let started = false;
+        for (let k = 0; k < arr.length; k++) {
+          const v = arr[k];
+          if (v === null || v === undefined) continue;
+          if (!started) {
+            if (withFloor) ctx.moveTo(xOf(k), bottom);
+            started = true;
+            withFloor ? ctx.lineTo(xOf(k), yOf(v)) : ctx.moveTo(xOf(k), yOf(v));
+          } else {
+            ctx.lineTo(xOf(k), yOf(v));
+          }
+        }
+        return started;
+      };
+      if (trace(true)) {
+        ctx.lineTo(xOf(arr.length - 1), bottom);
         ctx.closePath();
-        ctx.fillStyle = "rgba(74, 163, 255, 0.16)";
+        const grad = ctx.createLinearGradient(0, top, 0, bottom);
+        grad.addColorStop(0, rgba(THEME.ct, 0.34));
+        grad.addColorStop(1, rgba(THEME.ct, 0.03));
+        ctx.fillStyle = grad;
         ctx.fill();
       }
-      // Line
-      ctx.beginPath();
-      started = false;
-      for (let k = 0; k < arr.length; k++) {
-        const v = arr[k];
-        if (v === null || v === undefined) continue;
-        const x = xOf(k);
-        const y = pad.t + (1 - Math.max(0, Math.min(1, v))) * ph;
-        if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
-      }
-      ctx.strokeStyle = "#4aa3ff";
+      trace(false);
+      ctx.strokeStyle = THEME.ct;
       ctx.lineWidth = 2;
       ctx.stroke();
 
       const curV = arr[Sandbox.state.step];
       els.vChartReadout.textContent = curV !== null && curV !== undefined
-        ? `CT ${(curV * 100).toFixed(1)}% | T ${((1 - curV) * 100).toFixed(1)}%`
+        ? `CT ${(curV * 100).toFixed(1)}% \u00b7 T ${((1 - curV) * 100).toFixed(1)}%`
         : "--";
     } else {
-      ctx.fillStyle = "#8b98ac";
+      ctx.fillStyle = THEME.muted;
       ctx.textAlign = "center";
-      ctx.fillText("No Stage 1 critic checkpoint loaded", pad.l + pw / 2, pad.t + ph / 2);
+      ctx.fillText("No Stage 1 critic checkpoint loaded", w / 2, top + ph / 2);
       els.vChartReadout.textContent = "Critic offline";
     }
-
-    // Playhead cursor
-    const cx = xOf(Sandbox.state.step);
-    ctx.strokeStyle = "#ffffff";
-    ctx.lineWidth = 1.4;
-    ctx.beginPath(); ctx.moveTo(cx, pad.t); ctx.lineTo(cx, pad.t + ph); ctx.stroke();
+    drawPlayhead(ctx, xOf(Sandbox.state.step), top, bottom);
   }
 
   function drawAEgoChart() {
@@ -1333,81 +2031,326 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     const rep = Sandbox.state.replay;
     const critic = Sandbox.state.overlays.stage1_critic;
     const pid = Sandbox.state.selectedPlayerId;
-    const pad = { l: 42, r: 10, t: 10, b: 20 };
-    const pw = w - pad.l - pad.r;
-    const ph = h - pad.t - pad.b;
+    const top = 4;
+    const bottom = h - 18;
+    const ph = bottom - top;
+    const pw = w - CHART_PAD.l - CHART_PAD.r;
 
-    ctx.fillStyle = "#0c1119";
-    ctx.fillRect(pad.l, pad.t, pw, ph);
-
-    if (!rep || !rep.n_steps || pid === null) return;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.015)";
+    ctx.fillRect(CHART_PAD.l, top, pw, ph);
+    if (!rep || !rep.n_steps) return;
     const n = rep.n_steps;
-    const xOf = (k) => pad.l + (n > 1 ? (k / (n - 1)) * pw : 0);
+    const xOf = chartX(rep, w);
 
-    const pData = critic && critic.players ? critic.players[String(pid)] : null;
+    // Shared round-clock axis under the bottom track.
+    drawTimeGrid(ctx, rep, xOf, top, bottom);
+    ctx.font = monoFont(10);
+    ctx.fillStyle = THEME.muted;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    for (const tk of timeTicks(rep)) ctx.fillText(tk.label, xOf(tk.step), bottom + 4);
+
+    const pData = critic && critic.players && pid !== null ? critic.players[String(pid)] : null;
     if (!pData || !pData.a_ego) {
-      ctx.fillStyle = "#8b98ac";
-      ctx.font = "11px ui-monospace, monospace";
-      ctx.textAlign = "center";
-      ctx.fillText("Select an active player with critic data", pad.l + pw / 2, pad.t + ph / 2);
-      els.aChartReadout.textContent = "--";
+      ctx.textBaseline = "middle";
+      ctx.fillText("Select a player with critic data", CHART_PAD.l + pw / 2, top + ph / 2);
+      els.aChartTitle.textContent = "Advantage";
       return;
     }
 
     const aArr = pData.a_ego;
-    let maxAbs = 0.05;
-    for (const v of aArr) {
-      if (v !== null && v !== undefined && Number.isFinite(v)) {
-        maxAbs = Math.max(maxAbs, Math.abs(v));
-      }
-    }
-    maxAbs = Math.ceil(maxAbs * 1.15 * 100) / 100;
-
-    const yOf = (val) => pad.t + (0.5 - val / (2 * maxAbs)) * ph;
+    // Scale to this player's 98th-percentile |A| so typical bars are visible; rarer spikes
+    // clip at the edge (the spike chips above list their exact values).
+    const absVals = aArr.filter((v) => v !== null && v !== undefined && Number.isFinite(v)).map(Math.abs).sort((x, y) => x - y);
+    const p98 = absVals.length ? absVals[Math.floor(0.98 * (absVals.length - 1))] : 0;
+    const maxAbs = Math.max(0.02, Math.ceil(p98 * 1.25 * 100) / 100);
+    const yOf = (val) => top + (0.5 - val / (2 * maxAbs)) * ph;
     const yZero = yOf(0);
 
     // Dead shading
-    ctx.fillStyle = "rgba(139, 152, 172, 0.08)";
+    ctx.fillStyle = "rgba(255, 255, 255, 0.03)";
     for (let k = 0; k < n; k++) {
       if (aArr[k] === null || aArr[k] === undefined) {
         const x0 = xOf(k);
-        const x1 = k + 1 < n ? xOf(k + 1) : pad.l + pw;
-        ctx.fillRect(x0, pad.t, Math.max(1, x1 - x0), ph);
+        const x1 = k + 1 < n ? xOf(k + 1) : CHART_PAD.l + pw;
+        ctx.fillRect(x0, top, Math.max(1, x1 - x0), ph);
       }
     }
 
-    // Y axis labels
-    ctx.font = "10px ui-monospace, monospace";
+    // This round's typical band (10th-90th percentile); bars outside it are coloured.
+    if (Number.isFinite(round.advLo) && Number.isFinite(round.advHi)) {
+      ctx.fillStyle = "rgba(255, 255, 255, 0.05)";
+      ctx.fillRect(CHART_PAD.l, yOf(round.advHi), pw, Math.max(1, yOf(round.advLo) - yOf(round.advHi)));
+    }
+
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     for (const val of [maxAbs, 0, -maxAbs]) {
-      const y = yOf(val);
-      ctx.strokeStyle = val === 0 ? "rgba(255,255,255,0.28)" : "rgba(139,152,172,0.14)";
-      ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + pw, y); ctx.stroke();
-      ctx.fillStyle = "#8b98ac";
-      ctx.fillText(fmtNum(val, 2, true), pad.l - 5, y);
+      const y = Math.round(yOf(val)) + 0.5;
+      ctx.strokeStyle = val === 0 ? "rgba(255, 255, 255, 0.25)" : "rgba(255, 255, 255, 0.06)";
+      ctx.beginPath(); ctx.moveTo(CHART_PAD.l, y); ctx.lineTo(CHART_PAD.l + pw, y); ctx.stroke();
+      ctx.fillStyle = THEME.muted;
+      ctx.fillText(fmtNum(val, 2, true), CHART_PAD.l - 6, Math.min(bottom - 5, Math.max(top + 5, y)));
     }
+    drawEventLines(ctx, rep, xOf, top, bottom, 0.5);
 
-    // Bars/stems for positive (green) and negative (red) A_ego
     const barW = Math.max(1.2, pw / Math.max(1, n));
     for (let k = 0; k < n; k++) {
       const v = aArr[k];
       if (v === null || v === undefined) continue;
-      const x = xOf(k);
-      const y = yOf(v);
-      ctx.fillStyle = v >= 0 ? "rgba(63, 185, 80, 0.78)" : "rgba(248, 81, 73, 0.78)";
-      ctx.fillRect(x - barW * 0.5, Math.min(y, yZero), barW, Math.max(1, Math.abs(y - yZero)));
+      const cls = advClass(v);
+      ctx.fillStyle = cls === "pos" ? rgba(THEME.pos, 0.9) : cls === "neg" ? rgba(THEME.neg, 0.9) : "rgba(155, 163, 174, 0.45)";
+      const y = yOf(Math.max(-maxAbs, Math.min(maxAbs, v)));
+      ctx.fillRect(xOf(k) - barW * 0.5, Math.min(y, yZero), barW, Math.max(1, Math.abs(y - yZero)));
     }
+    drawPlayhead(ctx, xOf(Sandbox.state.step), top, bottom);
+    els.aChartTitle.textContent = `#${pid} advantage`;
+  }
 
-    // Playhead cursor
-    const cx = xOf(Sandbox.state.step);
-    ctx.strokeStyle = "#ffffff";
-    ctx.lineWidth = 1.4;
-    ctx.beginPath(); ctx.moveTo(cx, pad.t); ctx.lineTo(cx, pad.t + ph); ctx.stroke();
+  // --- Stage 2b policy overlay (bot vs human) ---
+  const BOT_ID = "stage2_policy";
+  // Duck/Jump are optional: dropped when the strip is too short to give every row BOT_MIN_ROW_H px.
+  const BOT_STRIP = [["fire", "Fire"], ["forward", "W"], ["left", "A"], ["back", "S"], ["right", "D"], ["duck", "Duck", true], ["jump", "Jump", true]];
+  const BOT_MIN_ROW_H = 9;
+  const BOT_WASD = [["forward", "W"], ["left", "A"], ["back", "S"], ["right", "D"]];
+  const botOverlay = () => {
+    const o = Sandbox.state.overlays[BOT_ID];
+    return o && o.status === "ready" && o.players ? o : null;
+  };
+  const botPlayer = (pid) => {
+    const o = botOverlay();
+    return o && pid !== null && pid !== undefined ? o.players[String(pid)] || null : null;
+  };
+  // Signs that map the overlay's deltas onto CS2 angles (yaw + = turn left / counter-clockwise,
+  // pitch + = look down), so `angle + delta` is where the bot would look next.
+  function botSigns(o) {
+    const conv = String((o && o.delta_convention) || "");
+    return { yaw: /yaw[^,;]*\bright\b/i.test(conv) ? -1 : 1, pitch: /pitch[^,;]*\bup\b/i.test(conv) ? -1 : 1 };
+  }
+  // Bot and human aim deltas for one player and step, in CS2 sign convention; null when hidden or missing.
+  function botAimDelta(pid, step) {
+    if (!Sandbox.state.layers.bot) return null;
+    const d = botPlayer(pid);
+    const yaw = d && d.yaw ? d.yaw[step] : null;
+    if (yaw === null || yaw === undefined) return null;
+    const s = botSigns(botOverlay());
+    const at = (arr) => (arr && arr[step] !== null && arr[step] !== undefined ? arr[step] : null);
+    const hy = at(d.human_yaw);
+    const hp = at(d.human_pitch);
+    return {
+      yaw: s.yaw * yaw,
+      pitch: s.pitch * (at(d.pitch) ?? 0),
+      humanYaw: hy === null ? null : s.yaw * hy,
+      humanPitch: hp === null ? null : s.pitch * hp,
+    };
+  }
+  Sandbox.botAimDelta = botAimDelta;
 
-    const curA = aArr[Sandbox.state.step];
-    els.aChartTitle.textContent = `Player #${pid} Advantage A_ego(t) = Q_ego - V_ego`;
-    els.aChartReadout.textContent = `Now: ${fmtNum(curA, 4, true)} | Mean: ${fmtNum(pData.mean_a_ego, 4, true)}`;
+  // Human button presses per step for one player, decoded from the replay bitmask (cached per round).
+  const humanBtnCache = { rep: null, map: new Map() };
+  function humanPresses(rep, pid, name) {
+    if (humanBtnCache.rep !== rep) { humanBtnCache.rep = rep; humanBtnCache.map = new Map(); }
+    const key = `${pid}:${name}`;
+    if (humanBtnCache.map.has(key)) return humanBtnCache.map.get(key);
+    const bit = (rep.button_names || []).indexOf(name);
+    const out = new Uint8Array(rep.frames.length);
+    if (bit >= 0) {
+      for (let k = 0; k < rep.frames.length; k++) {
+        const p = rep.frames[k].players.find((x) => x.id === pid);
+        out[k] = p && p.alive && (p.buttons & (1 << bit)) !== 0 ? 1 : 0;
+      }
+    }
+    humanBtnCache.map.set(key, out);
+    return out;
+  }
+
+  const fmtDeg = (v) => (v === null || v === undefined ? "--" : `${v >= 0 ? "+" : ""}${v.toFixed(1)}\u00b0`);
+  const fmtPct = (v) => (v === null || v === undefined ? "--" : `${Math.round(v * 100)}%`);
+
+  function drawBotChart() {
+    if (!botOverlay()) return;
+    const { ctx, w, h } = setupChartCanvas(els.botCanvas);
+    const rep = Sandbox.state.replay;
+    const pid = Sandbox.state.selectedPlayerId;
+    const step = Sandbox.state.step;
+    const pw = w - CHART_PAD.l - CHART_PAD.r;
+    const top = 4;
+    const bottom = h - 2;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.015)";
+    ctx.fillRect(CHART_PAD.l, top, pw, bottom - top);
+    if (!rep || !rep.n_steps) return;
+    const xOf = chartX(rep, w);
+    const d = botPlayer(pid);
+    ctx.font = monoFont(10);
+    if (!d || !d.yaw || !d.yaw.some((v) => v !== null && v !== undefined)) {
+      ctx.fillStyle = THEME.muted;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("No bot data for this player", CHART_PAD.l + pw / 2, (top + bottom) / 2);
+      els.botChartTitle.textContent = "Bot vs human";
+      els.botReadout.textContent = "--";
+      return;
+    }
+    const s = botSigns(botOverlay());
+    const names = botOverlay().button_names || [];
+    const stripH = (bottom - top) * 0.6;
+    let rows = BOT_STRIP.filter(([nm]) => d.buttons && d.buttons[nm] && names.includes(nm));
+    if (stripH / Math.max(1, rows.length) < BOT_MIN_ROW_H) rows = rows.filter((r) => !r[2]);
+    const rowH = Math.max(6, Math.min(11, Math.floor(stripH / Math.max(1, rows.length))));
+    const stripTop = bottom - rowH * rows.length;
+    const yawBottom = stripTop - 4;
+    const yawPh = yawBottom - top;
+    drawTimeGrid(ctx, rep, xOf, top, bottom);
+
+    // Yaw-delta track: bot expectation vs what the human did, scaled to the round's 98th percentile.
+    const vals = [];
+    for (const arr of [d.yaw, d.human_yaw]) {
+      for (const v of arr || []) if (v !== null && v !== undefined && Number.isFinite(v)) vals.push(Math.abs(v));
+    }
+    vals.sort((a, b) => a - b);
+    const maxAbs = Math.max(2, Math.ceil((vals.length ? vals[Math.floor(0.98 * (vals.length - 1))] : 0) * 1.15));
+    const yOf = (v) => top + (0.5 - Math.max(-maxAbs, Math.min(maxAbs, v)) / (2 * maxAbs)) * yawPh;
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (const val of [maxAbs, 0, -maxAbs]) {
+      const y = Math.round(yOf(val)) + 0.5;
+      ctx.strokeStyle = val === 0 ? "rgba(255, 255, 255, 0.25)" : "rgba(255, 255, 255, 0.06)";
+      ctx.beginPath(); ctx.moveTo(CHART_PAD.l, y); ctx.lineTo(CHART_PAD.l + pw, y); ctx.stroke();
+      ctx.fillStyle = THEME.muted;
+      ctx.fillText(val === 0 ? "0\u00b0" : `${val > 0 ? "+" : "\u2212"}${maxAbs}\u00b0`, CHART_PAD.l - 6, Math.min(yawBottom - 5, Math.max(top + 5, y)));
+    }
+    drawEventLines(ctx, rep, xOf, top, bottom, 0.4);
+    const line = (arr, color, width) => {
+      if (!arr) return;
+      ctx.beginPath();
+      let pen = false;
+      for (let k = 0; k < arr.length; k++) {
+        const v = arr[k];
+        if (v === null || v === undefined) { pen = false; continue; }
+        const y = yOf(s.yaw * v);
+        pen ? ctx.lineTo(xOf(k), y) : ctx.moveTo(xOf(k), y);
+        pen = true;
+      }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.stroke();
+    };
+    line(d.human_yaw, "rgba(236, 233, 226, 0.55)", 1);
+    line(d.yaw, THEME.cyan, 1.4);
+
+    // Button strip: bot probability as a cyan intensity band, human presses as ticks under it.
+    const n = rep.n_steps;
+    const cellW = Math.max(1, pw / Math.max(1, n));
+    ctx.textAlign = "right";
+    ctx.font = monoFont(Math.min(9, rowH));
+    rows.forEach(([nm, label], i) => {
+      const y0 = stripTop + i * rowH;
+      ctx.fillStyle = "rgba(255, 255, 255, 0.03)";
+      ctx.fillRect(CHART_PAD.l, y0, pw, rowH - 1);
+      const probs = d.buttons[nm];
+      for (let k = 0; k < n && k < probs.length; k++) {
+        const pr = probs[k];
+        if (pr === null || pr === undefined || pr < 0.04) continue;
+        ctx.fillStyle = rgba(THEME.cyan, Math.min(0.9, pr * 0.9));
+        ctx.fillRect(xOf(k), y0, cellW + 0.5, rowH - 3);
+      }
+      const pressed = humanPresses(rep, pid, nm);
+      ctx.fillStyle = "rgba(236, 233, 226, 0.85)";
+      for (let k = 0; k < n; k++) if (pressed[k]) ctx.fillRect(xOf(k), y0 + rowH - 3, cellW + 0.5, 2);
+      ctx.fillStyle = THEME.muted;
+      ctx.fillText(label, CHART_PAD.l - 6, y0 + (rowH - 1) / 2);
+    });
+    drawPlayhead(ctx, xOf(step), top, bottom);
+
+    els.botChartTitle.textContent = `#${pid} bot vs human`;
+    const at = (arr) => (arr && arr[step] !== null && arr[step] !== undefined ? arr[step] : null);
+    const fire = d.buttons ? at(d.buttons.fire) : null;
+    let wasd = null;
+    for (const [nm, label] of BOT_WASD) {
+      const pr = d.buttons ? at(d.buttons[nm]) : null;
+      if (pr !== null && (!wasd || pr > wasd.pr)) wasd = { label, pr };
+    }
+    const by = at(d.yaw);
+    const hy = at(d.human_yaw);
+    els.botReadout.innerHTML = by === null
+      ? "dead"
+      : `fire <b>${fmtPct(fire)}</b> \u00b7 ${wasd ? `${wasd.label} <b>${fmtPct(wasd.pr)}</b> \u00b7 ` : ""}`
+        + `yaw <b>${fmtDeg(s.yaw * by)}</b> vs ${fmtDeg(hy === null ? null : s.yaw * hy)}`;
+  }
+
+  // Provider status line: round info plus the Stage 2b overlay state.
+  let baseStatus = ["", "idle"];
+  function botStatusText() {
+    const o = Sandbox.state.overlays[BOT_ID];
+    if (!o) return "";
+    if (o.status === "pending") {
+      const pr = o.progress || {};
+      return `Stage 2b policy: scoring ${pr.done ?? 0}/${pr.total ?? "?"} POVs\u2026`;
+    }
+    if (o.status === "ready") {
+      const sm = o.summary || {};
+      const parts = [sm.global_step != null ? `step ${sm.global_step}` : null, sm.device || null,
+        sm.seconds != null ? `${Math.round(sm.seconds)} s` : null].filter(Boolean);
+      return `Stage 2b policy: ready${parts.length ? ` (${parts.join(", ")})` : ""}`;
+    }
+    return `Stage 2b policy: ${o.message || o.status}`;
+  }
+  function renderStatus() {
+    const bot = botStatusText();
+    const text = bot ? `${baseStatus[0]} \u00b7 ${bot}` : baseStatus[0];
+    const st = Sandbox.state.overlays[BOT_ID];
+    setStatus(text, st && st.status === "error" ? "error" : st && st.status === "pending" ? "loading" : baseStatus[1]);
+    els.providerStatus.title = text;
+  }
+
+  // Sync the Bot chip and chart track with the overlay state, then redraw.
+  let botWasReady = false;
+  function applyBotState() {
+    const ready = Boolean(botOverlay());
+    if (ready && !botWasReady) Sandbox.state.layers.bot = true;
+    els.botChip.classList.toggle("on", ready && Sandbox.state.layers.bot);
+    const changed = els.botBox.classList.contains("on") !== ready;
+    els.botBox.classList.toggle("on", ready);
+    hudBody.classList.toggle("has-bot", ready);
+    botWasReady = ready;
+    if (baseStatus[0]) renderStatus();
+    if (changed) fitLayout();
+  }
+
+  // Poll a pending overlay until it settles, the round changes, or 10 minutes pass.
+  const BOT_POLL_MS = 2000;
+  const BOT_POLL_MAX_MS = 10 * 60 * 1000;
+  let botPollTimer = null;
+  function stopBotPoll() {
+    if (botPollTimer !== null) clearTimeout(botPollTimer);
+    botPollTimer = null;
+  }
+  function startBotPoll(matchId, roundIdx, seq) {
+    stopBotPoll();
+    const started = Date.now();
+    const url = `/api/matches/${encodeURIComponent(matchId)}/rounds/${roundIdx}/overlays/${BOT_ID}`;
+    const tick = async () => {
+      botPollTimer = null;
+      if (seq !== loadSeq) return;
+      if (Date.now() - started > BOT_POLL_MAX_MS) {
+        Sandbox.state.overlays[BOT_ID] = { status: "error", message: "timed out waiting for scores" };
+        renderAll();
+        return;
+      }
+      let next = BOT_POLL_MS;
+      try {
+        const o = await apiGet(url);
+        if (seq !== loadSeq) return;
+        Sandbox.state.overlays[BOT_ID] = o;
+        renderAll();
+        if (o.status !== "pending") return;
+      } catch (err) {
+        if (seq !== loadSeq) return;
+        next = BOT_POLL_MS * 2;
+      }
+      botPollTimer = setTimeout(tick, next);
+    };
+    botPollTimer = setTimeout(tick, BOT_POLL_MS);
   }
 
   // --- Telemetry HUD rendering ---
@@ -1431,17 +2374,49 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       `<span class="pip t ${i < frame.t_alive ? "alive" : ""}"></span>`
     ).join("");
 
-    els.roundClock.textContent = fmtTime(frame.time_sec);
-    if (frame.bomb.planted) {
-      const rem = frame.bomb.time_remaining_sec !== null ? frame.bomb.time_remaining_sec.toFixed(1) : "--";
-      els.bombStatus.innerHTML = `<span class="bomb-alert">C4 PLANTED${frame.bomb.site ? " (" + frame.bomb.site + ")" : ""} • ${rem}s</span>`;
-    } else if (frame.bomb.carrier_id !== null) {
-      els.bombStatus.textContent = `C4 carried by #${frame.bomb.carrier_id}`;
+    // Round clock. Counting down (CS2 style) shows the round time left, then the bomb's 40 s
+    // once planted (frozen at the defuse, 0:00 on explosion); counting up shows time elapsed.
+    const phase = bombPhase(frame, step);
+    const bomb = frame.bomb;
+    const rem = bomb.time_remaining_sec;
+    const countUp = Sandbox.state.clockMode === "up";
+    const roundLeft = Math.max(0, ROUND_TIME_SEC - frame.time_sec);
+    if (countUp) {
+      els.roundClock.textContent = fmtTime(frame.time_sec);
     } else {
-      els.bombStatus.textContent = `Tick ${frame.tick}`;
+      const left = phase === "planted" || phase === "critical" ? rem ?? 0
+        : phase === "defused" ? round.defuseLeft ?? 0
+        : phase === "exploded" ? 0
+        : roundLeft;
+      const secs = Math.ceil(left);
+      els.roundClock.textContent = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+    }
+    els.clockModeGlyph.textContent = countUp ? "\u25B2" : "\u25BC";
+    els.clockBox.classList.toggle("low", !countUp && phase === "none" && roundLeft < C4_WARN_SEC);
+    els.clockBox.dataset.bomb = phase;
+    els.clockBox.style.setProperty("--c4-blink", rem !== null && rem <= 5 ? "0.3s" : "0.6s");
+    els.bombLine.className = `clock-sub ${phase}`;
+    const site = bomb.site || round.plantSite || "";
+    if (phase === "planted" || phase === "critical") {
+      // Counting up, the bomb seconds have no other home, so they ride along with the icon.
+      els.bombStatus.textContent = countUp && rem !== null ? `${site} \u00b7 ${rem.toFixed(1)}s`.trim() : site || "\u00a0";
+    } else if (phase === "defused") {
+      els.bombStatus.textContent = "Defused";
+    } else if (phase === "exploded") {
+      els.bombStatus.textContent = "Exploded";
+    } else if (bomb.carrier_id !== null) {
+      els.bombStatus.textContent = `C4 carried by #${bomb.carrier_id}`;
+    } else {
+      els.bombStatus.textContent = bomb.x !== null ? "C4 dropped" : "\u00a0";
     }
 
     // Roster rows
+    // Damage dealt so far this round (see computeRoundStats).
+    const dmgSoFar = new Map();
+    for (const hit of round.dmgHits) {
+      if (hit.step <= step) dmgSoFar.set(hit.pid, (dmgSoFar.get(hit.pid) || 0) + hit.dmg);
+    }
+
     const makeRows = (team) => {
       const rows = frame.players
         .filter((p) => p.team === team)
@@ -1449,29 +2424,33 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       return rows.map((p) => {
         const selected = p.id === Sandbox.state.selectedPlayerId ? "selected" : "";
         const dead = p.alive ? "" : "dead";
-        const hpColor = p.hp > 50 ? "#3fb950" : (p.hp > 20 ? "#e3b341" : "#f85149");
-        const ammo = p.ammo_reserve !== null ? `${p.ammo_clip}/${p.ammo_reserve}` : `${p.ammo_clip}`;
+        const hpColor = p.hp > 50 ? THEME.pos : (p.hp > 20 ? THEME.warn : THEME.neg);
+        const ammo = p.ammo_reserve !== null
+          ? `<b>${p.ammo_clip}</b><span class="sub">/${p.ammo_reserve}</span>`
+          : `<b>${p.ammo_clip}</b>`;
         const flags = [
-          p.has_bomb ? "C4" : "",
-          p.defuser ? "KIT" : "",
-          p.scoped ? "SCP" : "",
-          p.reloading ? "RLD" : "",
-          p.flash > 0.1 ? "FLS" : "",
-        ].filter(Boolean).join(" ");
+          [p.has_bomb, "C4", "c4"],
+          [p.defuser, "KIT", "kit"],
+          [p.scoped, "SCOPE", ""],
+          [p.reloading, "RELOAD", ""],
+          [p.flash > 0.1, "FLASHED", "flash"],
+        ].filter(([on]) => on).map(([, label, cls]) => `<span class="flag ${cls}">${label}</span>`).join("");
 
         const pCrit = critic && critic.players ? critic.players[String(p.id)] : null;
         const aVal = pCrit && pCrit.a_ego ? pCrit.a_ego[step] : null;
-        const aCls = aVal === null || aVal === undefined ? "neu" : (aVal > 0.005 ? "pos" : (aVal < -0.005 ? "neg" : "neu"));
 
         return `<tr class="roster-row ${selected} ${dead}" data-pid="${p.id}">
           <td><strong>#${p.id}</strong></td>
           <td><span class="hp-bar-wrap"><span class="hp-bar-fill" style="width:${p.hp}%;background:${hpColor}"></span><span class="hp-bar-text">${p.hp}</span></span></td>
-          <td>${p.armor}${p.helmet ? "+H" : ""}</td>
+          <td class="num">${p.armor}${p.helmet ? '<span class="sub">+H</span>' : ""}</td>
           <td>${p.weapon}</td>
-          <td>${ammo}</td>
-          <td>${p.kills}</td>
-          <td>${flags || "-"}</td>
-          <td style="text-align:right"><span class="adv-pill ${aCls}">${fmtNum(aVal, 3, true)}</span></td>
+          <td class="num">${ammo}</td>
+          <td class="num">${p.kills}</td>
+          <td class="num">${dmgSoFar.get(p.id) || 0}</td>
+          <td class="num"><span class="sub">$</span>${p.balance}</td>
+          <td>${flags}</td>
+          <td class="num">${aimCell(p.aim_err)}</td>
+          <td class="num"><span class="adv-pill ${advClass(aVal)}">${fmtNum(aVal, 3, true)}</span></td>
         </tr>`;
       }).join("");
     };
@@ -1482,8 +2461,16 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     const focusP = frame.players.find((p) => p.id === Sandbox.state.selectedPlayerId) || frame.players[0];
     if (focusP) {
       if (Sandbox.state.selectedPlayerId === null) Sandbox.state.selectedPlayerId = focusP.id;
-      els.focusTitle.textContent = `Player #${focusP.id} (${focusP.team}) — ${focusP.alive ? focusP.weapon : "DEAD"}`;
-      els.focusSub.textContent = `$${focusP.balance} | pos (${focusP.x}, ${focusP.y}) | yaw ${focusP.yaw}°`;
+      els.focusTitle.textContent = `#${focusP.id} ${focusP.team} \u00b7 ${focusP.alive ? focusP.weapon : "DEAD"}`;
+      const prevP = rep.frames[Math.max(0, step - 1)].players.find((p) => p.id === focusP.id);
+      const dt = frame.time_sec - rep.frames[Math.max(0, step - 1)].time_sec;
+      const speed = focusP.alive && prevP && dt > 0 ? Math.round(Math.hypot(focusP.x - prevP.x, focusP.y - prevP.y) / dt) : null;
+      const seen = (frame.los_links || []).filter(([src]) => src === focusP.id).map(([, dst]) => `#${dst}`);
+      els.focusSub.textContent = [
+        speed !== null ? `${speed} u/s` : null,
+        rep.has_visibility && focusP.alive ? `sees ${seen.length ? seen.join(" ") : "no one"}` : null,
+        focusP.aim_err != null ? `aiming ${focusP.aim_err.toFixed(1)}\u00b0 off #${focusP.aim_target}` : null,
+      ].filter(Boolean).join(" \u00b7 ");
 
       const vTeam = critic && critic.v_team ? critic.v_team[step] : null;
       const pCrit = critic && critic.players ? critic.players[String(focusP.id)] : null;
@@ -1495,8 +2482,12 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       els.mVego.textContent = fmtNum(vEgo, 3, true);
       els.mQego.textContent = fmtNum(qEgo, 3, true);
       els.mAego.textContent = fmtNum(aEgo, 4, true);
-      els.mAego.style.color = aEgo === null || aEgo === undefined ? "var(--text)"
-        : (aEgo >= 0 ? "var(--pos)" : "var(--neg)");
+      const aCls = advClass(aEgo);
+      els.mAego.style.color = aCls === "pos" ? "var(--pos)" : aCls === "neg" ? "var(--neg)" : "var(--text)";
+      els.mAim.textContent = focusP.aim_err != null ? `${focusP.aim_err.toFixed(1)}\u00b0` : "--";
+      els.mAim.style.color = focusP.aim_err != null && focusP.aim_err <= AIM_ON_TARGET_DEG ? "var(--pos)" : "var(--text)";
+      const med = round.aimMedian.get(focusP.id);
+      els.mAimK.textContent = med !== undefined ? `Aim \u00b7 med ${med.toFixed(1)}\u00b0` : "Aim error";
 
       const bNames = rep.button_names || [];
       els.btnFlags.innerHTML = bNames.map((nm, idx) => {
@@ -1505,28 +2496,160 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       }).join("");
 
       if (pCrit) {
-        const posBtns = (pCrit.top_pos_spikes || []).slice(0, 3).map((sp) =>
-          `<button class="spike-btn pos" data-step="${sp.step}">+${sp.a_ego.toFixed(3)} @ ${sp.time_sec}s</button>`
+        const posBtns = (pCrit.top_pos_spikes || []).slice(0, 2).map((sp) =>
+          `<button class="spike-btn pos" data-step="${sp.step}">+${sp.a_ego.toFixed(3)} @ ${Number(sp.time_sec).toFixed(1)}s</button>`
         ).join("");
-        const negBtns = (pCrit.top_neg_spikes || []).slice(0, 3).map((sp) =>
-          `<button class="spike-btn neg" data-step="${sp.step}">${sp.a_ego.toFixed(3)} @ ${sp.time_sec}s</button>`
+        const negBtns = (pCrit.top_neg_spikes || []).slice(0, 2).map((sp) =>
+          `<button class="spike-btn neg" data-step="${sp.step}">${sp.a_ego.toFixed(3)} @ ${Number(sp.time_sec).toFixed(1)}s</button>`
         ).join("");
-        els.spikeRow.innerHTML = `<span style="color:var(--muted)">Spikes:</span> ${posBtns} ${negBtns}`;
+        els.spikeRow.innerHTML = `${posBtns}${negBtns}`;
       } else {
         els.spikeRow.innerHTML = "";
       }
     }
 
-    // Highlight nearest events in feed
-    const evNodes = els.eventFeed.querySelectorAll(".event-item");
-    for (const node of evNodes) {
-      const es = Number(node.dataset.step);
-      node.classList.toggle("near", Math.abs(es - step) <= 4);
-    }
+    // Killfeed: events from the last few seconds, fading with age like the in-game feed.
+    const windowSteps = KILLFEED_SECONDS * (rep.sample_hz || 16);
+    els.eventFeed.innerHTML = killfeedItems
+      .filter((it) => it.step <= step && step - it.step < windowSteps)
+      .slice(-KILLFEED_MAX)
+      .map((it) => {
+        const opacity = (1 - 0.7 * ((step - it.step) / windowSteps)).toFixed(2);
+        return `<div class="event-item ${it.type}" data-step="${it.step}" style="opacity:${opacity}">
+          <span class="ev-time">${it.time}</span><span class="kf">${it.body}${it.swing}</span>
+        </div>`;
+      })
+      .join("");
 
     // Timeline readout
     els.timelineSlider.value = String(step);
     els.stepReadout.textContent = `Step ${step} / ${Math.max(0, rep.n_steps - 1)} (${frame.time_sec.toFixed(2)}s)`;
+    els.timelineSlider.style.setProperty("--pct", `${(100 * step) / Math.max(1, rep.n_steps - 1)}%`);
+  }
+
+  // Killfeed entries for the loaded round; renderHud shows the recent window.
+  const KILLFEED_SECONDS = 5;
+  const KILLFEED_MAX = 5;
+  let killfeedItems = [];
+
+  // Per-round derived telemetry, rebuilt on every round load.
+  const round = {
+    teamById: new Map(),
+    dmgHits: [],
+    advLo: -Infinity,
+    advHi: Infinity,
+    aimMedian: new Map(),
+    plantPos: null,
+    defuseStep: null,
+    explodeStep: null,
+    defuseLeft: null,
+    plantSite: null,
+  };
+  function computeRoundStats() {
+    const rep = Sandbox.state.replay;
+    const critic = Sandbox.state.overlays.stage1_critic;
+    round.teamById = new Map((rep.roster || []).map((r) => [r.player_id, r.team]));
+    // Damage to enemies, each hit capped at the victim's HP before it (overkill does not count).
+    round.dmgHits = [];
+    for (const ev of rep.events || []) {
+      if (ev.type !== "hurt" || ev.attacker_id == null || ev.attacker_id === ev.player_id) continue;
+      if (round.teamById.get(ev.attacker_id) === round.teamById.get(ev.player_id)) continue;
+      const victim = rep.frames[Math.max(0, ev.step - 1)].players.find((p) => p.id === ev.player_id);
+      round.dmgHits.push({ step: ev.step, pid: ev.attacker_id, dmg: Math.min(ev.dmg_health || 0, victim ? victim.hp : 100) });
+    }
+    // The critic's typical advantage sits below zero, so colour by this round's 10th/90th
+    // percentile instead of by sign: green / red mark unusually good / bad actions.
+    const all = [];
+    for (const pc of Object.values((critic && critic.players) || {})) {
+      for (const a of pc.a_ego || []) if (a !== null && Number.isFinite(a)) all.push(a);
+    }
+    all.sort((x, y) => x - y);
+    round.advLo = all.length ? all[Math.floor(0.1 * (all.length - 1))] : -Infinity;
+    round.advHi = all.length ? all[Math.ceil(0.9 * (all.length - 1))] : Infinity;
+    // Median crosshair-placement error per player over frames with an enemy in view.
+    const aimVals = new Map();
+    for (const f of rep.frames) {
+      for (const p of f.players) {
+        if (p.aim_err == null) continue;
+        if (!aimVals.has(p.id)) aimVals.set(p.id, []);
+        aimVals.get(p.id).push(p.aim_err);
+      }
+    }
+    round.aimMedian = new Map([...aimVals].map(([pid, vals]) => {
+      vals.sort((x, y) => x - y);
+      return [pid, vals[Math.floor(vals.length / 2)]];
+    }));
+    // Bomb milestones for the clock and radar.
+    const firstEvent = (type) => (rep.events || []).find((ev) => ev.type === type) || null;
+    const plant = firstEvent("plant");
+    const defuse = firstEvent("defuse");
+    const explode = firstEvent("explode");
+    round.plantPos = plant && plant.x != null && plant.y != null ? { x: plant.x, y: plant.y } : null;
+    round.defuseStep = defuse ? defuse.step : null;
+    round.explodeStep = explode ? explode.step : null;
+    round.plantSite = plant && plant.site ? plant.site : null;
+    // Bomb time left when the defuse completed; the countdown clock freezes on it.
+    round.defuseLeft = defuse ? rep.frames[Math.max(0, defuse.step - 1)].bomb.time_remaining_sec : null;
+  }
+  // Green marks tight crosshair placement. A display cut-off, not a hitbox test: a head spans
+  // well under 1 degree beyond ~1000 units.
+  const AIM_ON_TARGET_DEG = 3;
+  const aimCell = (err) => (err == null ? '<span class="sub">\u2013</span>'
+    : `<span style="color:${err <= AIM_ON_TARGET_DEG ? "var(--pos)" : "var(--text)"}">${err.toFixed(1)}\u00b0</span>`);
+  function advClass(a) {
+    if (a === null || a === undefined) return "neu";
+    return a >= round.advHi ? "pos" : a <= round.advLo ? "neg" : "neu";
+  }
+
+  // Competitive CS2 round time (mp_roundtime_defuse 1:55) and the bomb's final warning window.
+  const ROUND_TIME_SEC = 115;
+  const C4_WARN_SEC = 10;
+
+  // Samples since `pid` last fired a gun (0 = this sample), or -1 outside the fade window.
+  // Shared with the 3D view through Sandbox.shotAge.
+  const SHOT_FADE_STEPS = 3;
+  const TRACER_UNITS = 600;
+  function shotAge(rep, step, pid) {
+    for (let age = 0; age < SHOT_FADE_STEPS && step - age >= 0; age++) {
+      const p = rep.frames[step - age].players.find((x) => x.id === pid);
+      if (p && p.shot) return age;
+    }
+    return -1;
+  }
+  Sandbox.shotAge = shotAge;
+  Sandbox.SHOT_FADE_STEPS = SHOT_FADE_STEPS;
+  Sandbox.TRACER_UNITS = TRACER_UNITS;
+
+  function bombPhase(frame, step) {
+    if (round.explodeStep !== null && step >= round.explodeStep) return "exploded";
+    if (round.defuseStep !== null && step >= round.defuseStep) return "defused";
+    const b = frame.bomb;
+    if (!b.planted) return "none";
+    const rem = b.time_remaining_sec;
+    if (rem !== null && rem <= 0) return "exploded";
+    return rem !== null && rem <= C4_WARN_SEC ? "critical" : "planted";
+  }
+
+  // Blast marker drawn at the bomb site once the C4 has exploded.
+  function drawBlast(ctx, x, y) {
+    const glow = ctx.createRadialGradient(x, y, 0, x, y, 34);
+    glow.addColorStop(0, "rgba(255, 255, 255, 0.95)");
+    glow.addColorStop(0.25, rgba(THEME.warn, 0.9));
+    glow.addColorStop(0.6, rgba(THEME.neg, 0.45));
+    glow.addColorStop(1, rgba(THEME.neg, 0));
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(x, y, 34, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2;
+      const r = i % 2 ? 7 : 17;
+      ctx.lineTo(x + Math.cos(a) * r, y + Math.sin(a) * r);
+    }
+    ctx.closePath();
+    ctx.fillStyle = THEME.warn;
+    ctx.fill();
   }
 
   function renderEventListAndMarkers() {
@@ -1534,7 +2657,6 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     if (!rep) return;
     const n = Math.max(1, rep.n_steps - 1);
     const events = rep.events || [];
-    els.eventCount.textContent = `${events.length} events`;
 
     // Marker track
     els.markerTrack.innerHTML = events.map((ev) => {
@@ -1547,34 +2669,95 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       return `<div class="marker-tick ${ev.type}" style="left:${pct.toFixed(2)}%" data-step="${ev.step}" title="${label}"></div>`;
     }).join("");
 
-    // Scrollable event feed (show kills, plants, defuses, explodes, and major hurts >= 25 dmg)
-    const feedEvents = events.filter((ev) => ev.type !== "hurt" || (ev.dmg_health || 0) >= 25);
-    els.eventFeed.innerHTML = feedEvents.map((ev) => {
-      let text = "";
+    // Killfeed entries: kills and bomb objectives (damage stays on the marker track).
+    const teamOf = new Map((rep.roster || []).map((r) => [r.player_id, r.team === "CT" ? "ct" : "t"]));
+    const who = (pid) => `<span class="kf-id ${teamOf.get(pid) || ""}">#${pid ?? "?"}</span>`;
+    const site = (ev) => (ev.site ? ` at ${ev.site}` : "");
+    // Win-probability swing across each event: median CT share over the 0.5 s after vs. the
+    // 0.5 s before, so one-sample spikes in the critic's output do not dominate.
+    const vt = Sandbox.state.overlays.stage1_critic && Sandbox.state.overlays.stage1_critic.v_team;
+    const median = (vals) => {
+      const s = vals.filter((v) => v !== null && v !== undefined).sort((x, y) => x - y);
+      return s.length ? s[Math.floor(s.length / 2)] : null;
+    };
+    const swingAt = (s) => {
+      if (!vt) return null;
+      const before = median(vt.slice(Math.max(0, s - 9), Math.max(0, s - 1)));
+      const after = median(vt.slice(Math.min(vt.length, s + 2), Math.min(vt.length, s + 10)));
+      return before === null || after === null ? null : after - before;
+    };
+    killfeedItems = events.filter((ev) => ev.type !== "hurt").map((ev) => {
+      let body = "";
       if (ev.type === "kill") {
-        text = `#${ev.attacker_id ?? "?"} killed #${ev.player_id ?? "?"} (${ev.weapon_name || "?"}${ev.headshot ? " HS" : ""})`;
-      } else if (ev.type === "hurt") {
-        text = `#${ev.attacker_id ?? "?"} hit #${ev.player_id ?? "?"} for -${ev.dmg_health} HP (${ev.weapon_name || "?"})`;
+        body = `${who(ev.attacker_id)}<span class="kf-wpn">${ev.weapon_name || "?"}</span>${ev.headshot ? '<span class="kf-hs">HS</span>' : ""}${who(ev.player_id)}`;
       } else if (ev.type === "plant") {
-        text = `#${ev.player_id ?? "?"} planted C4${ev.site ? " at Site " + ev.site : ""}`;
+        body = `${who(ev.player_id)}<span class="kf-note">planted C4${site(ev)}</span>`;
       } else if (ev.type === "defuse") {
-        text = `#${ev.player_id ?? "?"} defused C4${ev.site ? " at Site " + ev.site : ""}`;
+        body = `${who(ev.player_id)}<span class="kf-note">defused C4${site(ev)}</span>`;
       } else {
-        text = `C4 exploded${ev.site ? " at Site " + ev.site : ""}`;
+        body = `<span class="kf-note">C4 exploded${site(ev)}</span>`;
       }
-      return `<div class="event-item" data-step="${ev.step}">
-        <span class="ev-dot ${ev.type}"></span>
-        <span style="color:var(--muted);min-width:44px">${fmtTime(ev.time_sec)}</span>
-        <span>${text}</span>
-      </div>`;
-    }).join("") || `<div class="event-item" style="color:var(--muted)">No major events recorded.</div>`;
+      const d = swingAt(ev.step);
+      const swing = d !== null && Math.abs(d) >= 0.01
+        ? `<span class="kf-swing ${d > 0 ? "ct" : "t"}" title="Change in win probability">${d > 0 ? "CT" : "T"} +${Math.round(Math.abs(d) * 100)}%</span>`
+        : "";
+      return { step: ev.step, type: ev.type, time: fmtTime(ev.time_sec), body, swing };
+    });
+  }
+
+  // --- One-screen desktop layout ---
+  // Sizes the radar square and the charts to the space left over; the CSS fit block uses them.
+  const fitQuery = window.matchMedia("(min-width: 1280px) and (min-height: 800px)");
+  const mainGrid = document.querySelector(".main-grid");
+  const radarWrap = document.querySelector(".radar-wrap");
+  const radarBox = document.querySelector(".radar-canvas-box");
+  const hudBody = document.querySelector(".hud-body");
+  const lowerRow = document.querySelector(".lower-row");
+  const MIN_HUD_WIDTH = 460;
+  const CHART_H_MIN = 150;
+  const CHART_H_MAX = 380;
+  const BOT_TRACK_SHARE = 0.55;
+  function fitLayout() {
+    const rootStyle = document.documentElement.style;
+    if (!fitQuery.matches) {
+      rootStyle.removeProperty("--radar");
+      rootStyle.removeProperty("--chart-h");
+      return;
+    }
+    const grid = mainGrid.getBoundingClientRect();
+    const wrapCss = getComputedStyle(radarWrap);
+    const sideChrome = parseFloat(wrapCss.paddingLeft) + parseFloat(wrapCss.paddingRight) + 2;
+    const byWidth = Math.max(240, Math.floor(grid.width - parseFloat(getComputedStyle(mainGrid).columnGap) - MIN_HUD_WIDTH - sideChrome));
+    // The view bar above the radar wraps when the column is narrow, which moves the radar down.
+    // Start from the widest radar and shrink until it fits, so the size never depends on the previous one.
+    let radar = byWidth;
+    for (let pass = 0; pass < 3; pass++) {
+      rootStyle.setProperty("--radar", `${radar}px`);
+      const byHeight = Math.floor(grid.bottom - radarBox.getBoundingClientRect().top - parseFloat(wrapCss.paddingBottom) - 1);
+      const next = Math.max(240, Math.min(byHeight, byWidth));
+      if (next >= radar) break;
+      radar = next;
+    }
+    rootStyle.setProperty("--radar", `${radar}px`);
+
+    // The lower row is pinned to the bottom (margin-top: auto), so measure from the card above it.
+    rootStyle.setProperty("--chart-h", `${CHART_H_MIN}px`);
+    const hudBottom = hudBody.getBoundingClientRect().bottom - parseFloat(getComputedStyle(hudBody).paddingBottom);
+    const rowTop = lowerRow.previousElementSibling.getBoundingClientRect().bottom + parseFloat(getComputedStyle(hudBody).rowGap);
+    const spare = hudBottom - rowTop - lowerRow.getBoundingClientRect().height;
+    // The bot track (when shown) is BOT_TRACK_SHARE x --chart-h tall, so spare height is split with it.
+    const grow = els.botBox.classList.contains("on") ? 1 + BOT_TRACK_SHARE : 1;
+    const chartH = Math.max(CHART_H_MIN, Math.min(CHART_H_MAX, Math.floor(CHART_H_MIN + spare / grow)));
+    rootStyle.setProperty("--chart-h", `${chartH}px`);
   }
 
   function renderAll() {
+    applyBotState();
     renderHud();
     drawRadar();
     drawVTeamChart();
     drawAEgoChart();
+    drawBotChart();
     for (const hook of Sandbox.renderHooks) hook();
   }
   Sandbox.requestRender = renderAll;
@@ -1634,13 +2817,16 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
   async function loadRound(matchId, roundIdx) {
     setPlaying(false);
     const seq = ++loadSeq;
-    els.providerStatus.textContent = `Loading ${matchId} R${roundIdx}...`;
+    stopBotPoll();
+    baseStatus = ["", "idle"];
+    setStatus(`Loading ${matchId} R${roundIdx}...`, "loading");
     try {
       const data = await apiGet(`/api/matches/${encodeURIComponent(matchId)}/rounds/${roundIdx}`);
       const mapInfo = await fetchMapInfo(data.replay.map);
       // A newer selection superseded this request while it was loading.
       if (seq !== loadSeq) return;
       Sandbox.state.mapInfo = mapInfo;
+      if (!Sandbox.state.replay || Sandbox.state.replay.map !== data.replay.map) resetRadarView();
       Sandbox.state.radarLevelMode = "auto";
       const radarCal = mapInfo && mapInfo.radar;
       // With a calibrated radar image, show the whole map instead of the auto-fit box.
@@ -1661,34 +2847,47 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       }
 
       els.timelineSlider.max = String(Math.max(0, data.replay.n_steps - 1));
-      els.mapBadge.textContent = data.replay.map;
-      els.visBadge.textContent = data.replay.has_visibility ? "LOS: ON" : "LOS: N/A";
-      els.visBadge.className = `badge ${data.replay.has_visibility ? "ok" : "warn"}`;
-      els.winnerBadge.textContent = `${data.replay.winner} win (${data.replay.reason})`;
+      els.losChip.style.display = data.replay.has_visibility ? "" : "none";
+      els.winnerBadge.textContent = `${data.replay.winner} win \u00b7 ${String(data.replay.reason).replace(/_/g, " ")}`;
       els.winnerBadge.className = `badge ${data.replay.winner === "CT" ? "ct" : "t"}`;
 
       const crit = Sandbox.state.overlays.stage1_critic;
-      els.providerStatus.textContent = crit && crit.summary
-        ? `Critic (${crit.summary.device}) | ${data.replay.n_steps} steps @ ${data.replay.sample_hz} Hz`
-        : `${data.replay.n_steps} steps @ ${data.replay.sample_hz} Hz`;
+      baseStatus = crit && crit.summary
+        ? [`critic ${crit.summary.device} \u00b7 ${data.replay.n_steps} steps \u00b7 ${data.replay.sample_hz} Hz`, "ok"]
+        : [`no critic \u00b7 ${data.replay.n_steps} steps \u00b7 ${data.replay.sample_hz} Hz`, "idle"];
+      const bot = Sandbox.state.overlays[BOT_ID];
+      if (bot && bot.status === "pending") startBotPoll(matchId, roundIdx, seq);
 
+      computeRoundStats();
       renderEventListAndMarkers();
+      fitLayout();
       renderAll();
     } catch (err) {
       if (seq !== loadSeq) return;
-      els.providerStatus.textContent = `Error: ${err.message}`;
+      setStatus(`Error: ${err.message}`, "error");
       showToast(`Failed to load round: ${err.message}`);
     }
   }
 
+  let roundsSeq = 0;
   async function loadMatchRounds(matchId) {
-    const data = await apiGet(`/api/matches/${encodeURIComponent(matchId)}/rounds`);
-    Sandbox.state.rounds = data.rounds || [];
-    els.roundSelect.innerHTML = Sandbox.state.rounds.map((r) =>
-      `<option value="${r.round_idx}">R${r.round_idx} — ${r.winner} (${r.duration_sec}s)</option>`
-    ).join("");
-    if (Sandbox.state.rounds.length) {
-      await loadRound(matchId, Sandbox.state.rounds[0].round_idx);
+    const seq = ++roundsSeq;
+    // Invalidate any in-flight round load from the previous match selection.
+    loadSeq++;
+    try {
+      const data = await apiGet(`/api/matches/${encodeURIComponent(matchId)}/rounds`);
+      if (seq !== roundsSeq) return;
+      Sandbox.state.rounds = data.rounds || [];
+      els.roundSelect.innerHTML = Sandbox.state.rounds.map((r) =>
+        `<option value="${r.round_idx}">R${r.round_idx} — ${r.winner} (${r.duration_sec}s)</option>`
+      ).join("");
+      if (Sandbox.state.rounds.length) {
+        await loadRound(matchId, Sandbox.state.rounds[0].round_idx);
+      }
+    } catch (err) {
+      if (seq !== roundsSeq) return;
+      setStatus(`Error: ${err.message}`, "error");
+      showToast(`Failed to load rounds: ${err.message}`);
     }
   }
 
@@ -1700,7 +2899,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     );
     Sandbox.state.filteredMatches = filtered;
     els.matchSelect.innerHTML = filtered.map((m) =>
-      `<option value="${m.match_id}">${m.match_id} (${m.map} • ${m.split}${m.has_visibility ? " • LOS" : ""})</option>`
+      `<option value="${m.match_id}">${m.match_id} \u00b7 ${m.map}</option>`
     ).join("");
     if (filtered.length) {
       loadMatchRounds(filtered[0].match_id);
@@ -1729,13 +2928,15 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
 
       const roll = (caps.rollout_providers || [])[0];
       if (roll && roll.supports_branching) {
+        els.branchBtn.disabled = false;
+        els.branchBtn.title = "Branch a rollout from the current frame";
         els.branchBtn.classList.add("primary");
         els.branchBtn.textContent = "Take Over / Branch";
       }
 
       applyMatchFilters();
     } catch (err) {
-      els.providerStatus.textContent = `Init failed: ${err.message}`;
+      setStatus(`Init failed: ${err.message}`, "error");
       showToast(`Bootstrap error: ${err.message}`);
     }
   }
@@ -1786,11 +2987,106 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     });
   }
 
-  // Click-to-focus on radar
-  els.radarCanvas.addEventListener("click", (ev) => {
+  // Click the round clock to flip between counting down and counting up.
+  els.clockBox.addEventListener("click", () => {
+    Sandbox.state.clockMode = Sandbox.state.clockMode === "up" ? "down" : "up";
+    try {
+      localStorage.setItem(CLOCK_MODE_KEY, Sandbox.state.clockMode);
+    } catch {
+      // Storage blocked (private mode); the choice lasts for this page only.
+    }
+    renderHud();
+  });
+
+  // --- 2D radar zoom & pan: wheel / pinch zooms at the cursor, drag pans, double-click resets.
+  function radarPoint(ev) {
     const rect = els.radarCanvas.getBoundingClientRect();
-    const mx = ev.clientX - rect.left - radarOffset[0];
-    const my = ev.clientY - rect.top - radarOffset[1];
+    return [ev.clientX - rect.left - radarOffset[0], ev.clientY - rect.top - radarOffset[1]];
+  }
+  function updateZoomUi() {
+    els.zoomLevel.textContent = `${radarView.zoom.toFixed(1)}\u00d7`;
+    els.zoomFollow.classList.toggle("on", radarView.follow);
+    document.querySelector(".radar-canvas-box").classList.toggle("zoomed", radarView.zoom > 1);
+  }
+  function resetRadarView() {
+    Object.assign(radarView, { zoom: 1, cx: 0.5, cy: 0.5, follow: false });
+    updateZoomUi();
+  }
+  // Zoom by `factor`, keeping the map point under (sx, sy) (radar-square pixels) fixed.
+  function zoomRadarAt(factor, sx, sy) {
+    if (!radarSide) return;
+    const z0 = radarView.zoom;
+    const z1 = Math.min(RADAR_ZOOM_MAX, Math.max(1, z0 * factor));
+    if (z1 === z0) return;
+    const ox = (sx - radarSide / 2) / radarSide;
+    const oy = (sy - radarSide / 2) / radarSide;
+    radarView.cx += ox / z0 - ox / z1;
+    radarView.cy += oy / z0 - oy / z1;
+    radarView.zoom = z1;
+    clampRadarView();
+    updateZoomUi();
+    drawRadar();
+  }
+  els.radarCanvas.addEventListener("wheel", (ev) => {
+    ev.preventDefault();
+    const [sx, sy] = radarPoint(ev);
+    // Trackpad pinch arrives as ctrl+wheel with small deltas, so it gets a stronger gain.
+    zoomRadarAt(Math.exp(-ev.deltaY * (ev.ctrlKey ? 0.01 : 0.0015)), sx, sy);
+  }, { passive: false });
+  let radarDrag = null;
+  let suppressRadarClick = false;
+  els.radarCanvas.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    radarDrag = { x: ev.clientX, y: ev.clientY, cx: radarView.cx, cy: radarView.cy, moved: false };
+  });
+  window.addEventListener("pointermove", (ev) => {
+    if (!radarDrag || radarView.zoom <= 1) return;
+    const dx = ev.clientX - radarDrag.x;
+    const dy = ev.clientY - radarDrag.y;
+    // A few pixels of slack so a click on a player still focuses them.
+    if (!radarDrag.moved && Math.hypot(dx, dy) < 4) return;
+    radarDrag.moved = true;
+    radarView.follow = false;
+    radarView.cx = radarDrag.cx - dx / (radarView.zoom * radarSide);
+    radarView.cy = radarDrag.cy - dy / (radarView.zoom * radarSide);
+    clampRadarView();
+    els.radarCanvas.classList.add("panning");
+    updateZoomUi();
+    drawRadar();
+  });
+  window.addEventListener("pointerup", () => {
+    if (!radarDrag) return;
+    suppressRadarClick = radarDrag.moved;
+    radarDrag = null;
+    els.radarCanvas.classList.remove("panning");
+  });
+  els.radarCanvas.addEventListener("dblclick", () => {
+    resetRadarView();
+    drawRadar();
+  });
+  $("radarZoomCtl").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button");
+    if (!btn) return;
+    const mid = radarSide / 2;
+    if (btn.dataset.zoom === "in") zoomRadarAt(RADAR_ZOOM_STEP, mid, mid);
+    else if (btn.dataset.zoom === "out") zoomRadarAt(1 / RADAR_ZOOM_STEP, mid, mid);
+    else if (btn.dataset.zoom === "reset") { resetRadarView(); drawRadar(); }
+    else if (btn.dataset.zoom === "follow") {
+      radarView.follow = !radarView.follow;
+      // Following at full view would do nothing visible, so step in as well.
+      if (radarView.follow && radarView.zoom < 2.5) radarView.zoom = 2.5;
+      updateZoomUi();
+      drawRadar();
+    }
+  });
+
+  // Click-to-focus on radar (ignored at the end of a pan).
+  els.radarCanvas.addEventListener("click", (ev) => {
+    if (suppressRadarClick) {
+      suppressRadarClick = false;
+      return;
+    }
+    const [mx, my] = radarPoint(ev);
     let best = null;
     let bestD = Infinity;
     for (const t of lastRadarHitTargets) {
@@ -1837,6 +3133,11 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     btn.classList.toggle("on", Sandbox.state.layers[key]);
     renderAll();
   });
+  els.botChip.addEventListener("click", () => {
+    Sandbox.state.layers.bot = !Sandbox.state.layers.bot;
+    els.botChip.classList.toggle("on", Sandbox.state.layers.bot);
+    renderAll();
+  });
 
   // Click/drag scrub on both charts
   function bindChartScrub(canvas, padLeft, padRight) {
@@ -1855,8 +3156,8 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     window.addEventListener("mousemove", (ev) => { if (dragging) seek(ev); });
     window.addEventListener("mouseup", () => { dragging = false; });
   }
-  bindChartScrub(els.vTeamCanvas, 38, 10);
-  bindChartScrub(els.aEgoCanvas, 42, 10);
+  bindChartScrub(els.vTeamCanvas, CHART_PAD.l, CHART_PAD.r);
+  bindChartScrub(els.aEgoCanvas, CHART_PAD.l, CHART_PAD.r);
 
   // Branch Here button dispatches to active RolloutController
   els.branchBtn.addEventListener("click", () => {
@@ -1865,23 +3166,78 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     if (ctrl && ctrl.triggerBranch) ctrl.triggerBranch();
   });
 
-  // Keyboard shortcuts
+  // Keyboard: playback keys win wherever focus is (pickers, buttons, the scrubber), so a click
+  // never steals arrow/space control. Cmd/Ctrl/Alt combinations stay with the browser.
+  const PLAYBACK_CODES = new Set(["Space", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]);
+  const hasModifier = (ev) => ev.metaKey || ev.ctrlKey || ev.altKey;
+  function jumpToEvent(dir) {
+    const rep = Sandbox.state.replay;
+    if (!rep) return;
+    const steps = rep.events.filter((ev) => ev.type !== "hurt").map((ev) => ev.step).sort((a, b) => a - b);
+    const cur = Sandbox.state.step;
+    const target = dir > 0 ? steps.find((s) => s > cur) : steps.reverse().find((s) => s < cur);
+    if (target !== undefined) {
+      setPlaying(false);
+      setStep(target);
+    }
+  }
   window.addEventListener("keydown", (ev) => {
-    if (ev.target && ["INPUT", "SELECT", "TEXTAREA"].includes(ev.target.tagName)) return;
-    if (ev.code === "Space") { ev.preventDefault(); els.playBtn.click(); }
-    else if (ev.code === "ArrowLeft") { ev.preventDefault(); setPlaying(false); setStep(Sandbox.state.step - (ev.shiftKey ? 16 : 1)); }
-    else if (ev.code === "ArrowRight") { ev.preventDefault(); setPlaying(false); setStep(Sandbox.state.step + (ev.shiftKey ? 16 : 1)); }
-    else if (ev.key >= "0" && ev.key <= "9") {
+    if (hasModifier(ev)) return;
+    const rep = Sandbox.state.replay;
+    const isDigit = ev.key >= "0" && ev.key <= "9" && ev.key.length === 1;
+    // +/- zoom the 2D radar about its centre (Cmd/Ctrl +/- stays browser zoom).
+    const zoomFactor = ev.key === "+" || ev.key === "=" ? RADAR_ZOOM_STEP
+      : ev.key === "-" || ev.key === "_" ? 1 / RADAR_ZOOM_STEP
+      : 0;
+    if (zoomFactor) {
+      ev.preventDefault();
+      if (!(Sandbox.map3d && Sandbox.map3d.mode === "3d")) zoomRadarAt(zoomFactor, radarSide / 2, radarSide / 2);
+      return;
+    }
+    if (!PLAYBACK_CODES.has(ev.code) && !isDigit) return;
+    // Capture phase + preventDefault stops selects, buttons and the slider from also reacting.
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (!rep) return;
+    if (ev.code === "Space") {
+      if (!ev.repeat) els.playBtn.click();
+    } else if (ev.code === "ArrowLeft" || ev.code === "ArrowRight") {
+      setPlaying(false);
+      setStep(Sandbox.state.step + (ev.code === "ArrowRight" ? 1 : -1) * (ev.shiftKey ? rep.sample_hz || 16 : 1));
+    } else if (ev.code === "ArrowDown" || ev.code === "ArrowUp") {
+      jumpToEvent(ev.code === "ArrowDown" ? 1 : -1);
+    } else if (ev.code === "Home" || ev.code === "End") {
+      setPlaying(false);
+      setStep(ev.code === "Home" ? 0 : rep.n_steps - 1);
+    } else if (isDigit) {
       const pid = Number(ev.key);
-      if (Sandbox.state.replay && Sandbox.state.replay.roster.some((r) => r.player_id === pid)) {
+      if (rep.roster.some((r) => r.player_id === pid)) {
         Sandbox.state.selectedPlayerId = pid;
         renderAll();
       }
     }
-  });
+  }, true);
+  // A focused button activates on Space keyup; block that so Space only toggles playback once.
+  window.addEventListener("keyup", (ev) => {
+    if (ev.code === "Space" && !hasModifier(ev)) ev.preventDefault();
+  }, true);
 
-  window.addEventListener("resize", renderAll);
+  // Re-fit on window resizes and when the view bar re-wraps (e.g. 3D controls appear).
+  let relayoutQueued = false;
+  function relayout() {
+    if (relayoutQueued) return;
+    relayoutQueued = true;
+    requestAnimationFrame(() => {
+      relayoutQueued = false;
+      fitLayout();
+      renderAll();
+    });
+  }
+  window.addEventListener("resize", relayout);
+  new ResizeObserver(relayout).observe($("viewBar"));
   bootstrap();
+  // Canvas text is drawn with web fonts; repaint once they finish loading.
+  document.fonts.ready.then(renderAll);
 })();
 </script>
 <!--__MAP3D_SCRIPT__-->

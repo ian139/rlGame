@@ -36,6 +36,7 @@ from cs2rl.data.parquet_trajectory import (
     _G_IDX,
     _P_IDX,
     _STATE_PROJECTED_COLS,
+    FIREARM_IDS,
     EvalRoundData,
     NormStats,
     TrajectoryBuildConfig,
@@ -46,6 +47,7 @@ from cs2rl.data.parquet_trajectory import (
 from cs2rl.data.schema import BUTTON_NAMES, DEMO_TICK_RATE
 from cs2rl.eval._sandbox_ui import render_sandbox_html
 from cs2rl.eval.map_assets import MapAssetError, MapAssetStore
+from cs2rl.eval.sandbox_policy import Stage2PolicyOverlayProvider
 from cs2rl.models.critic import SetIQLCritic
 from cs2rl.train.device import configure_mps_watermarks, device_memory_mb, pick_device
 from cs2rl.train.train_critic import LoadedCriticCheckpoint, load_critic_checkpoint
@@ -53,6 +55,31 @@ from cs2rl.train.train_critic import LoadedCriticCheckpoint, load_critic_checkpo
 logger = logging.getLogger(__name__)
 
 CS2_BOMB_TIMER_SEC: float = 40.0
+# Eye height above the player's origin, and how far it drops when fully crouched (as in the 3D view).
+EYE_HEIGHT: float = 64.0
+CROUCH_DROP: float = 18.0
+
+
+def aim_error_deg(viewer: dict[str, Any], target: dict[str, Any]) -> float:
+    """Angle in degrees between `viewer`'s view direction and the line from its eye to `target`'s head.
+
+    Players are frame dicts with x/y/z, yaw/pitch (CS2 convention: yaw 0 = +x, positive pitch
+    looks down) and duck in [0, 1]; the head is taken at the target's eye height.
+    """
+    yaw = math.radians(viewer["yaw"])
+    pitch = math.radians(viewer["pitch"])
+    view = (math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), -math.sin(pitch))
+
+    def eye_z(p: dict[str, Any]) -> float:
+        return p["z"] + EYE_HEIGHT - CROUCH_DROP * p["duck"]
+
+    delta = (target["x"] - viewer["x"], target["y"] - viewer["y"], eye_z(target) - eye_z(viewer))
+    dist = math.sqrt(sum(d * d for d in delta))
+    if dist < 1e-6:
+        return 0.0
+    cos = sum(v * d for v, d in zip(view, delta, strict=True)) / dist
+    return math.degrees(math.acos(max(-1.0, min(1.0, cos))))
+
 
 WEAPON_ID_NAMES: dict[int, str] = {
     0: "None",
@@ -168,6 +195,8 @@ class SandboxConfig:
     max_cached_matches: int = 4
     max_cached_rounds: int = 16
     map_assets_dir: str | None = None
+    policy_checkpoint_path: str | None = "runs/stage2b_awr/best.pt"
+    policy_result_dir: str = "runs/sandbox/stage2_policy"
 
 
 @dataclass(frozen=True)
@@ -898,6 +927,9 @@ def _extract_timeline_events(
         headshot = bool(hs_raw) if hs_raw is not None and not pd.isna(hs_raw) else False
         site_raw = getattr(row, "site", None)
         site = str(site_raw) if site_raw is not None and not pd.isna(site_raw) else None
+        # Demos name sites "BombsiteA" / "BombsiteB"; keep just the letter, as on the HUD.
+        if site is not None and site.lower().startswith("bombsite"):
+            site = site[len("bombsite") :].strip() or None
 
         ex = _clean_float(getattr(row, "event_x", None), digits=1)
         ey = _clean_float(getattr(row, "event_y", None), digits=1)
@@ -1038,6 +1070,28 @@ def _extract_utility(events_df: pd.DataFrame, *, ticks: np.ndarray) -> list[dict
     return out
 
 
+def _extract_shots(events_df: pd.DataFrame | None, *, ticks: np.ndarray) -> set[tuple[int, int]]:
+    """`(step, player_id)` for every gunshot: `weapon_fire` with a firearm, mapped to the first
+    sample at or after its tick. Knife swings and grenade throws are left out."""
+    needed = {"event", "tick", "player_id", "weapon_id"}
+    if (
+        events_df is None
+        or events_df.empty
+        or not needed <= set(events_df.columns)
+        or len(ticks) == 0
+    ):
+        return set()
+    sub = events_df[events_df["event"] == "weapon_fire"]
+    shots: set[tuple[int, int]] = set()
+    for tick, pid, wid in zip(sub["tick"], sub["player_id"], sub["weapon_id"], strict=True):
+        if pd.isna(tick) or pd.isna(pid) or pd.isna(wid) or int(wid) not in FIREARM_IDS:
+            continue
+        if not (ticks[0] <= int(tick) <= ticks[-1]):
+            continue
+        shots.add((int(np.searchsorted(ticks, int(tick), side="left")), int(pid)))
+    return shots
+
+
 def build_replay_payload(round_ctx: SandboxRoundContext) -> dict[str, Any]:
     """Serialize a `SandboxRoundContext` into a compact JSON-ready replay payload."""
     er = round_ctx.raw_round
@@ -1093,6 +1147,7 @@ def build_replay_payload(round_ctx: SandboxRoundContext) -> dict[str, Any]:
     drop_bx, drop_by, drop_bz, drop_bvalid = _extract_dropped_bomb_coords(
         er.events_df, ticks=er.ticks
     )
+    shots = _extract_shots(er.events_df, ticks=er.ticks)
 
     xs_all: list[float] = []
     ys_all: list[float] = []
@@ -1155,6 +1210,7 @@ def build_replay_payload(round_ctx: SandboxRoundContext) -> dict[str, Any]:
                         "kills": int(round(float(feats[s, i_kills]))),
                         "flash": round(float(feats[s, i_fl]), 2),
                         "buttons": int(btn_row[s]),
+                        "shot": (k, pid) in shots,
                     }
                 )
 
@@ -1193,6 +1249,21 @@ def build_replay_payload(round_ctx: SandboxRoundContext) -> dict[str, Any]:
             for s_id, d_id in zip(src_idx.tolist(), dst_idx.tolist(), strict=True):
                 if s_id in alive_pids and d_id in alive_pids:
                     los_links.append([int(s_id), int(d_id)])
+
+        # Crosshair placement: angle to the closest on-screen enemy's head (None if none in view).
+        by_id = {p["id"]: p for p in players_frame}
+        seen_by: dict[int, list[int]] = {}
+        for s_id, d_id in los_links:
+            seen_by.setdefault(s_id, []).append(d_id)
+        for p in players_frame:
+            visible = [by_id[t] for t in seen_by.get(p["id"], []) if t in by_id]
+            if p["alive"] and visible:
+                err, tid = min((aim_error_deg(p, t), t["id"]) for t in visible)
+                p["aim_err"] = round(err, 1)
+                p["aim_target"] = tid
+            else:
+                p["aim_err"] = None
+                p["aim_target"] = None
 
         frames.append(
             {
@@ -1319,6 +1390,24 @@ class SandboxService:
             else:
                 logger.warning("Critic checkpoint not found at %s; running without critic overlay.", ckpt_p)
 
+        if cfg.policy_checkpoint_path is not None:
+            policy_p = Path(cfg.policy_checkpoint_path)
+            if policy_p.exists():
+                registry.register_overlay(
+                    Stage2PolicyOverlayProvider.from_checkpoint(
+                        policy_p,
+                        cache_dir=cfg.cache_dir,
+                        result_dir=cfg.policy_result_dir,
+                        device=cfg.device,
+                        mps_high=cfg.mps_high,
+                        mps_low=cfg.mps_low,
+                    )
+                )
+            else:
+                logger.warning(
+                    "Policy checkpoint not found at %s; running without Stage 2 policy overlay.", policy_p
+                )
+
         map_assets = MapAssetStore.discover(cfg.map_assets_dir)
         if not map_assets.available:
             logger.warning(
@@ -1402,17 +1491,30 @@ class SandboxService:
                 },
             }
         )
-        with self._lock:
-            self._payload_cache[cache_key] = payload
-            self._payload_cache.move_to_end(cache_key)
-            while len(self._payload_cache) > self._max_cached_payloads:
-                self._payload_cache.popitem(last=False)
+        # Never cache while an overlay is still computing, so a reload picks up the finished data.
+        if not any(
+            isinstance(res, dict) and res.get("status") == "pending" for res in overlays.values()
+        ):
+            with self._lock:
+                self._payload_cache[cache_key] = payload
+                self._payload_cache.move_to_end(cache_key)
+                while len(self._payload_cache) > self._max_cached_payloads:
+                    self._payload_cache.popitem(last=False)
         return payload
+
+    def get_overlay_result(self, match_id: str, round_idx: int, overlay_id: str) -> dict[str, Any]:
+        """Current `compute()` result of one overlay; raises `KeyError` for unknown overlay/round."""
+        provider = self.registry.get_overlay(overlay_id)
+        round_ctx = self.store.load_round_context(match_id, int(round_idx))
+        return _sanitize_json(provider.compute(round_ctx))
 
     def branch_rollout(self, request: BranchRequest) -> dict[str, Any]:
         round_ctx = self.store.load_round_context(request.match_id, int(request.round_idx))
         provider = self.registry.get_rollout(request.provider_id)
         return _sanitize_json(provider.branch(round_ctx, request))
+
+
+_MAX_POST_BYTES = 64 * 1024
 
 
 class SandboxHTTPServer(ThreadingHTTPServer):
@@ -1432,6 +1534,8 @@ class SandboxHTTPServer(ThreadingHTTPServer):
 
 class _SandboxRequestHandler(BaseHTTPRequestHandler):
     server: SandboxHTTPServer
+    # Bound socket reads so a stalled or half-open client cannot pin a worker thread forever.
+    timeout = 30
 
     def log_message(self, format: str, *args: Any) -> None:
         logger.debug("HTTP %s - " + format, self.address_string(), *args)
@@ -1557,6 +1661,19 @@ class _SandboxRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, payload)
                 return
 
+            if (
+                len(parts) == 7
+                and parts[0] == "api"
+                and parts[1] == "matches"
+                and parts[3] == "rounds"
+                and parts[5] == "overlays"
+            ):
+                self._send_json(
+                    HTTPStatus.OK,
+                    svc.get_overlay_result(parts[2], int(parts[4]), parts[6]),
+                )
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except MapAssetError as exc:
             # A broken file on the server is not the client's fault.
@@ -1581,6 +1698,8 @@ class _SandboxRequestHandler(BaseHTTPRequestHandler):
                 return
 
             length = int(self.headers.get("Content-Length", "0"))
+            if length > _MAX_POST_BYTES:
+                raise ValueError(f"Request body exceeds {_MAX_POST_BYTES} bytes")
             body = self.rfile.read(length) if length > 0 else b"{}"
             data = json.loads(body.decode("utf-8"))
             if not isinstance(data, dict):
