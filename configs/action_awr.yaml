@@ -1,0 +1,117 @@
+# Stage 2 Visual-Only Action Policy Configuration (AWR + BC Anchor: variant c)
+data:
+  repo_id: ArnieRamesh/CounterStrike-Dataset
+  release: "1k"
+  smoke_release: "recon"
+  cache_dir: .cache/cs2
+  shards_dir: runs/stage2/shards
+  source_fps: 32
+  sample_hz: 16
+  window_frames: 32
+  stride_frames: 32
+  width: 448
+  height: 252
+  ring_shards: 2
+  cache_shards: 2
+  mask_dead_frames: true
+  filter_occluded_boxes: true
+  splits:
+    train: train
+    val: val
+    test: test
+
+model:
+  backbone: "dinov2_s"          # "dinov2_s" (vit_small_patch14_dinov2, img_height: 252, img_width: 448) | "vit_s" (vit_small_patch16_224, img_height: 288, img_width: 512)
+  pretrained: true
+  img_height: 252
+  img_width: 448
+  spatial_pool_h: 18
+  spatial_pool_w: 32
+  d_model: 384
+  n_layers: 4
+  n_heads: 6
+  mlp_ratio: 4.0
+  dropout: 0.1
+  prev_action_dropout: 0.0
+  freeze_backbone: false
+  use_aux_heads: true
+  num_vital_targets: 9
+
+action_space:
+  pitch_bins: 65
+  yaw_bins: 65
+  max_pitch_deg: 30.0
+  max_yaw_deg: 90.0
+  mu_pitch: 40.0
+  mu_yaw: 80.0
+  num_buttons: 12
+  num_weapon_classes: 44
+  button_pos_weight_cap: 8.0
+  weapon_noop_weight: 0.25
+
+aux:
+  enabled: true
+  heatmap_weight: 1.0
+  heatmap_pos_weight: 10.0
+  enemy_los_weight: 0.5
+  crosshair_enemy_weight: 0.5
+  vital_weight: 0.25
+  weapon_weight: 0.25
+
+sampler:
+  mode: "event_balanced"        # "uniform" for (a); "event_balanced" for (b1), (b2), (c)
+  ring_shards: 2
+  shuffle: true
+  seed: 42
+  weights:
+    combat_los: 0.40            # player_hurt, player_death, enemy_los
+    objective: 0.15             # bomb_planted, bomb_defused
+    navigation: 0.45            # navigation
+
+awr:
+  enabled: true
+  beta: 3.0
+  max_sample_weight: 20.0
+  bc_anchor_alpha: 0.1          # (1 - alpha) * L_AWR + alpha * L_BC
+  standardize_advantages: true
+  advantage_eps: 1.0e-6
+  unmatched_weight: 1.0
+  critic_checkpoint: runs/stage1/best_critic.pt
+  advantage_sidecar: runs/stage2/advantages_train.parquet
+
+train:
+  variant: "c"
+  seed: 42
+  epochs: 10
+  max_steps: null
+  batch_size: 16
+  grad_accum_steps: 2
+  num_workers: 2
+  lr: 5.0e-5
+  backbone_lr_scale: 0.2
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+  lr_schedule: "cosine"
+  warmup_steps: 250
+  precision: "bf16"
+  save_every_seconds: 900.0
+  eval_every_steps: 2000
+  keep_last: 4
+  run_dir: runs/stage2/action_awr
+  mirror_dir: /content/drive/MyDrive/cs2rl/stage2/runs
+  best_metric_name: val_loss
+  best_mode: min
+  init_checkpoint: runs/stage2/action_bc/best.pt
+
+eval:
+  split: val
+  map_name: null
+  max_rounds: 8
+  chunk_size: 16
+  max_batch_views: 10
+  button_threshold: 0.5
+
+mps:
+  high_watermark_ratio: 0.25
+  low_watermark_ratio: 0.15
+  dtype: float32
