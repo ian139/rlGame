@@ -38,8 +38,11 @@ PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.25 PYTORCH_MPS_LOW_WATERMARK_RATIO=0.15 uv ru
 # Install environment (macOS arm64 MPS or Linux CUDA)
 uv sync --extra dev
 
-# Run unit tests
-uv run pytest
+# Run the fast test suite during development
+uv run pytest -n auto -m "not slow"
+
+# Run the full suite, including slow integration tests
+uv run pytest -n auto
 
 # Verify live streaming, H.264 shard packing, and MPS watermarked smoke test
 PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.25 PYTORCH_MPS_LOW_WATERMARK_RATIO=0.15 \

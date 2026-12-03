@@ -618,6 +618,7 @@ def test_latent_shard_dataset_stage3a_expand_unmatched_collate_and_recon(tmp_pat
         torch.testing.assert_close(u_item["plucker"][v, 0, 3:6], torch.zeros((3, 18, 32)), atol=1e-5, rtol=0.0)
 
 
+@pytest.mark.slow
 def test_pack_latents_end_to_end_cpu_mock(tmp_path: Path, capsys, monkeypatch):
     # Guardrails: --device defaults to cpu, mps rejected without --allow-mps, lazy diffusers ImportError.
     parser = build_arg_parser()
@@ -1049,6 +1050,7 @@ def test_factdit_param_budget_from_yaml():
     assert n_recon > n_base
 
 
+@pytest.mark.slow
 def test_factdit_single_and_multiview_transfer_dead_view_isolation_and_multistep_grads():
     cfg = _tiny_factdit_config(recon_aux_enabled=True)
     model_v1 = FactDiTWorldModel(cfg)
@@ -1344,6 +1346,7 @@ def test_diffusion_forcing_noise_and_dead_frame_gradient_invariance():
             assert torch.isfinite(p.grad).all()
 
 
+@pytest.mark.slow
 def test_factdit_rollout_horizons_and_stage3c_contract():
     for recon_flag in (False, True):
         model = FactDiTWorldModel(_tiny_factdit_config(recon_aux_enabled=recon_flag))
@@ -1489,6 +1492,7 @@ def test_recon_aux_head_present_mixed_and_absent():
     assert float(ld_1k["mask_loss"].item()) == 0.0
 
 
+@pytest.mark.slow
 def test_factdit_epsilon_rollout_bounded_and_finite():
     for schedule in ("cosine", "linear"):
         cfg_eps = FactDiTConfig(
@@ -1839,6 +1843,7 @@ def test_train_world_device_guard_and_cli_defaults() -> None:
         assert resolve_mirror_dir("auto", cfg) is None
 
 
+@pytest.mark.slow
 def test_train_world_smoke_recon_finite_loss_grads_and_val_best_pt(tmp_path: Path) -> None:
     from cs2rl.train.train_world import train
 
@@ -2010,6 +2015,7 @@ def test_train_world_stage3a_expand_views_and_stage3b_unmatched_round_mixing(tmp
         )
 
 
+@pytest.mark.slow
 def test_train_world_sigterm_preemption_and_resume_auto_exact_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2216,6 +2222,7 @@ elif subcmd == "download":
     return path
 
 
+@pytest.mark.slow
 def test_colab_run_syntax_help_and_dry_run(tmp_path: Path) -> None:
     import os
     import subprocess
@@ -2292,6 +2299,7 @@ def test_colab_run_syntax_help_and_dry_run(tmp_path: Path) -> None:
     assert bad_combo.returncode != 0
 
 
+@pytest.mark.slow
 def test_colab_run_mock_drive_missing_hard_error(tmp_path: Path) -> None:
     import os
     import subprocess
@@ -2330,6 +2338,7 @@ def test_colab_run_mock_drive_missing_hard_error(tmp_path: Path) -> None:
     assert ["stop", "-s", "drive-fail"] in calls
 
 
+@pytest.mark.slow
 def test_colab_run_mock_download_fallback_smoke_and_upload_on_resume(tmp_path: Path) -> None:
     import os
     import subprocess
@@ -2427,6 +2436,7 @@ def test_colab_run_mock_download_fallback_smoke_and_upload_on_resume(tmp_path: P
     )
 
 
+@pytest.mark.slow
 def test_colab_run_mock_missing_download_mirror_hard_error(tmp_path: Path) -> None:
     import os
     import subprocess
@@ -2464,6 +2474,7 @@ def test_colab_run_mock_missing_download_mirror_hard_error(tmp_path: Path) -> No
     assert ["stop", "-s", "dl-missing"] in calls
 
 
+@pytest.mark.slow
 def test_colab_run_mock_keep_session_and_sigterm_cleanup(tmp_path: Path) -> None:
     import os
     import signal
@@ -2696,6 +2707,7 @@ def test_round_mixing_batch_sampler_skewed_replacement_and_stage3b_parity(tmp_pa
             assert b_u["telemetry_valid"].tolist() == [False] * len(pairs)
 
 
+@pytest.mark.slow
 def test_train_world_num_workers_killpg_sigterm_and_resume_auto(tmp_path: Path) -> None:
     import os
     import signal
@@ -2838,6 +2850,7 @@ def test_train_world_num_workers_killpg_sigterm_and_resume_auto(tmp_path: Path) 
     assert steps2 == list(range(1, target_steps + 1))
 
 
+@pytest.mark.slow
 def test_train_world_mid_epoch_resume_exact_parity_and_metrics_dedup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2944,6 +2957,7 @@ def test_train_world_mid_epoch_resume_exact_parity_and_metrics_dedup(
     assert [int(r["step"]) for r in recs2] == list(range(1, 13))
 
 
+@pytest.mark.slow
 def test_colab_run_executes_generated_scripts_and_eval_out_json(tmp_path: Path) -> None:
     import os
     import stat
@@ -3190,6 +3204,7 @@ elif subcmd == "download":
     assert (mirror_custom / "runs" / "stage3a" / "custom_eval.json").is_file()
 
 
+@pytest.mark.slow
 def test_train_world_num_workers_exception_exits_without_deadlock(tmp_path: Path) -> None:
     import multiprocessing
     import os
@@ -3323,6 +3338,7 @@ def test_train_world_num_workers_exception_exits_without_deadlock(tmp_path: Path
     assert multiprocessing.active_children() == []
 
 
+@pytest.mark.slow
 def test_shutdown_dataloader_iter_kills_sleeping_workers_without_sigchld_stall(
     tmp_path: Path,
 ) -> None:
@@ -4281,6 +4297,7 @@ class _KnownTelemetryModel(FactDiTWorldModel):
         return {"latents": lat, "telemetry": tel_sliced, "depth": None, "enemy_mask": None}
 
 
+@pytest.mark.slow
 def test_rollout_telemetry_metrics_and_short_sequences() -> None:
     cfg = _tiny_config()
     bsz, views, frames = 2, 2, 24
@@ -4388,6 +4405,7 @@ def test_rollout_telemetry_metrics_and_short_sequences() -> None:
         assert entry["bomb_coords_error"] is not None and math.isfinite(entry["bomb_coords_error"])
 
 
+@pytest.mark.slow
 def test_offline_world_cli_dry_run_and_strict_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     # Subprocess --help check confirming PEP 420 namespace package import without __init__.py.
     env = dict(os.environ)
