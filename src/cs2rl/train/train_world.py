@@ -728,6 +728,9 @@ def evaluate_validation(
         "val_mask_loss": 0.0,
     }
     count = 0
+    xy_err_sum = 0.0
+    xy_count = 0
+    gt_xy_chunks: list[np.ndarray] = []
     non_blocking = device.type == "cuda"
     use_amp = amp_dtype is not None and device.type == "cuda"
     fork_devices = [device] if device.type == "cuda" else []
@@ -748,8 +751,11 @@ def evaluate_validation(
                     if use_amp
                     else contextlib.nullcontext()
                 )
+                eval_tel: dict[str, torch.Tensor] = {}
                 with ctx:
-                    total_loss, loss_dict = model.compute_loss(batch)
+                    total_loss, loss_dict = model.compute_loss(
+                        batch, eval_telemetry_out=eval_tel
+                    )
                 if not torch.isfinite(total_loss):
                     raise FloatingPointError(f"Non-finite validation loss at batch {batch_idx}.")
                 totals["val_loss"] += float(loss_dict["total_loss"].item())
@@ -757,6 +763,23 @@ def evaluate_validation(
                 totals["val_telemetry_loss"] += float(loss_dict["telemetry_loss"].item())
                 totals["val_depth_loss"] += float(loss_dict["depth_loss"].item())
                 totals["val_mask_loss"] += float(loss_dict["mask_loss"].item())
+                if "pos_mask" in eval_tel:
+                    pm = eval_tel["pos_mask"]
+                    pred_w = eval_tel["pred_pos_world"]
+                    gt_w = eval_tel["gt_pos_world"]
+                    n_valid = int(pm.sum().item())
+                    if n_valid > 0:
+                        pred_xy = pred_w[..., :2][pm]
+                        if not bool(torch.isfinite(pred_xy).all().item()):
+                            raise FloatingPointError(
+                                f"Non-finite decoded player XY predictions at val batch {batch_idx}."
+                            )
+                        gt_xy = gt_w[..., :2][pm]
+                        xy_err_sum += float(
+                            torch.linalg.vector_norm(pred_xy - gt_xy, dim=-1).sum().item()
+                        )
+                        xy_count += n_valid
+                        gt_xy_chunks.append(gt_xy.detach().cpu().numpy().astype(np.float64))
                 count += 1
     finally:
         _shutdown_dataloader_iter(val_iter)
@@ -765,7 +788,14 @@ def evaluate_validation(
 
     if count == 0:
         raise ValueError("Validation loader yielded zero batches.")
-    return {k: v / float(count) for k, v in totals.items()}
+    out = {k: v / float(count) for k, v in totals.items()}
+    if xy_count > 0:
+        all_gt_xy = np.concatenate(gt_xy_chunks, axis=0)
+        mean_xy = all_gt_xy.mean(axis=0, keepdims=True)
+        baseline_xy = float(np.linalg.norm(all_gt_xy - mean_xy, axis=-1).mean())
+        out["val_player_xy_err"] = xy_err_sum / float(xy_count)
+        out["val_player_xy_baseline"] = baseline_xy
+    return out
 
 
 def _append_metrics_jsonl(

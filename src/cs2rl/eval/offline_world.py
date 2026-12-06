@@ -32,7 +32,11 @@ import yaml
 from torch.utils.data import DataLoader
 
 from cs2rl.data.world_dataset import LatentShardDataset, MockImageVAE, world_collate_fn
-from cs2rl.models.world_model import FactDiTConfig, FactDiTWorldModel
+from cs2rl.models.world_model import (
+    FactDiTConfig,
+    FactDiTWorldModel,
+    select_anchor_view_matrices,
+)
 
 _ACTION_KEYS: tuple[str, ...] = (
     "delta_pitch",
@@ -1499,6 +1503,15 @@ def evaluate_rollout_telemetry(
         max_h_batch = min(max_req_h, avail_h)
         t_end_max = t_ctx + max_h_batch
         cond = _normalize_cond_for_rollout(batch, num_views=views, num_frames=t_end_max)
+        anchor_vm: torch.Tensor | None = None
+        if "view_matrix" in batch and batch["view_matrix"] is not None:
+            anchor_vm, anchor_valid = select_anchor_view_matrices(
+                batch["view_matrix"].to(device=dev),
+                valid_frames=batch.get("valid_frames"),
+                camera_valid=batch.get("camera_valid"),
+            )
+        else:
+            anchor_valid = torch.zeros(bsz, dtype=torch.bool, device=dev)
         gen = torch.Generator(device=dev).manual_seed(int(seed) + batch_idx)
         with _cuda_eval_autocast(dev):
             roll = model.rollout(
@@ -1509,6 +1522,8 @@ def evaluate_rollout_telemetry(
                 horizon=max_h_batch,
                 causal_window=causal_window,
                 generator=gen,
+                anchor_view_matrix=anchor_vm,
+                anchor_valid=anchor_valid,
             )
         tel = roll.get("telemetry") or {}
         if not tel or "alive" not in batch:
@@ -1547,6 +1562,8 @@ def evaluate_rollout_telemetry(
             st["fn"] = int(st["fn"]) + int((~pred_alive & gt_alive & alive_mask).sum().item())
 
             pos_mask = alive_mask & gt_alive
+            if anchor_valid is not None:
+                pos_mask = pos_mask & anchor_valid[:, None, None]
             if "player_positions" in batch and "player_positions" in tel:
                 gt_pos = batch["player_positions"][:, sl].to(device=dev, dtype=torch.float32)
                 pred_pos = tel["player_positions"][:, sl].to(device=dev, dtype=torch.float32)
@@ -1563,7 +1580,8 @@ def evaluate_rollout_telemetry(
             if "player_hp" in batch and "player_hp" in tel:
                 gt_hp = batch["player_hp"][:, sl].to(device=dev, dtype=torch.float32)
                 pred_hp = tel["player_hp"][:, sl].to(device=dev, dtype=torch.float32)
-                hp_valid = pos_mask & torch.isfinite(gt_hp) & torch.isfinite(pred_hp)
+                hp_mask = alive_mask & gt_alive
+                hp_valid = hp_mask & torch.isfinite(gt_hp) & torch.isfinite(pred_hp)
                 if bool(hp_valid.any().item()):
                     hp_err = (pred_hp - gt_hp).abs()[hp_valid]
                     st["hp_err_sum"] = float(st["hp_err_sum"]) + float(hp_err.sum().item())
@@ -1581,6 +1599,7 @@ def evaluate_rollout_telemetry(
                     bc_valid = (
                         tv_h
                         & gt_bomb
+                        & (anchor_valid[:, None] if anchor_valid is not None else True)
                         & torch.isfinite(gt_bc).all(dim=-1)
                         & torch.isfinite(pred_bc).all(dim=-1)
                     )

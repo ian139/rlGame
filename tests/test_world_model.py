@@ -1006,6 +1006,10 @@ def _make_world_batch(
         "weapon_select": torch.randint(0, 44, (bsz, views, frames), generator=gen, dtype=torch.int64),
         "is_scoped": torch.randint(0, 2, (bsz, views, frames), generator=gen, dtype=torch.int64).bool(),
         "fx": torch.rand((bsz, views, frames), generator=gen, dtype=torch.float32) * 2.0 + 0.5,
+        "view_matrix": torch.eye(4, dtype=torch.float32)
+        .view(1, 1, 1, 4, 4)
+        .expand(bsz, views, frames, 4, 4)
+        .clone(),
         "camera_valid": torch.ones((bsz, views, frames), dtype=torch.bool),
         "valid_frames": torch.ones((bsz, views, frames), dtype=torch.bool),
         "alive": torch.ones((bsz, frames, 10), dtype=torch.bool),
@@ -3860,6 +3864,8 @@ class _ActionDrivenWorldModel(FactDiTWorldModel):
         horizon: int | None = None,
         causal_window: int | None = None,
         generator: torch.Generator | None = None,
+        anchor_view_matrix: torch.Tensor | None = None,
+        anchor_valid: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         t_ctx = context_latents.shape[2] if context_frames is None else int(context_frames)
         h_steps = int(horizon) if horizon is not None else int(cond_dict["delta_yaw"].shape[2] - t_ctx)
@@ -4023,6 +4029,8 @@ class _FixedLatentRolloutModel(FactDiTWorldModel):
         horizon: int | None = None,
         causal_window: int | None = None,
         generator: torch.Generator | None = None,
+        anchor_view_matrix: torch.Tensor | None = None,
+        anchor_valid: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         return {
             "latents": self.fixed_latents.clone(),
@@ -4287,6 +4295,8 @@ class _KnownTelemetryModel(FactDiTWorldModel):
         horizon: int | None = None,
         causal_window: int | None = None,
         generator: torch.Generator | None = None,
+        anchor_view_matrix: torch.Tensor | None = None,
+        anchor_valid: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         t_ctx = context_latents.shape[2] if context_frames is None else int(context_frames)
         h_steps = int(horizon) if horizon is not None else 0
@@ -4557,3 +4567,176 @@ def test_offline_world_cli_dry_run_and_strict_json(tmp_path: Path, capsys: pytes
     assert rc_cmp == 0
     cmp_parsed = json.loads(cmp_out_json.read_text(encoding="utf-8"), parse_constant=_reject_nan)
     assert cmp_parsed["stage3b_seed_comparison"]["significant_both"] is True
+
+
+def test_anchor_relative_position_round_trip_and_decode():
+    from cs2rl.env.engine import build_cs2_view_matrix
+    from cs2rl.models.world_model import (
+        anchor_to_world_positions,
+        select_anchor_view_matrices,
+        world_to_anchor_positions,
+    )
+
+    rng = np.random.default_rng(1234)
+    bsz, views, frames = 4, 3, 6
+    vm = np.zeros((bsz, views, frames, 4, 4), dtype=np.float32)
+    valid_frames = np.ones((bsz, views, frames), dtype=bool)
+    camera_valid = np.ones((bsz, views, frames), dtype=bool)
+    expected_anchors = np.zeros((bsz, 4, 4), dtype=np.float64)
+
+    for b in range(bsz):
+        for v in range(views):
+            for t in range(frames):
+                eye = rng.uniform(-2500.0, 2500.0, size=3)
+                pitch = float(rng.uniform(-60.0, 60.0))
+                yaw = float(rng.uniform(-180.0, 180.0))
+                vm[b, v, t] = build_cs2_view_matrix(eye, pitch, yaw)
+
+    # Force non-trivial anchor selection on items 1..3:
+    # item 1: v=0,t=0 invalid camera; v=0,t=1 singular -> anchor should be (v=0, t=2)
+    camera_valid[1, 0, 0] = False
+    vm[1, 0, 1] = 0.0
+    expected_anchors[0] = vm[0, 0, 0].astype(np.float64)
+    expected_anchors[1] = vm[1, 0, 2].astype(np.float64)
+    # item 2: all v=0 dead, v=1,t=0 NaN -> anchor should be (v=1, t=1)
+    valid_frames[2, 0, :] = False
+    vm[2, 1, 0] = np.nan
+    expected_anchors[2] = vm[2, 1, 1].astype(np.float64)
+    # item 3: valid at (0, 0)
+    expected_anchors[3] = vm[3, 0, 0].astype(np.float64)
+
+    vm_t = torch.from_numpy(vm)
+    vf_t = torch.from_numpy(valid_frames)
+    cv_t = torch.from_numpy(camera_valid)
+
+    anchor_vm, anchor_valid = select_anchor_view_matrices(vm_t, vf_t, cv_t)
+    assert anchor_valid.tolist() == [True, True, True, True]
+    np.testing.assert_allclose(anchor_vm.numpy(), expected_anchors, atol=1e-6)
+
+    # Round-trip player positions and bomb coords in float32 and float64
+    gen = torch.Generator(device="cpu").manual_seed(77)
+    pos_w = (torch.randn((bsz, frames, 10, 3), generator=gen, dtype=torch.float32) * 1800.0)
+    bc_w = (torch.randn((bsz, frames, 3), generator=gen, dtype=torch.float32) * 1800.0)
+
+    pos_rel = world_to_anchor_positions(pos_w, anchor_vm)
+    pos_rec = anchor_to_world_positions(pos_rel, anchor_vm)
+    torch.testing.assert_close(pos_rec, pos_w, atol=1e-3, rtol=1e-5)
+
+    bc_rel = world_to_anchor_positions(bc_w, anchor_vm)
+    bc_rec = anchor_to_world_positions(bc_rel, anchor_vm)
+    torch.testing.assert_close(bc_rec, bc_w, atol=1e-3, rtol=1e-5)
+
+    # Float64 round-trip is exact to machine precision
+    pos_w64 = pos_w.to(torch.float64)
+    pos_rec64 = anchor_to_world_positions(world_to_anchor_positions(pos_w64, anchor_vm), anchor_vm)
+    torch.testing.assert_close(pos_rec64, pos_w64, atol=1e-9, rtol=1e-12)
+
+    # Anchor camera eye maps to [0, 0, 0] in the anchor frame (matches Plucker origin=0 at anchor)
+    anchor_eyes = torch.linalg.inv(anchor_vm)[:, :3, 3].unsqueeze(1)
+    anchor_eyes_rel = world_to_anchor_positions(anchor_eyes, anchor_vm)
+    torch.testing.assert_close(anchor_eyes_rel, torch.zeros_like(anchor_eyes_rel), atol=1e-9, rtol=0.0)
+
+    # decode_telemetry with anchor_view_matrix recovers exact map coordinates, and NaNs invalid anchors
+    cfg = _tiny_factdit_config()
+    model = FactDiTWorldModel(cfg)
+    tel_pred = {
+        "alive_logits": torch.zeros((bsz, frames, 10)),
+        "player_positions": pos_rel / cfg.pos_scale,
+        "player_hp": torch.ones((bsz, frames, 10)),
+        "bomb_planted_logit": torch.zeros((bsz, frames)),
+        "bomb_coords": bc_rel / cfg.pos_scale,
+    }
+    av_partial = torch.tensor([True, True, False, True], dtype=torch.bool)
+    decoded = model.decode_telemetry(
+        tel_pred, anchor_view_matrix=anchor_vm, anchor_valid=av_partial
+    )
+    for idx in (0, 1, 3):
+        torch.testing.assert_close(decoded["player_positions"][idx], pos_w[idx], atol=1e-3, rtol=1e-5)
+        torch.testing.assert_close(decoded["bomb_coords"][idx], bc_w[idx], atol=1e-3, rtol=1e-5)
+    assert torch.isnan(decoded["player_positions"][2]).all()
+    assert torch.isnan(decoded["bomb_coords"][2]).all()
+
+
+def test_anchor_relative_invalid_anchor_masking():
+    from cs2rl.env.engine import build_cs2_view_matrix
+    from cs2rl.models.world_model import select_anchor_view_matrices
+
+    cfg = _tiny_factdit_config()
+    model = FactDiTWorldModel(cfg)
+    model.eval()
+
+    batch = _make_world_batch(bsz=3, views=2, frames=4, seed=202)
+    vm = torch.zeros((3, 2, 4, 4, 4), dtype=torch.float32)
+    # Item 0: valid rigid camera
+    vm[0] = torch.from_numpy(build_cs2_view_matrix([500.0, -400.0, 64.0], 10.0, 45.0))
+    # Item 1: camera_valid all False
+    vm[1] = torch.from_numpy(build_cs2_view_matrix([100.0, 200.0, 64.0], 0.0, 0.0))
+    batch["camera_valid"][1] = False
+    # Item 2: singular / non-finite view matrices
+    vm[2, 0] = 0.0
+    vm[2, 1] = float("nan")
+    batch["view_matrix"] = vm
+
+    _, anchor_valid = select_anchor_view_matrices(
+        batch["view_matrix"], batch["valid_frames"], batch["camera_valid"]
+    )
+    assert anchor_valid.tolist() == [True, False, False]
+
+    tau = torch.zeros((3, 2, 4), dtype=torch.float32)
+    eps = torch.zeros_like(batch["latents"])
+
+    batch_a = {k: v.clone() for k, v in batch.items()}
+    batch_b = {k: v.clone() for k, v in batch.items()}
+    # Perturb invalid-anchor items massively (including NaN) — must not affect pos/bc loss or xy err
+    batch_b["player_positions"][1] = 1e9
+    batch_b["player_positions"][2] = float("nan")
+    batch_b["bomb_coords"][1] = -1e9
+    batch_b["bomb_coords"][2] = float("nan")
+
+    loss_a, ld_a = model.compute_loss(batch_a, noise_levels=tau, noise=eps)
+    loss_b, ld_b = model.compute_loss(batch_b, noise_levels=tau, noise=eps)
+
+    assert torch.isfinite(loss_a) and torch.isfinite(loss_b)
+    torch.testing.assert_close(ld_a["telemetry_pos_loss"], ld_b["telemetry_pos_loss"])
+    torch.testing.assert_close(ld_a["telemetry_bomb_coords_loss"], ld_b["telemetry_bomb_coords_loss"])
+    torch.testing.assert_close(ld_a["telemetry_player_xy_err"], ld_b["telemetry_player_xy_err"])
+    assert float(ld_a["telemetry_pos_loss"].item()) > 0.0
+    assert float(ld_a["telemetry_player_xy_err"].item()) > 0.0
+
+    # Missing view_matrix masks out position and bomb_coords losses cleanly
+    batch_no_vm = {k: v.clone() for k, v in batch_a.items() if k != "view_matrix"}
+    loss_novm, ld_novm = model.compute_loss(batch_no_vm, noise_levels=tau, noise=eps)
+    assert torch.isfinite(loss_novm)
+    assert float(ld_novm["telemetry_pos_loss"].item()) == 0.0
+    assert float(ld_novm["telemetry_bomb_coords_loss"].item()) == 0.0
+
+
+def test_evaluate_validation_logs_player_xy_err_and_baseline():
+    from cs2rl.env.engine import build_cs2_view_matrix
+    from cs2rl.train.train_world import evaluate_validation
+
+    cfg = _tiny_factdit_config()
+    model = FactDiTWorldModel(cfg)
+    b1 = _make_world_batch(bsz=2, views=2, frames=4, seed=301)
+    b2 = _make_world_batch(bsz=2, views=2, frames=4, seed=302)
+    b1["view_matrix"][0] = torch.from_numpy(build_cs2_view_matrix([1000.0, 500.0, 64.0], 5.0, 30.0))
+    b1["view_matrix"][1] = torch.from_numpy(build_cs2_view_matrix([-800.0, 900.0, 64.0], -5.0, 120.0))
+    b2["view_matrix"][0] = torch.from_numpy(build_cs2_view_matrix([300.0, -1200.0, 64.0], 0.0, -90.0))
+    b2["view_matrix"][1] = torch.from_numpy(build_cs2_view_matrix([-1500.0, -600.0, 64.0], 15.0, 175.0))
+
+    metrics = evaluate_validation(model, [b1, b2], torch.device("cpu"), eval_seed=7)
+    assert "val_player_xy_err" in metrics
+    assert "val_player_xy_baseline" in metrics
+    assert math.isfinite(metrics["val_player_xy_err"]) and metrics["val_player_xy_err"] > 0.0
+    assert math.isfinite(metrics["val_player_xy_baseline"]) and metrics["val_player_xy_baseline"] > 0.0
+
+    # Verify baseline matches dataset-wide constant-mean XY error across both batches
+    all_xy = np.concatenate(
+        [
+            b1["player_positions"][..., :2].reshape(-1, 2).numpy().astype(np.float64),
+            b2["player_positions"][..., :2].reshape(-1, 2).numpy().astype(np.float64),
+        ],
+        axis=0,
+    )
+    expected_baseline = float(np.linalg.norm(all_xy - all_xy.mean(axis=0, keepdims=True), axis=-1).mean())
+    assert abs(metrics["val_player_xy_baseline"] - expected_baseline) < 1e-4

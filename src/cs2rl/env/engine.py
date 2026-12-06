@@ -1750,7 +1750,24 @@ class FactDiTWorldEngine:
     ) -> list[dict[str, Any]]:
         num_p = self.model.config.num_players
         bsz = len(slots)
-        decoded = self.model.decode_telemetry(telemetry_pred)
+        anchor_vm_np = np.broadcast_to(np.eye(4, dtype=np.float64), (bsz, 4, 4)).copy()
+        anchor_valid_np = np.zeros(bsz, dtype=bool)
+        for b, slot_st in enumerate(slots):
+            avm = slot_st.anchor_view_matrix
+            if avm is not None:
+                mat = np.asarray(avm, dtype=np.float64)
+                if mat.shape == (4, 4) and np.all(np.isfinite(mat)) and abs(np.linalg.det(mat)) >= 1e-12:
+                    anchor_vm_np[b] = mat
+                    anchor_valid_np[b] = True
+
+        anchor_dtype = torch.float32 if self.device.type == "mps" else torch.float64
+        anchor_vm_t = torch.from_numpy(anchor_vm_np).to(device=self.device, dtype=anchor_dtype)
+        anchor_valid_t = torch.from_numpy(anchor_valid_np).to(device=self.device, dtype=torch.bool)
+        decoded = self.model.decode_telemetry(
+            telemetry_pred,
+            anchor_view_matrix=anchor_vm_t,
+            anchor_valid=anchor_valid_t,
+        )
         if not decoded:
             out_list: list[dict[str, Any]] = []
             for slot_st in slots:
@@ -1790,6 +1807,21 @@ class FactDiTWorldEngine:
             slot_st = slots[b]
             alive_np = alive_batch[b].copy()
             hp_np = np.where(alive_np, np.clip(hp_batch[b], 0.0, 100.0), 0.0).astype(np.float32)
+            fb = slot_st.last_telemetry if use_slot_fallback and slot_st.last_telemetry else None
+            if anchor_valid_np[b] and np.all(np.isfinite(pos_batch[b])):
+                pos_np = pos_batch[b].copy()
+            elif fb is not None and "player_positions" in fb:
+                pos_np = _to_numpy_float32(fb["player_positions"]).copy()
+            else:
+                pos_np = np.zeros((num_p, 3), dtype=np.float32)
+
+            if anchor_valid_np[b] and np.all(np.isfinite(bc_batch[b])):
+                bc_np = bc_batch[b].copy()
+            elif fb is not None and "bomb_coords" in fb:
+                bc_np = _to_numpy_float32(fb["bomb_coords"]).copy()
+            else:
+                bc_np = np.zeros(3, dtype=np.float32)
+
             if alive_np.shape[0] != len(slot_st.is_ct):
                 slot_st.is_ct = default_team_mask_is_ct(
                     int(slot_st.view_player_slots[0]),
@@ -1799,10 +1831,10 @@ class FactDiTWorldEngine:
             out_list.append(
                 {
                     "alive": alive_np,
-                    "player_positions": pos_batch[b].copy(),
+                    "player_positions": pos_np,
                     "player_hp": hp_np,
                     "bomb_planted": bool(bp_batch[b]),
-                    "bomb_coords": bc_batch[b].copy(),
+                    "bomb_coords": bc_np,
                     "is_ct": slot_st.is_ct.copy(),
                 }
             )
@@ -1912,7 +1944,8 @@ class FactDiTWorldEngine:
             bt = _select_views(bt)
             buttons = bt[:, :, :t_ctx, :n_btn].contiguous()
 
-        if "view_matrix" in ctx and ctx["view_matrix"] is not None:
+        has_view_matrix = "view_matrix" in ctx and ctx["view_matrix"] is not None
+        if has_view_matrix:
             vm_t = torch.as_tensor(ctx["view_matrix"], dtype=torch.float32)
             if vm_t.ndim == 4:
                 vm_t = vm_t.unsqueeze(0)
@@ -1937,7 +1970,7 @@ class FactDiTWorldEngine:
         camera_valid = _norm_bvt("camera_valid", True, torch.bool)
 
         identity_order = list(src_view_order) == list(range(len(src_view_order)))
-        if identity_order and "plucker" in ctx and ctx["plucker"] is not None:
+        if (not has_view_matrix) and identity_order and "plucker" in ctx and ctx["plucker"] is not None:
             plk = torch.as_tensor(ctx["plucker"], device=self.device, dtype=torch.float32)
             if plk.ndim == 5:
                 plk = plk.unsqueeze(0)
@@ -2007,12 +2040,19 @@ class FactDiTWorldEngine:
         vm_ctx_np = cond_seq["view_matrix"][0].detach().float().cpu().numpy()
         vf_ctx_np = cond_seq["valid_frames"][0].detach().cpu().numpy()
         cv_ctx_np = cond_seq["camera_valid"][0].detach().cpu().numpy()
+        has_precomputed_plucker_without_vm = (
+            context is not None
+            and "latents" in context
+            and ("view_matrix" not in context or context["view_matrix"] is None)
+            and ("plucker" in context and context["plucker"] is not None)
+        )
         anchor_vm: np.ndarray | None = None
-        for v_i, t_i in np.argwhere(vf_ctx_np & cv_ctx_np):
-            cand = vm_ctx_np[int(v_i), int(t_i)].astype(np.float64)
-            if np.all(np.isfinite(cand)) and abs(np.linalg.det(cand)) >= 1e-12:
-                anchor_vm = cand
-                break
+        if not has_precomputed_plucker_without_vm:
+            for v_i, t_i in np.argwhere(vf_ctx_np & cv_ctx_np):
+                cand = vm_ctx_np[int(v_i), int(t_i)].astype(np.float64)
+                if np.all(np.isfinite(cand)) and abs(np.linalg.det(cand)) >= 1e-12:
+                    anchor_vm = cand
+                    break
 
         view_eye = np.zeros((self.num_views, 3), dtype=np.float32)
         view_pitch = np.zeros(self.num_views, dtype=np.float32)
@@ -2387,13 +2427,24 @@ class FactDiTWorldEngine:
                 )
                 proj_new[v_i, 0] = build_cs2_projection(fx=fx_val, fy=fy_val)
 
-            plucker_np = plucker_rays_from_cameras(
-                vm_new,
-                proj_new,
-                height=self.lat_h,
-                width=self.lat_w,
-                anchor_view_matrix=slot_st.anchor_view_matrix,
-            )
+            if slot_st.anchor_view_matrix is not None:
+                plucker_np = plucker_rays_from_cameras(
+                    vm_new,
+                    proj_new,
+                    height=self.lat_h,
+                    width=self.lat_w,
+                    anchor_view_matrix=slot_st.anchor_view_matrix,
+                )
+                step_cam_valid = torch.ones(
+                    (1, self.num_views, 1), device=self.device, dtype=torch.bool
+                )
+            else:
+                plucker_np = np.zeros(
+                    (self.num_views, 1, 6, self.lat_h, self.lat_w), dtype=np.float32
+                )
+                step_cam_valid = torch.zeros(
+                    (1, self.num_views, 1), device=self.device, dtype=torch.bool
+                )
             new_cond_step: dict[str, torch.Tensor] = {
                 "delta_pitch": torch.from_numpy(dp_new).to(self.device),
                 "delta_yaw": torch.from_numpy(dy_new).to(self.device),
@@ -2405,7 +2456,7 @@ class FactDiTWorldEngine:
                 "projection": torch.from_numpy(proj_new).unsqueeze(0).to(self.device),
                 "plucker": torch.from_numpy(plucker_np).unsqueeze(0).to(self.device),
                 "valid_frames": torch.ones((1, self.num_views, 1), device=self.device, dtype=torch.bool),
-                "camera_valid": torch.ones((1, self.num_views, 1), device=self.device, dtype=torch.bool),
+                "camera_valid": step_cam_valid,
             }
             for k, tensor_step in new_cond_step.items():
                 slot_st.cond_seq[k] = torch.cat([slot_st.cond_seq[k], tensor_step], dim=2)

@@ -48,7 +48,7 @@ model:
   num_heads: 6
   mlp_ratio: 4.0
   dropout: 0.0
-  pos_scale: 2500.0
+  pos_scale: 1000.0
   hp_scale: 100.0
   diffusion_forcing:
     prediction_type: "v_prediction"

@@ -42,6 +42,134 @@ _ROUND_TELEMETRY_KEYS: tuple[str, ...] = (
 )
 
 
+def select_anchor_view_matrices(
+    view_matrix: torch.Tensor,
+    valid_frames: torch.Tensor | None = None,
+    camera_valid: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select one anchor 4x4 world-to-camera view matrix per batch item.
+
+    Matches `compute_anchor_relative_plucker`: picks the first `(v, t)` in row-major
+    order (`v` outer, `t` inner) where `valid_frames[b, v, t] & camera_valid[b, v, t]`
+    and `view_matrix[b, v, t]` is finite with `|det| >= 1e-12` and a finite inverse.
+    For items without a valid anchor, returns `eye(4)` and `anchor_valid[b] = False`.
+    """
+    if view_matrix.ndim != 5 or view_matrix.shape[-2:] != (4, 4):
+        raise ValueError(
+            f"Expected (B, V, T, 4, 4) view_matrix, got shape {tuple(view_matrix.shape)}"
+        )
+    orig_device = view_matrix.device
+    calc_device = torch.device("cpu") if orig_device.type == "mps" else orig_device
+    bsz, views, frames = view_matrix.shape[:3]
+
+    vm = view_matrix.detach().to(device=calc_device, dtype=torch.float64)
+    if valid_frames is None:
+        vf = torch.ones((bsz, views, frames), dtype=torch.bool, device=calc_device)
+    else:
+        vf = valid_frames.detach().to(device=calc_device, dtype=torch.bool)
+    if camera_valid is None:
+        cv = torch.ones((bsz, views, frames), dtype=torch.bool, device=calc_device)
+    else:
+        cv = camera_valid.detach().to(device=calc_device, dtype=torch.bool)
+
+    eye4 = torch.eye(4, device=calc_device, dtype=torch.float64)
+    finite = torch.isfinite(vm).all(dim=(-2, -1))
+    vm_safe = torch.where(finite[..., None, None], vm, eye4)
+    det_ok = torch.linalg.det(vm_safe).abs() >= 1e-12
+    cand_ok = vf & cv & finite & det_ok
+
+    total_slots = views * frames
+    cand_flat = cand_ok.reshape(bsz, total_slots)
+    anchor_valid = cand_flat.any(dim=1)
+    if total_slots == 0:
+        anchor_vm = eye4.unsqueeze(0).expand(bsz, 4, 4).clone()
+    else:
+        slot_idx = torch.arange(total_slots, device=calc_device, dtype=torch.long).unsqueeze(0)
+        masked_idx = torch.where(cand_flat, slot_idx, total_slots)
+        first_idx = masked_idx.min(dim=1).values.clamp_max(total_slots - 1)
+        batch_idx = torch.arange(bsz, device=calc_device, dtype=torch.long)
+        anchor_vm = vm_safe.reshape(bsz, total_slots, 4, 4)[batch_idx, first_idx]
+        anchor_vm = torch.where(anchor_valid[:, None, None], anchor_vm, eye4)
+
+    inv_vm, info = torch.linalg.inv_ex(anchor_vm)
+    inv_ok = (info == 0) & torch.isfinite(inv_vm).all(dim=(-2, -1))
+    anchor_valid = anchor_valid & inv_ok
+    anchor_vm = torch.where(anchor_valid[:, None, None], anchor_vm, eye4)
+
+    out_dtype = torch.float32 if orig_device.type == "mps" else torch.float64
+    return (
+        anchor_vm.to(device=orig_device, dtype=out_dtype),
+        anchor_valid.to(device=orig_device, dtype=torch.bool),
+    )
+
+
+def _apply_homogeneous_4x4(points: torch.Tensor, mat: torch.Tensor) -> torch.Tensor:
+    """Apply `(B, 4, 4)` row-major homogeneous transform to `(B, ..., 3)` column points."""
+    if points.shape[-1] != 3:
+        raise ValueError(f"Expected last dim 3 for 3D points, got {tuple(points.shape)}")
+    if mat.ndim != 3 or mat.shape[-2:] != (4, 4) or mat.shape[0] != points.shape[0]:
+        raise ValueError(
+            f"Expected (B, 4, 4) transform matching B={points.shape[0]}, got {tuple(mat.shape)}"
+        )
+    orig_device = points.device
+    orig_dtype = points.dtype
+    calc_device = torch.device("cpu") if orig_device.type == "mps" else orig_device
+
+    bsz = points.shape[0]
+    pts = points.to(device=calc_device, dtype=torch.float64).reshape(bsz, -1, 3)
+    m = mat.to(device=calc_device, dtype=torch.float64)
+    ones = torch.ones((bsz, pts.shape[1], 1), device=calc_device, dtype=torch.float64)
+    pts_h = torch.cat([pts, ones], dim=-1)
+    out_h = torch.matmul(pts_h, m.transpose(-1, -2))
+    w = out_h[..., 3:4]
+    w = torch.where(w.abs() < 1e-12, torch.ones_like(w), w)
+    out = out_h[..., :3] / w
+    return out.reshape(points.shape).to(device=orig_device, dtype=orig_dtype)
+
+
+def world_to_anchor_positions(positions: torch.Tensor, anchor_vm: torch.Tensor) -> torch.Tensor:
+    """Transform 3D map positions `(B, ..., 3)` into the anchor camera's local frame."""
+    return _apply_homogeneous_4x4(positions, anchor_vm)
+
+
+def anchor_to_world_positions(rel_positions: torch.Tensor, anchor_vm: torch.Tensor) -> torch.Tensor:
+    """Invert `world_to_anchor_positions`: map anchor-camera `(B, ..., 3)` back to map coords."""
+    if rel_positions.shape[-1] != 3:
+        raise ValueError(f"Expected last dim 3 for 3D points, got {tuple(rel_positions.shape)}")
+    if (
+        anchor_vm.ndim != 3
+        or anchor_vm.shape[-2:] != (4, 4)
+        or anchor_vm.shape[0] != rel_positions.shape[0]
+    ):
+        raise ValueError(
+            f"Expected (B, 4, 4) anchor_vm matching B={rel_positions.shape[0]}, got {tuple(anchor_vm.shape)}"
+        )
+    orig_device = rel_positions.device
+    orig_dtype = rel_positions.dtype
+    calc_device = torch.device("cpu") if orig_device.type == "mps" else orig_device
+    m = anchor_vm.detach().to(device=calc_device, dtype=torch.float64)
+    eye4 = torch.eye(4, device=calc_device, dtype=torch.float64)
+    finite = torch.isfinite(m).all(dim=(-2, -1))
+    m_safe = torch.where(finite[:, None, None], m, eye4)
+    inv_m, info = torch.linalg.inv_ex(m_safe)
+    ok = finite & (info == 0) & torch.isfinite(inv_m).all(dim=(-2, -1))
+    inv_safe = torch.where(ok[:, None, None], inv_m, eye4)
+
+    bsz = rel_positions.shape[0]
+    pts = rel_positions.to(device=calc_device, dtype=torch.float64).reshape(bsz, -1, 3)
+    ones = torch.ones((bsz, pts.shape[1], 1), device=calc_device, dtype=torch.float64)
+    pts_h = torch.cat([pts, ones], dim=-1)
+    out_h = torch.matmul(pts_h, inv_safe.transpose(-1, -2))
+    w = out_h[..., 3:4]
+    w = torch.where(w.abs() < 1e-12, torch.ones_like(w), w)
+    out = (out_h[..., :3] / w).reshape(rel_positions.shape)
+    ok_b = ok
+    while ok_b.ndim < out.ndim:
+        ok_b = ok_b.unsqueeze(-1)
+    out = torch.where(ok_b, out, torch.full_like(out, float("nan")))
+    return out.to(device=orig_device, dtype=orig_dtype)
+
+
 @dataclass(frozen=True)
 class FactDiTConfig:
     """Configuration for `FactDiTWorldModel` (`FactDiT-57M`) and auxiliary heads."""
@@ -59,7 +187,7 @@ class FactDiTConfig:
     num_heads: int = 6
     mlp_ratio: float = 4.0
     dropout: float = 0.0
-    pos_scale: float = 2500.0
+    pos_scale: float = 1000.0
     hp_scale: float = 100.0
 
     # Diffusion Forcing settings
@@ -158,7 +286,7 @@ class FactDiTConfig:
             num_heads=int(m.get("num_heads", 6)),
             mlp_ratio=float(m.get("mlp_ratio", 4.0)),
             dropout=float(m.get("dropout", 0.0)),
-            pos_scale=float(m.get("pos_scale", 2500.0)),
+            pos_scale=float(m.get("pos_scale", 1000.0)),
             hp_scale=float(m.get("hp_scale", 100.0)),
             prediction_type=str(df.get("prediction_type", m.get("prediction_type", "v_prediction"))),
             noise_schedule=str(df.get("noise_schedule", m.get("noise_schedule", "cosine"))),
@@ -946,26 +1074,57 @@ class FactDiTWorldModel(nn.Module):
             tau = tau.unsqueeze(-1)
         return (1.0 - tau) * clean_latents + tau * eps
 
-    def decode_telemetry(self, telemetry_pred: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Convert normalized telemetry head predictions to world/HP units and flags."""
+    def decode_telemetry(
+        self,
+        telemetry_pred: dict[str, torch.Tensor],
+        *,
+        anchor_view_matrix: torch.Tensor | None = None,
+        anchor_valid: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Convert normalized telemetry head predictions to map/HP units and flags.
+
+        The telemetry head predicts `player_positions` and `bomb_coords` in the anchor
+        camera's local frame (normalized by `pos_scale`). When `anchor_view_matrix`
+        (`(B, 4, 4)` world-to-camera) is provided, positions are converted back to map
+        coordinates; items with `anchor_valid == False` are set to `NaN`.
+        """
         if not telemetry_pred:
             return {}
         alive_logits = telemetry_pred["alive_logits"]
         alive_probs = torch.sigmoid(alive_logits)
         bomb_logit = telemetry_pred["bomb_planted_logit"]
         bomb_prob = torch.sigmoid(bomb_logit)
+        player_positions = telemetry_pred["player_positions"] * self.config.pos_scale
+        bomb_coords = telemetry_pred["bomb_coords"] * self.config.pos_scale
+
+        if anchor_view_matrix is not None:
+            player_positions = anchor_to_world_positions(player_positions, anchor_view_matrix)
+            bomb_coords = anchor_to_world_positions(bomb_coords, anchor_view_matrix)
+        if anchor_valid is not None:
+            av = anchor_valid.to(device=player_positions.device, dtype=torch.bool)
+            player_positions = torch.where(
+                av[:, None, None, None],
+                player_positions,
+                torch.full_like(player_positions, float("nan")),
+            )
+            bomb_coords = torch.where(
+                av[:, None, None],
+                bomb_coords,
+                torch.full_like(bomb_coords, float("nan")),
+            )
+
         return {
             "alive_logits": alive_logits,
             "alive_probs": alive_probs,
             "alive": alive_probs >= 0.5,
-            "player_positions": telemetry_pred["player_positions"] * self.config.pos_scale,
+            "player_positions": player_positions,
             "player_hp": (telemetry_pred["player_hp"] * self.config.hp_scale).clamp(
                 0.0, self.config.hp_scale
             ),
             "bomb_planted_logit": bomb_logit,
             "bomb_planted_prob": bomb_prob,
             "bomb_planted": bomb_prob >= 0.5,
-            "bomb_coords": telemetry_pred["bomb_coords"] * self.config.pos_scale,
+            "bomb_coords": bomb_coords,
         }
 
     def compute_loss(
@@ -973,6 +1132,8 @@ class FactDiTWorldModel(nn.Module):
         batch: dict[str, Any],
         noise_levels: torch.Tensor | None = None,
         noise: torch.Tensor | None = None,
+        *,
+        eval_telemetry_out: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute masked Diffusion Forcing, telemetry, and optional `recon` auxiliary losses."""
         work_dtype = self.patch_embed.weight.dtype
@@ -1022,6 +1183,7 @@ class FactDiTWorldModel(nn.Module):
         bomb_planted_loss = zero
         bomb_coords_loss = zero
         telemetry_loss = zero
+        player_xy_err = zero
 
         if self.config.telemetry_enabled and out.telemetry_pred and "alive" in batch:
             tel_valid = batch.get("telemetry_valid")
@@ -1045,26 +1207,60 @@ class FactDiTWorldModel(nn.Module):
                 / alive_mask.float().sum().clamp_min(1.0)
             )
 
-            pos_mask = t_valid.unsqueeze(-1) & gt_alive
-            pos_denom = pos_mask.float().sum().clamp_min(1.0)
+            hp_mask = t_valid.unsqueeze(-1) & gt_alive
+            hp_denom = hp_mask.float().sum().clamp_min(1.0)
 
-            gt_pos = batch["player_positions"].to(device=device, dtype=torch.float32)
-            gt_pos = torch.where(pos_mask.unsqueeze(-1), gt_pos, zero)
-            pos_err = F.smooth_l1_loss(
-                out.telemetry_pred["player_positions"].float(),
-                gt_pos / self.config.pos_scale,
-                reduction="none",
-            ).mean(dim=-1)
-            pos_loss = torch.where(pos_mask, pos_err, torch.zeros_like(pos_err)).sum() / pos_denom
+            vm_batch = batch.get("view_matrix")
+            if vm_batch is not None:
+                anchor_vm, anchor_valid = select_anchor_view_matrices(
+                    vm_batch.to(device=device),
+                    valid_frames=valid_frames,
+                    camera_valid=batch.get("camera_valid"),
+                )
+            else:
+                anchor_vm = None
+                anchor_valid = torch.zeros(bsz, dtype=torch.bool, device=device)
+
+            gt_pos_raw = batch["player_positions"].to(device=device, dtype=torch.float32)
+            gt_pos_finite = torch.isfinite(gt_pos_raw).all(dim=-1)
+            pos_mask = hp_mask & anchor_valid[:, None, None] & gt_pos_finite
+            pos_denom = pos_mask.float().sum().clamp_min(1.0)
+            gt_pos_safe = torch.where(pos_mask.unsqueeze(-1), gt_pos_raw, zero)
+
+            if anchor_vm is not None:
+                gt_pos_rel = world_to_anchor_positions(gt_pos_safe, anchor_vm)
+                gt_pos_rel = torch.where(pos_mask.unsqueeze(-1), gt_pos_rel, zero)
+                pos_err = F.smooth_l1_loss(
+                    out.telemetry_pred["player_positions"].float(),
+                    gt_pos_rel / self.config.pos_scale,
+                    reduction="none",
+                ).mean(dim=-1)
+                pos_loss = (
+                    torch.where(pos_mask, pos_err, torch.zeros_like(pos_err)).sum() / pos_denom
+                )
+
+                pred_pos_world = anchor_to_world_positions(
+                    out.telemetry_pred["player_positions"].detach().float() * self.config.pos_scale,
+                    anchor_vm,
+                )
+                xy_err = torch.linalg.vector_norm(
+                    pred_pos_world[..., :2] - gt_pos_safe[..., :2], dim=-1
+                )
+                xy_err_safe = torch.where(pos_mask, xy_err, torch.zeros_like(xy_err))
+                player_xy_err = xy_err_safe.sum() / pos_denom
+                if eval_telemetry_out is not None:
+                    eval_telemetry_out["pred_pos_world"] = pred_pos_world.detach()
+                    eval_telemetry_out["gt_pos_world"] = gt_pos_safe.detach()
+                    eval_telemetry_out["pos_mask"] = pos_mask.detach()
 
             gt_hp = batch["player_hp"].to(device=device, dtype=torch.float32)
-            gt_hp = torch.where(pos_mask, gt_hp, zero)
+            gt_hp = torch.where(hp_mask, gt_hp, zero)
             hp_err = F.smooth_l1_loss(
                 out.telemetry_pred["player_hp"].float(),
                 gt_hp / self.config.hp_scale,
                 reduction="none",
             )
-            hp_loss = torch.where(pos_mask, hp_err, torch.zeros_like(hp_err)).sum() / pos_denom
+            hp_loss = torch.where(hp_mask, hp_err, torch.zeros_like(hp_err)).sum() / hp_denom
 
             gt_bomb = batch["bomb_planted"].to(device=device, dtype=torch.bool) & t_valid
             gt_bomb_f = torch.where(t_valid, gt_bomb.float(), zero)
@@ -1078,18 +1274,22 @@ class FactDiTWorldModel(nn.Module):
                 / t_valid.float().sum().clamp_min(1.0)
             )
 
-            bc_mask = t_valid & gt_bomb
-            gt_bc = batch["bomb_coords"].to(device=device, dtype=torch.float32)
-            gt_bc = torch.where(bc_mask.unsqueeze(-1), gt_bc, zero)
-            bc_err = F.smooth_l1_loss(
-                out.telemetry_pred["bomb_coords"].float(),
-                gt_bc / self.config.pos_scale,
-                reduction="none",
-            ).mean(dim=-1)
-            bomb_coords_loss = (
-                torch.where(bc_mask, bc_err, torch.zeros_like(bc_err)).sum()
-                / bc_mask.float().sum().clamp_min(1.0)
-            )
+            gt_bc_raw = batch["bomb_coords"].to(device=device, dtype=torch.float32)
+            gt_bc_finite = torch.isfinite(gt_bc_raw).all(dim=-1)
+            bc_mask = t_valid & gt_bomb & anchor_valid[:, None] & gt_bc_finite
+            gt_bc_safe = torch.where(bc_mask.unsqueeze(-1), gt_bc_raw, zero)
+            if anchor_vm is not None:
+                gt_bc_rel = world_to_anchor_positions(gt_bc_safe, anchor_vm)
+                gt_bc_rel = torch.where(bc_mask.unsqueeze(-1), gt_bc_rel, zero)
+                bc_err = F.smooth_l1_loss(
+                    out.telemetry_pred["bomb_coords"].float(),
+                    gt_bc_rel / self.config.pos_scale,
+                    reduction="none",
+                ).mean(dim=-1)
+                bomb_coords_loss = (
+                    torch.where(bc_mask, bc_err, torch.zeros_like(bc_err)).sum()
+                    / bc_mask.float().sum().clamp_min(1.0)
+                )
 
             telemetry_loss = (
                 alive_loss + pos_loss + hp_loss + bomb_planted_loss + bomb_coords_loss
@@ -1165,6 +1365,7 @@ class FactDiTWorldModel(nn.Module):
             "telemetry_hp_loss": hp_loss.detach(),
             "telemetry_bomb_planted_loss": bomb_planted_loss.detach(),
             "telemetry_bomb_coords_loss": bomb_coords_loss.detach(),
+            "telemetry_player_xy_err": player_xy_err.detach(),
         }
         return total_loss, loss_dict
 
@@ -1206,6 +1407,8 @@ class FactDiTWorldModel(nn.Module):
         horizon: int | None = None,
         causal_window: int | None = None,
         generator: torch.Generator | None = None,
+        anchor_view_matrix: torch.Tensor | None = None,
+        anchor_valid: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         """Clean-context autoregressive Diffusion Forcing rollout over `horizon` frames."""
         work_dtype = self.patch_embed.weight.dtype
@@ -1292,9 +1495,24 @@ class FactDiTWorldModel(nn.Module):
         zero_tau = torch.zeros((bsz, views, t_total), device=device, dtype=torch.float32)
         aux_out = self.forward(latents_seq, zero_tau, full_cond, return_aux=True)
 
+        dec_anchor_vm = anchor_view_matrix
+        dec_anchor_valid = anchor_valid
+        if dec_anchor_vm is None:
+            anchor_src = cond_dict if ("plucker" in cond_dict and cond_dict["plucker"] is not None) else full_cond
+            if "view_matrix" in anchor_src and anchor_src["view_matrix"] is not None:
+                dec_anchor_vm, dec_anchor_valid = select_anchor_view_matrices(
+                    anchor_src["view_matrix"].to(device=device),
+                    valid_frames=anchor_src.get("valid_frames"),
+                    camera_valid=anchor_src.get("camera_valid"),
+                )
+
         return {
             "latents": latents_seq,
-            "telemetry": self.decode_telemetry(aux_out.telemetry_pred),
+            "telemetry": self.decode_telemetry(
+                aux_out.telemetry_pred,
+                anchor_view_matrix=dec_anchor_vm,
+                anchor_valid=dec_anchor_valid,
+            ),
             "depth": aux_out.depth_pred,
             "enemy_mask": aux_out.mask_pred,
         }
@@ -1308,4 +1526,7 @@ __all__ = [
     "TelemetryHead",
     "ReconAuxHead",
     "FactDiTWorldModel",
+    "select_anchor_view_matrices",
+    "world_to_anchor_positions",
+    "anchor_to_world_positions",
 ]
