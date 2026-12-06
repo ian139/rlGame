@@ -109,6 +109,88 @@ CS2_SCOPED_WEAPON_SPEED: dict[int, float] = {
 }
 
 
+@dataclass(frozen=True)
+class CS2WeaponStats:
+    """Armored Counter-Strike 2 hitscan/melee damage, fire interval, and range per weapon."""
+
+    name: str
+    body_dmg: float
+    head_dmg: float
+    cooldown_sec: float
+    max_range: float = 4096.0
+    can_shoot: bool = True
+    is_sniper: bool = False
+    is_melee: bool = False
+
+
+@dataclass(frozen=True)
+class CS2CombatHit:
+    """Single resolved CS2 damage / kill event produced during a step."""
+
+    attacker_id: int
+    victim_id: int
+    weapon_id: int
+    weapon_name: str
+    dmg_health: int
+    headshot: bool
+    killed: bool
+
+
+CS2_WEAPON_STATS: dict[int, CS2WeaponStats] = {
+    0: CS2WeaponStats("Rifle", 34.0, 108.0, 0.10, 4096.0),
+    1: CS2WeaponStats("Desert Eagle", 53.0, 185.0, 0.25, 4096.0),
+    2: CS2WeaponStats("Dual Berettas", 24.0, 88.0, 0.12, 3000.0),
+    3: CS2WeaponStats("Five-SeveN", 29.0, 102.0, 0.15, 3000.0),
+    4: CS2WeaponStats("Glock-18", 22.0, 76.0, 0.15, 3000.0),
+    7: CS2WeaponStats("AK-47", 34.0, 111.0, 0.10, 4500.0),
+    8: CS2WeaponStats("AUG", 31.0, 101.0, 0.10, 4500.0),
+    9: CS2WeaponStats("AWP", 115.0, 450.0, 1.25, 8192.0, is_sniper=True),
+    10: CS2WeaponStats("FAMAS", 27.0, 90.0, 0.09, 4096.0),
+    13: CS2WeaponStats("Galil AR", 29.0, 94.0, 0.09, 4096.0),
+    14: CS2WeaponStats("M249", 32.0, 104.0, 0.08, 4096.0),
+    16: CS2WeaponStats("M4A4", 28.0, 92.0, 0.09, 4500.0),
+    17: CS2WeaponStats("MAC-10", 22.0, 72.0, 0.075, 2400.0),
+    19: CS2WeaponStats("P90", 24.0, 78.0, 0.07, 2800.0),
+    23: CS2WeaponStats("MP5-SD", 23.0, 76.0, 0.08, 2600.0),
+    24: CS2WeaponStats("UMP-45", 26.0, 86.0, 0.09, 2600.0),
+    25: CS2WeaponStats("XM1014", 60.0, 120.0, 0.35, 1100.0),
+    26: CS2WeaponStats("PP-Bizon", 21.0, 70.0, 0.08, 2400.0),
+    27: CS2WeaponStats("MAG-7", 75.0, 140.0, 0.80, 950.0),
+    28: CS2WeaponStats("Negev", 30.0, 98.0, 0.075, 4096.0),
+    29: CS2WeaponStats("Sawed-Off", 78.0, 145.0, 0.80, 850.0),
+    30: CS2WeaponStats("Tec-9", 30.0, 104.0, 0.14, 3000.0),
+    31: CS2WeaponStats("Zeus x27", 120.0, 120.0, 1.00, 190.0),
+    32: CS2WeaponStats("P2000", 25.0, 92.0, 0.16, 3200.0),
+    33: CS2WeaponStats("MP7", 24.0, 80.0, 0.08, 2600.0),
+    34: CS2WeaponStats("MP9", 22.0, 74.0, 0.07, 2500.0),
+    35: CS2WeaponStats("Nova", 68.0, 130.0, 0.85, 1050.0),
+    36: CS2WeaponStats("P250", 28.0, 96.0, 0.15, 3000.0),
+    39: CS2WeaponStats("SG 553", 33.0, 110.0, 0.11, 4500.0),
+    40: CS2WeaponStats("SSG 08", 74.0, 290.0, 1.25, 8192.0, is_sniper=True),
+    42: CS2WeaponStats("Knife", 55.0, 65.0, 0.50, 78.0, is_melee=True),
+    43: CS2WeaponStats("Flashbang", 0.0, 0.0, 0.50, 0.0, can_shoot=False),
+    44: CS2WeaponStats("HE Grenade", 0.0, 0.0, 0.50, 0.0, can_shoot=False),
+    45: CS2WeaponStats("Smoke Grenade", 0.0, 0.0, 0.50, 0.0, can_shoot=False),
+    46: CS2WeaponStats("Molotov", 0.0, 0.0, 0.50, 0.0, can_shoot=False),
+    47: CS2WeaponStats("Decoy", 0.0, 0.0, 0.50, 0.0, can_shoot=False),
+    48: CS2WeaponStats("Incendiary", 0.0, 0.0, 0.50, 0.0, can_shoot=False),
+    49: CS2WeaponStats("C4", 0.0, 0.0, 0.50, 0.0, can_shoot=False),
+    59: CS2WeaponStats("Knife", 55.0, 65.0, 0.50, 78.0, is_melee=True),
+    60: CS2WeaponStats("M4A1-S", 31.0, 94.0, 0.10, 4500.0),
+    61: CS2WeaponStats("USP-S", 25.0, 92.0, 0.16, 3200.0),
+    63: CS2WeaponStats("CZ75-Auto", 25.0, 86.0, 0.10, 2600.0),
+    64: CS2WeaponStats("R8 Revolver", 78.0, 240.0, 0.50, 4096.0),
+}
+
+
+def cs2_weapon_stats(weapon_id: int) -> CS2WeaponStats:
+    """Lookup CS2 combat damage/range stats for `weapon_id` (custom knives `>= 500` map to Knife)."""
+    wid = int(weapon_id)
+    if wid >= 500:
+        return CS2_WEAPON_STATS[42]
+    return CS2_WEAPON_STATS.get(wid, CS2_WEAPON_STATS[0])
+
+
 def weapon_class_to_weapon_id(weapon_class: int) -> int:
     """Convert an encoded `ActionSpace` `weapon_class` (`1..len(CANONICAL_WEAPON_IDS)-1`) to CS2 weapon ID."""
     cls_i = int(weapon_class)
@@ -269,6 +351,12 @@ class MapCollisionWorld:
             self.wall_min_z = empty_f1
             self.wall_max_z = empty_f1
             self.wall_grid = empty_grid
+            self.tri_a = empty_f3
+            self.tri_e1 = empty_f3
+            self.tri_e2 = empty_f3
+            self.tri_min_z = empty_f1
+            self.tri_max_z = empty_f1
+            self.tri_grid = empty_grid
             return
 
         v0 = verts[tris[:, 0]]
@@ -280,6 +368,16 @@ class MapCollisionWorld:
         v0, v1, v2, raw_n, n_len = v0[valid], v1[valid], v2[valid], raw_n[valid], n_len[valid]
         normals = raw_n / n_len[:, None]
         nz = normals[:, 2]
+
+        # Full solid-mesh index for 3D line-of-sight bullet occlusion (`has_line_of_sight`).
+        all_min_xy = np.minimum(np.minimum(v0[:, :2], v1[:, :2]), v2[:, :2]).astype(np.float32)
+        all_max_xy = np.maximum(np.maximum(v0[:, :2], v1[:, :2]), v2[:, :2]).astype(np.float32)
+        self.tri_a = np.ascontiguousarray(v0, dtype=np.float32)
+        self.tri_e1 = np.ascontiguousarray(v1 - v0, dtype=np.float32)
+        self.tri_e2 = np.ascontiguousarray(v2 - v0, dtype=np.float32)
+        self.tri_min_z = np.minimum(np.minimum(v0[:, 2], v1[:, 2]), v2[:, 2]).astype(np.float32)
+        self.tri_max_z = np.maximum(np.maximum(v0[:, 2], v1[:, 2]), v2[:, 2]).astype(np.float32)
+        self.tri_grid = _SpatialGrid2D.build(all_min_xy, all_max_xy, cell_size=cell_size, pad=6.0)
 
         # 1. Walkable floors (upward normal >= 0.7).
         f_mask = nz >= CS2_WALKABLE_MIN_NZ
@@ -587,6 +685,75 @@ class MapCollisionWorld:
 
         return cur_x, cur_y, cur_vx, cur_vy, hit_any
 
+    def has_line_of_sight(self, p0: Sequence[float] | np.ndarray, p1: Sequence[float] | np.ndarray) -> bool:
+        """Return `True` iff no solid map triangle blocks the 3D segment `(p0, p1)`."""
+        if self.tri_grid.indices.size == 0:
+            return True
+        o = np.asarray(p0, dtype=np.float32).reshape(3)
+        dst = np.asarray(p1, dtype=np.float32).reshape(3)
+        d = dst - o
+        dist = float(np.linalg.norm(d))
+        if dist <= 1.0:
+            return True
+
+        # Collect candidate triangles from every 2D grid cell visited along `(o[:2], dst[:2])`.
+        cs = self.tri_grid.cell_size
+        ox_g, oy_g = self.tri_grid.origin_x, self.tri_grid.origin_y
+        nx, ny = self.tri_grid.nx, self.tri_grid.ny
+        offsets = self.tri_grid.offsets
+        indices = self.tri_grid.indices
+
+        dist_xy = float(math.hypot(float(d[0]), float(d[1])))
+        n_samples = max(2, int(math.ceil(dist_xy / (0.4 * cs))) + 1)
+        ts = np.linspace(0.0, 1.0, n_samples, dtype=np.float32)
+        xs = float(o[0]) + float(d[0]) * ts
+        ys = float(o[1]) + float(d[1]) * ts
+        gxs = np.floor((xs - ox_g) / cs).astype(np.int32)
+        gys = np.floor((ys - oy_g) / cs).astype(np.int32)
+        in_grid = (gxs >= 0) & (gxs < nx) & (gys >= 0) & (gys < ny)
+        if not np.any(in_grid):
+            return True
+        cids = np.unique(gys[in_grid] * nx + gxs[in_grid])
+        parts = [indices[offsets[int(c)] : offsets[int(c) + 1]] for c in cids if offsets[int(c) + 1] > offsets[int(c)]]
+        if not parts:
+            return True
+        cand = np.unique(np.concatenate(parts))
+
+        z_lo = min(float(o[2]), float(dst[2])) - 0.5
+        z_hi = max(float(o[2]), float(dst[2])) + 0.5
+        z_ok = (self.tri_max_z[cand] >= z_lo) & (self.tri_min_z[cand] <= z_hi)
+        if not np.any(z_ok):
+            return True
+        cand = cand[z_ok]
+
+        # Vectorized Moller-Trumbore ray-triangle intersection over `t in (eps, 1 - eps)`.
+        a = self.tri_a[cand]
+        e1 = self.tri_e1[cand]
+        e2 = self.tri_e2[cand]
+        h = np.cross(d[None, :], e2)
+        det = np.einsum("ij,ij->i", e1, h)
+        valid = np.abs(det) > 1e-6
+        if not np.any(valid):
+            return True
+        a, e1, e2, h, det = a[valid], e1[valid], e2[valid], h[valid], det[valid]
+        inv_det = 1.0 / det
+        s = o[None, :] - a
+        u = inv_det * np.einsum("ij,ij->i", s, h)
+        u_ok = (u >= -1e-4) & (u <= 1.0001)
+        if not np.any(u_ok):
+            return True
+        e1, e2, s, u, inv_det = e1[u_ok], e2[u_ok], s[u_ok], u[u_ok], inv_det[u_ok]
+        q = np.cross(s, e1)
+        v = inv_det * np.einsum("j,ij->i", d, q)
+        v_ok = (v >= -1e-4) & (u + v <= 1.0002)
+        if not np.any(v_ok):
+            return True
+        e2, q, inv_det = e2[v_ok], q[v_ok], inv_det[v_ok]
+        t_hit = inv_det * np.einsum("ij,ij->i", e2, q)
+        eps_t = min(0.02, 2.0 / dist)
+        blocked = np.any((t_hit > eps_t) & (t_hit < 1.0 - eps_t))
+        return not bool(blocked)
+
 
 class MapColliderCache:
     """Thread-safe cache of `MapCollisionWorld` instances backed by a `MapAssetStore`."""
@@ -649,6 +816,8 @@ class CS2PhysicsStepper:
         self.jump_held = np.zeros(n, dtype=bool)
         self.stamina = np.ones(n, dtype=np.float32)
         self.floor_anchor_z = np.zeros(n, dtype=np.float32)
+        self.fire_cooldown = np.zeros(n, dtype=np.float32)
+        self.recoil_index = np.zeros(n, dtype=np.float32)
 
     def reset(
         self,
@@ -706,6 +875,8 @@ class CS2PhysicsStepper:
         self.jump_held = np.zeros(n, dtype=bool)
         self.stamina = np.ones(n, dtype=np.float32)
         self.floor_anchor_z = self.positions[:, 2].copy()
+        self.fire_cooldown = np.zeros(n, dtype=np.float32)
+        self.recoil_index = np.zeros(n, dtype=np.float32)
 
         if grounded is not None:
             self.grounded = np.asarray(grounded, dtype=bool).reshape(n).copy()
@@ -1075,6 +1246,210 @@ class CS2PhysicsStepper:
         self.velocities[~new_alive, :2] = 0.0
         return new_alive, new_hp
 
+    def acquire_visible_target(
+        self,
+        shooter: int,
+        is_ct: np.ndarray,
+        *,
+        max_fov_yaw_deg: float = 45.0,
+        max_fov_pitch_deg: float = 30.0,
+        max_dist: float = 3200.0,
+    ) -> tuple[int, float, float, float] | None:
+        """Find the closest-to-crosshair enemy in front FOV with clear 3D `AWMH` line of sight.
+
+        Returns `(target_slot, dyaw_deg, dpitch_deg, dist)` in CS2 sign convention (`+dyaw` left,
+        `+dpitch` down), or `None` if no alive enemy is visible.
+        """
+        if not bool(self.alive[shooter]):
+            return None
+        eyes = self.eye_positions()
+        eye_s = eyes[shooter]
+        shooter_ct = bool(is_ct[shooter])
+        cur_yaw = float(self.yaw[shooter])
+        cur_pitch = float(self.pitch[shooter])
+
+        best: tuple[float, int, float, float, float] | None = None
+        for tgt in range(self.num_players):
+            if tgt == shooter or not bool(self.alive[tgt]) or bool(is_ct[tgt]) == shooter_ct:
+                continue
+            f_tgt = self.positions[tgt]
+            dk = float(self.duck_amount[tgt])
+            head_pt = np.array([f_tgt[0], f_tgt[1], f_tgt[2] + 61.0 - 17.0 * dk], dtype=np.float32)
+            chest_pt = np.array([f_tgt[0], f_tgt[1], f_tgt[2] + 46.0 - 12.0 * dk], dtype=np.float32)
+
+            rel_c = chest_pt - eye_s
+            dist = float(np.linalg.norm(rel_c))
+            if dist < 8.0 or dist > max_dist:
+                continue
+
+            aim_pt: np.ndarray | None = None
+            # Prefer upper-chest/head with verified 3D LOS so headglitches work and walls block!
+            for pt in (chest_pt, head_pt):
+                if self.collider is None or self.collider.has_line_of_sight(eye_s, pt):
+                    aim_pt = pt
+                    break
+            if aim_pt is None:
+                continue
+
+            rel = aim_pt - eye_s
+            d_xy = max(float(math.hypot(float(rel[0]), float(rel[1]))), 1e-4)
+            target_yaw = math.degrees(math.atan2(float(rel[1]), float(rel[0])))
+            target_pitch = math.degrees(math.atan2(-float(rel[2]), d_xy))
+            dyaw = ((target_yaw - cur_yaw + 180.0) % 360.0) - 180.0
+            dpitch = target_pitch - cur_pitch
+            if abs(dyaw) > max_fov_yaw_deg or abs(dpitch) > max_fov_pitch_deg:
+                continue
+
+            ang_err = math.hypot(dyaw, dpitch)
+            if best is None or ang_err < best[0]:
+                best = (ang_err, tgt, dyaw, dpitch, dist)
+
+        if best is None:
+            return None
+        return best[1], best[2], best[3], best[4]
+
+    def resolve_weapon_shot(
+        self,
+        shooter: int,
+        is_ct: np.ndarray,
+        hp: np.ndarray,
+        *,
+        fire_pressed: bool,
+        step_dt: float | None = None,
+    ) -> list[CS2CombatHit]:
+        """Advance weapon cooldown and resolve 3D hitscan/melee damage against alive enemies."""
+        dt = (1.0 / float(self.step_hz)) if step_dt is None else float(step_dt)
+        self.fire_cooldown[shooter] = max(0.0, float(self.fire_cooldown[shooter]) - dt)
+        if not bool(self.alive[shooter]) or not fire_pressed:
+            self.recoil_index[shooter] = max(0.0, float(self.recoil_index[shooter]) - 4.0 * dt)
+            return []
+
+        if float(self.fire_cooldown[shooter]) > 1e-4:
+            return []
+
+        wid = int(self.weapon_ids[shooter])
+        wstats = cs2_weapon_stats(wid)
+        if not wstats.can_shoot:
+            return []
+
+        # Automatic weapons (~600-666 RPM) fire 1-2 rounds per 125ms step; bolt/pistols obey cooldown.
+        rec_prev = float(self.recoil_index[shooter])
+        if wstats.cooldown_sec < dt:
+            n_rounds = 2 if (int(round(rec_prev * 2.0)) % 2 == 1) else 1
+            self.fire_cooldown[shooter] = 0.0
+        else:
+            n_rounds = 1
+            self.fire_cooldown[shooter] = max(0.0, wstats.cooldown_sec - dt)
+
+        eyes = self.eye_positions()
+        eye_s = eyes[shooter].astype(np.float64)
+        shooter_ct = bool(is_ct[shooter])
+        in_air = not bool(self.grounded[shooter])
+        unscoped_sniper = wstats.is_sniper and not bool(self.scoped[shooter])
+
+        hits: list[CS2CombatHit] = []
+        for r_i in range(n_rounds):
+            if not bool(self.alive[shooter]):
+                break
+            rec = float(self.recoil_index[shooter])
+            self.recoil_index[shooter] = min(8.0, rec + 1.0)
+            # Mild vertical recoil kick on sustained spray (negative pitch = kick upward in CS2).
+            recoil_pitch = -min(1.6, 0.25 * rec) if not wstats.is_sniper else 0.0
+            pitch_rad = math.radians(float(np.clip(float(self.pitch[shooter]) + recoil_pitch, -89.0, 89.0)))
+            yaw_rad = math.radians(float(self.yaw[shooter]))
+            ray_d = np.array(
+                [
+                    math.cos(pitch_rad) * math.cos(yaw_rad),
+                    math.cos(pitch_rad) * math.sin(yaw_rad),
+                    -math.sin(pitch_rad),
+                ],
+                dtype=np.float64,
+            )
+
+            # Hitbox radii (Source units) with movement/noscope spread penalty.
+            acc_scale = 0.35 if in_air else (0.30 if unscoped_sniper else 1.0)
+            best_u = float(wstats.max_range)
+            best_tgt: int | None = None
+            best_hs = False
+            best_pt: np.ndarray | None = None
+
+            for tgt in range(self.num_players):
+                if tgt == shooter or not bool(self.alive[tgt]) or bool(is_ct[tgt]) == shooter_ct:
+                    continue
+                f_tgt = self.positions[tgt].astype(np.float64)
+                dk = float(self.duck_amount[tgt])
+                head_c = f_tgt + np.array([0.0, 0.0, 61.0 - 17.0 * dk])
+                rel_h = head_c - eye_s
+                u_h = float(np.dot(rel_h, ray_d))
+                if 1.0 < u_h <= best_u:
+                    # 1.2 deg discretization grace capped at +12u so 65-bin policy headshots land cleanly.
+                    grace_h = min(12.0, u_h * math.tan(math.radians(1.2))) * acc_scale
+                    r_head = 8.0 * acc_scale + grace_h
+                    perp_h = float(np.linalg.norm(rel_h - u_h * ray_d))
+                    if perp_h <= r_head:
+                        if self.collider is None or self.collider.has_line_of_sight(eye_s, head_c):
+                            best_u = u_h
+                            best_tgt = tgt
+                            best_hs = True
+                            best_pt = head_c
+                            continue
+
+                # Torso capsule segment `[z + 18, z + 51 - 14 * dk]`.
+                seg_a = f_tgt + np.array([0.0, 0.0, 18.0])
+                seg_b = f_tgt + np.array([0.0, 0.0, 51.0 - 14.0 * dk])
+                mid_c = 0.5 * (seg_a + seg_b)
+                u_m = float(np.dot(mid_c - eye_s, ray_d))
+                if not (1.0 < u_m <= best_u):
+                    continue
+                # Closest point between ray `eye_s + u * ray_d` and vertical segment `[seg_a, seg_b]`.
+                # Along `u_m`, clamp Z of ray point onto `[seg_a[2], seg_b[2]]` and refine `u`.
+                ray_pt = eye_s + u_m * ray_d
+                clamped_z = float(np.clip(ray_pt[2], seg_a[2], seg_b[2]))
+                body_pt = np.array([f_tgt[0], f_tgt[1], clamped_z], dtype=np.float64)
+                u_b = float(np.dot(body_pt - eye_s, ray_d))
+                if not (1.0 < u_b <= best_u):
+                    continue
+                grace_b = min(22.0, u_b * math.tan(math.radians(2.0))) * acc_scale
+                r_body = (24.0 if wstats.is_melee else 16.5 * acc_scale + grace_b)
+                perp_b = float(np.linalg.norm((body_pt - eye_s) - u_b * ray_d))
+                if perp_b <= r_body:
+                    if self.collider is None or self.collider.has_line_of_sight(eye_s, body_pt):
+                        best_u = u_b
+                        best_tgt = tgt
+                        best_hs = False
+                        best_pt = body_pt
+
+            if best_tgt is None or best_pt is None:
+                continue
+
+            base_dmg = wstats.head_dmg if best_hs else wstats.body_dmg
+            # Gentle distance drop-off (~2% per 500u for rifles/pistols; snipers hold lethality).
+            falloff = 0.99 ** (best_u / 500.0) if wstats.is_sniper else 0.96 ** (best_u / 500.0)
+            dmg = max(1, int(round(base_dmg * falloff)))
+            prev_v_hp = float(hp[best_tgt])
+            new_v_hp = max(0.0, prev_v_hp - float(dmg))
+            hp[best_tgt] = new_v_hp
+            killed = new_v_hp <= 0.0
+            if killed:
+                hp[best_tgt] = 0.0
+                self.alive[best_tgt] = False
+                self.velocities[best_tgt, :2] = 0.0
+            hits.append(
+                CS2CombatHit(
+                    attacker_id=int(shooter),
+                    victim_id=int(best_tgt),
+                    weapon_id=wid,
+                    weapon_name=wstats.name,
+                    dmg_health=dmg,
+                    headshot=best_hs,
+                    killed=killed,
+                )
+            )
+            if r_i == 0 and killed:
+                break
+
+        return hits
+
 
 def sync_engine_slot_kinematics(
     engine: Any,
@@ -1428,12 +1803,16 @@ __all__ = [
     "CS2_SUBSTEP_HZ",
     "CS2_WALKABLE_MIN_NZ",
     "CS2_WEAPON_MAX_SPEED",
+    "CS2_WEAPON_STATS",
+    "CS2CombatHit",
     "CS2PhysicsEngineWrapper",
     "CS2PhysicsStepper",
+    "CS2WeaponStats",
     "GLOBAL_COLLIDER_CACHE",
     "MapColliderCache",
     "MapCollisionWorld",
     "cs2_max_speed",
+    "cs2_weapon_stats",
     "sync_engine_slot_kinematics",
     "weapon_class_to_weapon_id",
 ]

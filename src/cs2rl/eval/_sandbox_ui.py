@@ -2221,7 +2221,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       if (!p.alive) continue;
       const [rx, ry] = worldToRadar(p.x, p.y, bounds, w, h);
       const isFocus = p.id === focusId;
-      const age = Sandbox.state.layers.shots && !dreamOnly ? shotAge(rep, step, p.id) : -1;
+      const age = Sandbox.state.layers.shots ? shotAge(rep, step, p.id) : -1;
       const radius = isFocus ? 10 : 8;
       const offLevel = levelOffset(p.z);
       if (offLevel !== 0) {
@@ -3076,6 +3076,17 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
   const SHOT_FADE_STEPS = 3;
   const TRACER_UNITS = 600;
   function shotAge(rep, step, pid) {
+    const br = Sandbox.state.branch;
+    if (br && Sandbox.state.branchMode === "dream" && step >= br.start_step) {
+      const shotKs = br.shots && br.shots[String(pid)];
+      if (!Array.isArray(shotKs) || !shotKs.length) return -1;
+      const stride = br.replay_step_stride || 2;
+      for (let age = 0; age < SHOT_FADE_STEPS && step - age >= br.start_step; age++) {
+        const k = Math.floor((step - age - br.start_step) / stride);
+        if (shotKs.includes(k)) return age;
+      }
+      return -1;
+    }
     for (let age = 0; age < SHOT_FADE_STEPS && step - age >= 0; age++) {
       const p = rep.frames[step - age].players.find((x) => x.id === pid);
       if (p && p.shot) return age;
@@ -3118,11 +3129,26 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     ctx.fill();
   }
 
+  function activeEvents(rep) {
+    const base = rep.events || [];
+    const br = Sandbox.state.branch;
+    if (!br || Sandbox.state.branchMode !== "dream") return base;
+    const stride = br.replay_step_stride || 2;
+    const hz = br.step_hz || 8;
+    const t0 = rep.frames[br.start_step] ? rep.frames[br.start_step].time_sec : 0;
+    const dreamEvs = (br.events || []).map((ev) => ({
+      ...ev,
+      step: ev.step !== undefined ? ev.step : Math.min(rep.n_steps - 1, br.start_step + (ev.k || 0) * stride),
+      time_sec: ev.time_sec !== undefined ? ev.time_sec : Number((t0 + (ev.k || 0) / hz).toFixed(2)),
+    }));
+    return [...base.filter((ev) => ev.step < br.start_step), ...dreamEvs];
+  }
+
   function renderEventListAndMarkers() {
     const rep = Sandbox.state.replay;
     if (!rep) return;
     const n = Math.max(1, rep.n_steps - 1);
-    const events = rep.events || [];
+    const events = activeEvents(rep);
 
     // Marker track
     els.markerTrack.innerHTML = events.map((ev) => {
@@ -3647,6 +3673,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     const btn = ev.target.closest("[data-bmode]");
     if (!btn) return;
     Sandbox.state.branchMode = btn.dataset.bmode;
+    renderEventListAndMarkers();
     renderAll();
   });
   els.branchExit.addEventListener("click", clearBranch);

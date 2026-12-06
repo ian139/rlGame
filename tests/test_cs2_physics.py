@@ -669,3 +669,149 @@ def test_wall_corner_steering_turns_blocked_bot_into_open_corridor(tmp_path: Pat
     assert abs(float(stepper.yaw[0])) >= 40.0
 
 
+def test_3d_line_of_sight_blocks_walls_and_resolves_headshot_and_awp_kills(
+    tmp_path: Path,
+) -> None:
+    assets = _build_test_arena_assets(tmp_path / "maps")
+    from cs2rl.env.physics import GLOBAL_COLLIDER_CACHE
+
+    col = GLOBAL_COLLIDER_CACHE.get(assets, "de_dust2")
+    assert col is not None
+
+    # Open lane has clear LOS; solid wall at x=800 (z in [0, 180], y in [-400, 400]) blocks LOS!
+    assert col.has_line_of_sight((-200.0, -900.0, 64.0), (200.0, -900.0, 64.0)) is True
+    assert col.has_line_of_sight((700.0, 0.0, 64.0), (900.0, 0.0, 64.0)) is False
+    # 56u Xbox crate at x=500 (y in [-450, -250]): blocks torso (z=38) while exposing head (z=62)!
+    assert col.has_line_of_sight((420.0, -350.0, 64.0), (540.0, -350.0, 38.0)) is False
+    assert col.has_line_of_sight((420.0, -350.0, 64.0), (540.0, -350.0, 62.0)) is True
+
+    stepper = CS2PhysicsStepper(num_players=10, step_hz=8, collider=col)
+    pos = np.zeros((10, 3), dtype=np.float32)
+    pos[0] = (0.0, -900.0, 0.0)      # CT with scoped AWP (wid=9)
+    pos[5] = (300.0, -900.0, 0.0)    # T target 1 in open view
+    pos[6] = (450.0, -900.0, 0.0)    # T target 2 behind target 1
+    pos[1] = (700.0, 0.0, 0.0)       # CT with AK-47 (wid=7) facing x=800 wall
+    pos[7] = (900.0, 0.0, 0.0)       # T behind solid x=800 wall -> must NOT take damage!
+    pos[2] = (0.0, -1050.0, 0.0)     # CT with AK-47 (wid=7) aiming at T target 8 head
+    pos[8] = (250.0, -1050.0, 0.0)   # T target 8 in open view
+    yaw = np.zeros(10, dtype=np.float32)
+    pitch = np.zeros(10, dtype=np.float32)
+    # Eye is z=64, standing head center is z=61 -> slight downward pitch ~0.68 deg hits head!
+    pitch[0] = 3.0   # Aims slightly down into torso of pos[5]
+    pitch[2] = 0.65  # Aims straight at head of pos[8]
+    scoped = np.zeros(10, dtype=bool)
+    scoped[0] = True
+    wids = np.array([9, 7, 7, 7, 7, 7, 7, 7, 7, 7], dtype=np.int64)
+    is_ct = np.array([True] * 5 + [False] * 5, dtype=bool)
+    hp = np.full(10, 100.0, dtype=np.float32)
+    stepper.reset(positions=pos, alive=np.ones(10, dtype=bool), pitch=pitch, yaw=yaw, scoped=scoped, weapon_ids=wids)
+
+    # 1. Scoped AWP body shot kills T #5 in one shot (115 dmg) and enters 1.25s bolt cooldown.
+    hits0 = stepper.resolve_weapon_shot(0, is_ct, hp, fire_pressed=True)
+    assert len(hits0) == 1
+    assert hits0[0].victim_id == 5 and hits0[0].killed is True and hits0[0].weapon_name == "AWP"
+    assert bool(stepper.alive[5]) is False and hp[5] == 0.0
+    # Next 8 Hz step (0.125s later), AWP is still cycling bolt -> cannot kill T #6 yet!
+    hits0_cd = stepper.resolve_weapon_shot(0, is_ct, hp, fire_pressed=True)
+    assert hits0_cd == []
+    assert bool(stepper.alive[6]) is True
+
+    # 2. AK-47 blocked by solid x=800 wall deals zero hits/damage to T #7!
+    hits1 = stepper.resolve_weapon_shot(1, is_ct, hp, fire_pressed=True)
+    assert hits1 == []
+    assert hp[7] == 100.0 and bool(stepper.alive[7]) is True
+
+    # 3. AK-47 headshot kills T #8 in a single shot!
+    hits2 = stepper.resolve_weapon_shot(2, is_ct, hp, fire_pressed=True)
+    assert any(h.victim_id == 8 and h.headshot and h.killed for h in hits2)
+    assert bool(stepper.alive[8]) is False and hp[8] == 0.0
+
+
+def test_dream_rollout_counterfactual_combat_and_butterfly_effect(tmp_path: Path) -> None:
+    from test_sandbox_stage15 import _write_synthetic_cached_match
+
+    from cs2rl.models.policy import VisualActionPolicy, VisualActionPolicyConfig
+
+    _write_synthetic_cached_match(tmp_path / "cs2")
+    store = SandboxDataStore(cache_dir=tmp_path / "cs2", release="1k", tick_stride=4)
+    ctx = store.load_round_context("m_synth_01", 0)
+
+    # Case A: Branching on uninvolved player #1 preserves #0 killing #5 at tick 1032,
+    # while uninvolved players keep exact 100 HP (zero neural HP bleed).
+    res_a = DreamedRolloutProvider(backend="mock").branch(
+        ctx,
+        BranchRequest(
+            match_id="m_synth_01",
+            round_idx=0,
+            step=2,
+            player_id=1,
+            controller="noop",
+            horizon_steps=8,
+        ),
+    )
+    assert res_a["status"] == "ready", res_a["message"]
+    kills_a = [e for e in res_a["events"] if e["type"] == "kill"]
+    assert any(
+        e.get("attacker_id") == 0 and e.get("player_id") == 5 and e.get("weapon_name") == "M4A4"
+        for e in kills_a
+    )
+    p1_end = next(p for p in res_a["frames"][-1]["players"] if p["player_id"] == 1)
+    p5_end = next(p for p in res_a["frames"][-1]["players"] if p["player_id"] == 5)
+    assert p1_end["hp"] == 100 and p1_end["alive"] is True
+    assert p5_end["hp"] == 0 and p5_end["alive"] is False
+
+    # Case B (Butterfly effect): Controlled T player #6 stands right in front of CT #0 and
+    # eliminates #0 on step k=1 BEFORE tick 1032 -> dead #0 can no longer kill #5 at tick 1032!
+    torch.manual_seed(0)
+    policy = VisualActionPolicy(
+        VisualActionPolicyConfig(
+            backbone="dinov2_s",
+            pretrained=False,
+            img_height=56,
+            img_width=112,
+            spatial_pool_h=4,
+            spatial_pool_w=8,
+            d_model=32,
+            n_layers=1,
+            n_heads=4,
+            mlp_ratio=2.0,
+            dropout=0.0,
+            use_aux_heads=False,
+        )
+    ).eval()
+
+    # Aim T #6 at CT #0 in the round data so #6 sees #0 in front FOV on step k=1 and fires AK-47!
+    ctx2 = store.load_round_context("m_synth_01", 0)
+    er2 = ctx2.raw_round
+    # Put T #6 (t slot 1) facing +Y toward CT #0 at (-400, 200) from (-400, 0) with AK-47 (wid=7)
+    from cs2rl.data.parquet_trajectory import _P_IDX
+
+    s_t6 = int(er2.player_slot[0, 6])
+    er2.t_features_norm[:, s_t6, _P_IDX["pos_x"]] = -396.0
+    er2.t_features_norm[:, s_t6, _P_IDX["pos_y"]] = 50.0
+    er2.yaw[:, 6] = 90.0
+    er2.pitch[:, 6] = 0.65
+    er2.active_weapon_id[:, 6] = 9  # Scoped AWP one-shot kill on CT #0!
+    er2.t_features_norm[:, s_t6, _P_IDX["is_scoped"]] = 1.0
+
+    res_b = DreamedRolloutProvider(backend="mock", policy=policy).branch(
+        ctx2,
+        BranchRequest(
+            match_id="m_synth_01",
+            round_idx=0,
+            step=1,
+            player_id=6,
+            controller="stage2_bot",
+            horizon_steps=8,
+        ),
+    )
+    assert res_b["status"] == "ready", res_b["message"]
+    kills_b = [e for e in res_b["events"] if e["type"] == "kill"]
+    # Controlled player #6 killed CT #0!
+    assert any(e.get("attacker_id") == 6 and e.get("player_id") == 0 for e in kills_b)
+    # Because CT #0 died before tick 1032, T #5 SURVIVES the round!
+    p5_b = next(p for p in res_b["frames"][-1]["players"] if p["player_id"] == 5)
+    assert p5_b["alive"] is True and p5_b["hp"] == 100
+
+
+

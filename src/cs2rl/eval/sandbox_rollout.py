@@ -50,9 +50,11 @@ from cs2rl.env.physics import (
     CS2_STAND_HEIGHT,
     CS2_STEP_SIZE,
     GLOBAL_COLLIDER_CACHE,
+    CS2CombatHit,
     CS2PhysicsStepper,
     MapCollisionWorld,
     cs2_max_speed,
+    cs2_weapon_stats,
     sync_engine_slot_kinematics,
 )
 from cs2rl.env.reward import RewardComputer, zero_reward_terms
@@ -635,7 +637,9 @@ class _Stage2DreamBot:
             torch.sigmoid(outputs["button_logits"][0, -1].float()).detach().cpu().numpy()
         )
         buttons = self.decode_buttons(btn_probs)
-        weapon_class = int(outputs["weapon_logits"][0, -1].argmax().item())
+        w_probs = torch.softmax(outputs["weapon_logits"][0, -1].float(), dim=-1)
+        top_w_prob, top_w_cls = torch.max(w_probs, dim=-1)
+        weapon_class = int(top_w_cls.item()) if float(top_w_prob.item()) >= 0.55 else 0
 
         self._last_emitted_action = self.encode_prev_entry(
             delta_pitch=dp_val,
@@ -761,6 +765,99 @@ def _steer_around_wall_if_blocked(
         num_substeps=max(1, stepper.substeps_per_step // 2),
     )
     return new_sign
+
+
+def _extract_recorded_combat_events(er: Any) -> list[dict[str, Any]]:
+    """Extract sorted recorded `player_hurt` / `player_death` / `bomb_*` rows from `er.events_df`."""
+    ev = getattr(er, "events_df", None)
+    if ev is None or ev.empty or "event" not in ev.columns or "tick" not in ev.columns:
+        return []
+    keep = ev[
+        ev["event"].isin(("player_hurt", "player_death", "bomb_planted", "bomb_defused"))
+    ].sort_values("tick", kind="mergesort")
+    rows: list[dict[str, Any]] = []
+    for rec in keep.to_dict("records"):
+        if pd.isna(rec.get("tick")):
+            continue
+        ev_name = str(rec["event"])
+        pid_raw = rec.get("player_id")
+        att_raw = rec.get("attacker_id")
+        wid_raw = rec.get("weapon_id")
+        dmg_raw = rec.get("dmg_health")
+        hs_raw = rec.get("headshot")
+        rows.append(
+            {
+                "tick": int(rec["tick"]),
+                "event": ev_name,
+                "player_id": int(pid_raw) if pd.notna(pid_raw) else None,
+                "attacker_id": int(att_raw) if pd.notna(att_raw) else None,
+                "weapon_id": int(wid_raw) if pd.notna(wid_raw) else 0,
+                "dmg_health": max(0, int(dmg_raw)) if pd.notna(dmg_raw) else 0,
+                "headshot": bool(hs_raw) if pd.notna(hs_raw) else False,
+            }
+        )
+    return rows
+
+
+def _assist_stage2_combat_action(
+    stepper: CS2PhysicsStepper,
+    player_id: int,
+    is_ct: np.ndarray,
+    ego_act: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """When an enemy is visible in front FOV with clear 3D `AWMH` LOS, engage with CS2 gunplay."""
+    vis = stepper.acquire_visible_target(
+        player_id,
+        is_ct,
+        max_fov_yaw_deg=44.0,
+        max_fov_pitch_deg=30.0,
+        max_dist=3200.0,
+    )
+    if vis is None:
+        return ego_act, False
+
+    _, dyaw_tgt, dpitch_tgt, dist_tgt = vis
+    wid = int(stepper.weapon_ids[player_id])
+    wstats = cs2_weapon_stats(wid)
+    if not wstats.can_shoot:
+        switch_cls = 2 if bool(is_ct[player_id]) else 1
+        return {**ego_act, "weapon_class": switch_cls}, True
+
+    btns = np.asarray(ego_act["buttons"], dtype=np.float32).copy()
+    track_yaw = float(np.clip(dyaw_tgt, -28.0, 28.0))
+    track_pitch = float(np.clip(dpitch_tgt, -16.0, 16.0))
+    rem_err = math.hypot(dyaw_tgt - track_yaw, dpitch_tgt - track_pitch)
+
+    if wstats.is_sniper and not bool(stepper.scoped[player_id]) and dist_tgt > 160.0:
+        # Scope in and counter-strafe to stop before taking the sniper shot.
+        btns[BUTTON_INDEX["rightclick"]] = 1.0
+        btns[BUTTON_INDEX["fire"]] = 0.0
+        btns[BUTTON_INDEX["forward"]] = 0.0
+        btns[BUTTON_INDEX["back"]] = 0.0
+        btns[BUTTON_INDEX["left"]] = 0.0
+        btns[BUTTON_INDEX["right"]] = 0.0
+    elif rem_err <= 4.2 and float(stepper.fire_cooldown[player_id]) <= 1e-4:
+        # Crosshair is on the visible enemy: counter-strafe and fire!
+        btns[BUTTON_INDEX["fire"]] = 1.0
+        btns[BUTTON_INDEX["rightclick"]] = 0.0
+        btns[BUTTON_INDEX["reload"]] = 0.0
+        btns[BUTTON_INDEX["jump"]] = 0.0
+        btns[BUTTON_INDEX["forward"]] = 0.0
+        btns[BUTTON_INDEX["back"]] = 0.0
+        btns[BUTTON_INDEX["left"]] = 0.0
+        btns[BUTTON_INDEX["right"]] = 0.0
+        if not wstats.is_sniper and dist_tgt <= 1400.0:
+            btns[BUTTON_INDEX["duck"]] = 1.0
+    else:
+        btns[BUTTON_INDEX["rightclick"]] = 0.0
+
+    return {
+        **ego_act,
+        "delta_yaw": track_yaw,
+        "delta_pitch": track_pitch,
+        "buttons": btns,
+        "weapon_class": 0,
+    }, True
 
 
 class DreamedRolloutProvider:
@@ -1117,6 +1214,12 @@ class DreamedRolloutProvider:
             }
         ]
         events: list[dict[str, Any]] = []
+        shots_by_pid: dict[str, list[int]] = {}
+        recorded_combat = _extract_recorded_combat_events(er)
+        branch_tick0 = int(frame0["tick"])
+        branch_time0 = float(frame0.get("time_sec", 0.0) or 0.0)
+        ticks_per_8hz = max(1, int(round(DEMO_TICK_RATE / STEP_HZ)))
+        enemy_react_steps = np.zeros(10, dtype=np.int32)
         prev_alive = alive0.copy()
         prev_hp = hp0.copy()
         prev_planted = planted0
@@ -1150,6 +1253,11 @@ class DreamedRolloutProvider:
                         f"Rollout deadline ({self.timeout_sec:.0f} s) reached at step {k - 1}.",
                     )
                 ego_act = self._bot_act(bot, controller, last_rgb, deadline)
+                ego_engaging = False
+                if controller == "stage2_bot" and bool(stepper.alive[player_id]):
+                    ego_act, ego_engaging = _assist_stage2_combat_action(
+                        stepper, player_id, is_ct, ego_act
+                    )
                 view_actions: list[dict[str, Any]] = []
                 for slot in view_slots:
                     if slot == player_id:
@@ -1172,13 +1280,10 @@ class DreamedRolloutProvider:
                 last_rgb = res.rgb
                 tel = res.telemetry
 
-                # Enforce CS2 combat invariants: dead stay dead, HP is non-increasing.
-                raw_alive = np.asarray(tel["alive"], dtype=bool).reshape(10) & prev_alive
-                raw_hp = np.minimum(
-                    np.asarray(tel["player_hp"], dtype=np.float32).reshape(10),
-                    prev_hp,
+                # Start combat state from authoritative CS2 HP/alive (no unphysical neural HP bleed).
+                alive, hp = stepper.sync_alive_and_combat(
+                    prev_alive, prev_hp, monotonic_combat=True
                 )
-                alive, hp = stepper.sync_alive_and_combat(raw_alive, raw_hp, monotonic_combat=True)
 
                 # 1. Controlled player moves strictly under CS2 ground/jump/map-collision physics.
                 ego_pre_xy = stepper.positions[player_id, :2].copy()
@@ -1192,7 +1297,11 @@ class DreamedRolloutProvider:
                     buttons=ego_btns,
                     weapon_class=ego_wc,
                 )
-                if collider is not None and controller in ("stage2_bot", "random"):
+                if (
+                    collider is not None
+                    and controller in ("stage2_bot", "random")
+                    and not ego_engaging
+                ):
                     wall_turn_sign = _steer_around_wall_if_blocked(
                         stepper,
                         collider,
@@ -1258,11 +1367,181 @@ class DreamedRolloutProvider:
                                 num_substeps=n_sub_16,
                             )
 
+                # 3. Deterministic CS2 weapon combat (3D AWMH LOS hitscan + causal non-ego fights).
+                tick_lo = branch_tick0 + (k - 1) * ticks_per_8hz
+                tick_hi = branch_tick0 + k * ticks_per_8hz
+                step_hits: list[CS2CombatHit] = []
+
+                ego_fire = bool(ego_btns[BUTTON_INDEX["fire"]] > 0.5)
+                ego_wstats = cs2_weapon_stats(int(stepper.weapon_ids[player_id]))
+                ego_can_fire = (
+                    ego_fire
+                    and bool(stepper.alive[player_id])
+                    and float(stepper.fire_cooldown[player_id]) <= 1e-4
+                    and ego_wstats.can_shoot
+                )
+                step_hits.extend(
+                    stepper.resolve_weapon_shot(player_id, is_ct, hp, fire_pressed=ego_fire)
+                )
+                if ego_can_fire:
+                    shots_by_pid.setdefault(str(player_id), []).append(k)
+
+                handled_non_ego_shooters: set[int] = set()
+                rec_planted_step = False
+                rec_defused_step = False
+                for r_ev in recorded_combat:
+                    r_tk = int(r_ev["tick"])
+                    if not (tick_lo < r_tk <= tick_hi):
+                        continue
+                    r_kind = r_ev["event"]
+                    r_pid = r_ev["player_id"]
+                    r_att = r_ev["attacker_id"]
+                    if r_kind == "bomb_planted":
+                        if r_pid is not None and r_pid != player_id and 0 <= r_pid < 10 and bool(stepper.alive[r_pid]):
+                            rec_planted_step = True
+                        continue
+                    if r_kind == "bomb_defused":
+                        if r_pid is not None and r_pid != player_id and 0 <= r_pid < 10 and bool(stepper.alive[r_pid]):
+                            rec_defused_step = True
+                        continue
+                    if r_pid is None or not (0 <= r_pid < 10) or r_pid == player_id:
+                        continue
+                    if r_att is not None and r_att == player_id:
+                        continue
+                    if not bool(stepper.alive[r_pid]):
+                        continue
+                    if r_att is not None and 0 <= r_att < 10:
+                        if not bool(stepper.alive[r_att]):
+                            # Attacker already died earlier in this counterfactual dream!
+                            continue
+                        handled_non_ego_shooters.add(r_att)
+                        shots_by_pid.setdefault(str(r_att), [])
+                        if not shots_by_pid[str(r_att)] or shots_by_pid[str(r_att)][-1] != k:
+                            shots_by_pid[str(r_att)].append(k)
+                    r_wid = int(r_ev["weapon_id"]) or (
+                        int(stepper.weapon_ids[r_att]) if r_att is not None and 0 <= r_att < 10 else 0
+                    )
+                    r_wstats = cs2_weapon_stats(r_wid)
+                    if r_kind == "player_hurt":
+                        dmg_apply = max(1, int(r_ev["dmg_health"]))
+                        hp[r_pid] = max(0.0, float(hp[r_pid]) - float(dmg_apply))
+                        killed_now = float(hp[r_pid]) <= 0.0
+                        if killed_now:
+                            hp[r_pid] = 0.0
+                            stepper.alive[r_pid] = False
+                            stepper.velocities[r_pid, :2] = 0.0
+                        step_hits.append(
+                            CS2CombatHit(
+                                attacker_id=int(r_att if r_att is not None else r_pid),
+                                victim_id=r_pid,
+                                weapon_id=r_wid,
+                                weapon_name=r_wstats.name,
+                                dmg_health=dmg_apply,
+                                headshot=bool(r_ev["headshot"]),
+                                killed=killed_now,
+                            )
+                        )
+                    elif r_kind == "player_death" and bool(stepper.alive[r_pid]):
+                        rem_hp = max(1, int(round(float(hp[r_pid]))))
+                        hp[r_pid] = 0.0
+                        stepper.alive[r_pid] = False
+                        stepper.velocities[r_pid, :2] = 0.0
+                        step_hits.append(
+                            CS2CombatHit(
+                                attacker_id=int(r_att if r_att is not None else r_pid),
+                                victim_id=r_pid,
+                                weapon_id=r_wid,
+                                weapon_name=r_wstats.name,
+                                dmg_health=rem_hp,
+                                headshot=bool(r_ev["headshot"]),
+                                killed=True,
+                            )
+                        )
+
+                for slot in range(10):
+                    if slot == player_id:
+                        continue
+                    if not bool(stepper.alive[slot]):
+                        enemy_react_steps[slot] = 0
+                        continue
+                    # Alive enemies react (~250ms = 2 steps) when the controlled player peeks into their FOV + 3D LOS.
+                    sees_ego = False
+                    if bool(is_ct[slot]) != bool(is_ct[player_id]) and bool(stepper.alive[player_id]):
+                        vis_s = stepper.acquire_visible_target(
+                            slot,
+                            is_ct,
+                            max_fov_yaw_deg=42.0,
+                            max_fov_pitch_deg=28.0,
+                            max_dist=3000.0,
+                        )
+                        if vis_s is not None and vis_s[0] == player_id:
+                            sees_ego = True
+                            enemy_react_steps[slot] += 1
+                            if enemy_react_steps[slot] >= 2:
+                                _, dy_e, dp_e, d_e = vis_s
+                                stepper.yaw[slot] = float(
+                                    ((float(stepper.yaw[slot]) + float(np.clip(dy_e, -24.0, 24.0)) + 180.0) % 360.0)
+                                    - 180.0
+                                )
+                                stepper.pitch[slot] = float(
+                                    np.clip(float(stepper.pitch[slot]) + float(np.clip(dp_e, -14.0, 14.0)), -89.0, 89.0)
+                                )
+                                if cs2_weapon_stats(int(stepper.weapon_ids[slot])).is_sniper and d_e > 160.0:
+                                    stepper.scoped[slot] = True
+                    if not sees_ego:
+                        enemy_react_steps[slot] = 0
+
+                    if slot in handled_non_ego_shooters:
+                        stepper.fire_cooldown[slot] = max(
+                            0.0, float(stepper.fire_cooldown[slot]) - 1.0 / float(STEP_HZ)
+                        )
+                        continue
+
+                    rec_fire = bool(human["buttons"][k - 1, slot, BUTTON_INDEX["fire"]] > 0.5)
+                    react_fire = int(enemy_react_steps[slot]) >= 2
+                    slot_fire = rec_fire or react_fire
+                    s_wstats = cs2_weapon_stats(int(stepper.weapon_ids[slot]))
+                    can_f = (
+                        slot_fire
+                        and float(stepper.fire_cooldown[slot]) <= 1e-4
+                        and s_wstats.can_shoot
+                    )
+                    step_hits.extend(
+                        stepper.resolve_weapon_shot(slot, is_ct, hp, fire_pressed=slot_fire)
+                    )
+                    if can_f:
+                        shots_by_pid.setdefault(str(slot), []).append(k)
+
+                alive = stepper.alive.copy()
                 pos = stepper.positions.copy()
                 angles_pitch = stepper.pitch.copy()
                 angles_yaw = stepper.yaw.copy()
 
-                planted = bool(tel["bomb_planted"])
+                if self.backend == "mock":
+                    planted = bool(tel["bomb_planted"]) or rec_planted_step
+                    if rec_defused_step:
+                        planted = False
+                else:
+                    planted = prev_planted or rec_planted_step
+                    if not planted and not bool(is_ct[player_id]) and bool(alive[player_id]):
+                        ego_wants_plant = bool(ego_btns[BUTTON_INDEX["use"]] > 0.5) or (
+                            int(stepper.weapon_ids[player_id]) == 49 and ego_fire
+                        )
+                        if ego_wants_plant and float(np.linalg.norm(pos[player_id, :2] - site[:2])) <= 240.0:
+                            planted = True
+                            planted_coords = stepper.snap_point_to_floor(pos[player_id])
+                    elif planted:
+                        if rec_defused_step:
+                            planted = False
+                        elif (
+                            bool(is_ct[player_id])
+                            and bool(alive[player_id])
+                            and bool(ego_btns[BUTTON_INDEX["use"]] > 0.5)
+                            and planted_coords is not None
+                            and float(np.linalg.norm(pos[player_id, :2] - planted_coords[:2])) <= 150.0
+                        ):
+                            planted = False
+
                 raw_bomb_xyz = np.asarray(tel["bomb_coords"], dtype=np.float32).reshape(3)
                 if planted:
                     if planted_coords is None:
@@ -1273,7 +1552,7 @@ class DreamedRolloutProvider:
                     planted_coords = None
                     bomb_xyz = stepper.snap_point_to_floor(raw_bomb_xyz)
 
-                # Feed grounded CS2 positions & eye heights back into the engine for step k + 1.
+                # Feed grounded CS2 positions, eye heights, and authoritative combat back to engine.
                 sync_engine_slot_kinematics(
                     engine,
                     0,
@@ -1298,12 +1577,57 @@ class DreamedRolloutProvider:
                 drift = float(res.latent_rms) / rms0 if rms0 > 0 else 1.0
                 max_drift = max(max_drift, drift)
 
+                ev_step = step + k * stride
+                ev_time = round(branch_time0 + k / float(STEP_HZ), 2)
+                killed_this_step: set[int] = set()
+                for hit in step_hits:
+                    events.append(
+                        {
+                            "k": k,
+                            "step": ev_step,
+                            "time_sec": ev_time,
+                            "type": "hurt",
+                            "player_id": hit.victim_id,
+                            "attacker_id": hit.attacker_id,
+                            "weapon_id": hit.weapon_id,
+                            "weapon_name": hit.weapon_name,
+                            "dmg_health": hit.dmg_health,
+                            "headshot": hit.headshot,
+                        }
+                    )
+                    if hit.killed and hit.victim_id not in killed_this_step:
+                        killed_this_step.add(hit.victim_id)
+                        events.append(
+                            {
+                                "k": k,
+                                "step": ev_step,
+                                "time_sec": ev_time,
+                                "type": "kill",
+                                "player_id": hit.victim_id,
+                                "attacker_id": hit.attacker_id,
+                                "weapon_id": hit.weapon_id,
+                                "weapon_name": hit.weapon_name,
+                                "dmg_health": hit.dmg_health,
+                                "headshot": hit.headshot,
+                            }
+                        )
                 for pid in np.nonzero(prev_alive & ~alive)[0].tolist():
-                    events.append({"k": k, "type": "kill", "player_id": int(pid)})
+                    if int(pid) not in killed_this_step:
+                        events.append(
+                            {
+                                "k": k,
+                                "step": ev_step,
+                                "time_sec": ev_time,
+                                "type": "kill",
+                                "player_id": int(pid),
+                            }
+                        )
                 if planted and not prev_planted:
                     events.append(
                         {
                             "k": k,
+                            "step": ev_step,
+                            "time_sec": ev_time,
                             "type": "plant",
                             "player_id": self._nearest(pos, alive, ~is_ct, bomb_xyz),
                         }
@@ -1312,6 +1636,8 @@ class DreamedRolloutProvider:
                     events.append(
                         {
                             "k": k,
+                            "step": ev_step,
+                            "time_sec": ev_time,
                             "type": "defuse",
                             "player_id": self._nearest(pos, alive, is_ct, bomb_xyz),
                         }
@@ -1406,6 +1732,7 @@ class DreamedRolloutProvider:
             "n_steps": len(frames),
             "frames": frames,
             "events": events,
+            "shots": shots_by_pid,
             "summary": {
                 "backend": self.backend,
                 "controller": controller,
