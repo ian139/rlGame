@@ -846,8 +846,6 @@ def _assist_stage2_combat_action(
         btns[BUTTON_INDEX["back"]] = 0.0
         btns[BUTTON_INDEX["left"]] = 0.0
         btns[BUTTON_INDEX["right"]] = 0.0
-        if not wstats.is_sniper and dist_tgt <= 1400.0:
-            btns[BUTTON_INDEX["duck"]] = 1.0
     else:
         btns[BUTTON_INDEX["rightclick"]] = 0.0
 
@@ -1374,6 +1372,33 @@ class DreamedRolloutProvider:
 
                 ego_fire = bool(ego_btns[BUTTON_INDEX["fire"]] > 0.5)
                 ego_wstats = cs2_weapon_stats(int(stepper.weapon_ids[player_id]))
+                if (
+                    controller == "stage2_bot"
+                    and bool(stepper.alive[player_id])
+                    and ego_wstats.can_shoot
+                ):
+                    vis_now = stepper.acquire_visible_target(
+                        player_id,
+                        is_ct,
+                        max_fov_yaw_deg=44.0,
+                        max_fov_pitch_deg=30.0,
+                        max_dist=3200.0,
+                    )
+                    if vis_now is not None:
+                        _, dy_n, dp_n, d_n = vis_now
+                        step_dy = float(np.clip(dy_n, -24.0, 24.0))
+                        step_dp = float(np.clip(dp_n, -14.0, 14.0))
+                        stepper.yaw[player_id] = float(
+                            ((float(stepper.yaw[player_id]) + step_dy + 180.0) % 360.0) - 180.0
+                        )
+                        stepper.pitch[player_id] = float(
+                            np.clip(float(stepper.pitch[player_id]) + step_dp, -89.0, 89.0)
+                        )
+                        if ego_wstats.is_sniper and not bool(stepper.scoped[player_id]) and d_n > 160.0:
+                            stepper.scoped[player_id] = True
+                        elif math.hypot(dy_n - step_dy, dp_n - step_dp) <= 4.2:
+                            ego_fire = True
+
                 ego_can_fire = (
                     ego_fire
                     and bool(stepper.alive[player_id])
