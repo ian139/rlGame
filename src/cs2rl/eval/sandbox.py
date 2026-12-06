@@ -1365,6 +1365,7 @@ def build_replay_payload(round_ctx: SandboxRoundContext) -> dict[str, Any]:
 def _build_dreamed_rollout_provider(
     cfg: SandboxConfig,
     policy_overlay: Stage2PolicyOverlayProvider | None,
+    map_assets: MapAssetStore | None = None,
 ) -> DreamedRolloutProvider:
     """Stage 3c provider: `factdit` when a world checkpoint is given, else the mock engine."""
     # Lazy: `cs2rl.env` imports this module (replay export), so a top-level import would cycle.
@@ -1379,6 +1380,7 @@ def _build_dreamed_rollout_provider(
         "latents_dir": cfg.world_latents_dir,
         "allow_unsafe_pickle": cfg.world_allow_unsafe_pickle,
         "timeout_sec": cfg.rollout_timeout_sec,
+        "map_assets": map_assets,
     }
     if backend == "mock":
         return DreamedRolloutProvider(backend="mock", **shared)
@@ -1467,15 +1469,18 @@ class SandboxService:
                     policy_p,
                 )
 
-        if cfg.rollout_enabled:
-            registry.register_rollout(_build_dreamed_rollout_provider(cfg, policy_overlay))
-
         map_assets = MapAssetStore.discover(cfg.map_assets_dir)
         if not map_assets.available:
             logger.warning(
                 "No map assets found; radar underlay and 3D view are disabled. "
                 "Run `uvx awpy get` or pass --map-assets-dir."
             )
+
+        if cfg.rollout_enabled:
+            registry.register_rollout(
+                _build_dreamed_rollout_provider(cfg, policy_overlay, map_assets=map_assets)
+            )
+
         return cls(
             store,
             registry,

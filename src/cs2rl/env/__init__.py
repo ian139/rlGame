@@ -54,6 +54,12 @@ from cs2rl.env.leaderboard import (
     run_dual_score_benchmark,
     write_leaderboard_reports,
 )
+from cs2rl.env.physics import (
+    CS2PhysicsEngineWrapper,
+    CS2PhysicsStepper,
+    MapCollisionWorld,
+    cs2_max_speed,
+)
 from cs2rl.env.replay_export import (
     DreamedEpisodeRecorder,
     RecordedStep,
@@ -126,6 +132,10 @@ __all__ = [
     "CachedFactDiTWrapper",
     "MockWorldEngine",
     "FactDiTWorldEngine",
+    "CS2PhysicsEngineWrapper",
+    "CS2PhysicsStepper",
+    "MapCollisionWorld",
+    "cs2_max_speed",
     "resolve_context_view_order_and_slots",
     "resolve_player_team_mask",
     "REWARD_TERM_NAMES",

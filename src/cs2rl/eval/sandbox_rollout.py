@@ -1,15 +1,19 @@
 """Stage 3c "Take Over / Branch Here" rollout provider for the sandbox.
 
 `DreamedRolloutProvider` branches a cached replay round at any 16 Hz replay step: one chosen
-player is driven by a controller (`stage2_bot` / `random` / `noop`) while the other nine replay
-their recorded human actions open-loop (16 Hz -> 8 Hz: mouse deltas summed over the two replay
-steps, buttons OR-ed, noop after the round ends). A world engine dreams the continuation at 8 Hz:
+player is driven by a controller (`stage2_bot` / `random` / `noop`) while the other nine follow
+realistic Counter-Strike human movements constrained by 64 Hz Source 2 kinematics and map collision
+(`CS2PhysicsStepper` + `MapCollisionWorld`). A world engine dreams the continuation at 8 Hz:
 
-- `mock`: `MockWorldEngine` (deterministic CPU kinematics, synthetic latents/RGB), seeded from the
-  replay frame at the branch step (positions, hp, alive, teams, yaw/pitch, bomb).
+- `mock`: `MockWorldEngine` (deterministic CPU kinematics & combat, synthetic latents/RGB), seeded
+  from the replay frame at the branch step (positions, hp, alive, teams, yaw/pitch, bomb).
 - `factdit`: `FactDiTWorldEngine` with a loaded `FactDiTWorldModel`; its latent context comes only
   from locally packed Stage 3 latent shards (`scripts/pack_latents.py` output). Rounds without a
   covering shard window return `status: "unavailable"`.
+
+All ten players strictly obey Counter-Strike ground, jump, crouch, weapon-speed, gravity, and map
+floor/wall/ceiling rules (`cs2rl.env.physics`), preventing mid-air flying or unconstrained
+world-model position drift while feeding grounded eye poses back into the engine's camera rays.
 
 Nothing here touches the network. One rollout runs at a time (a concurrent request returns
 `unavailable` immediately), every rollout has a wall-clock deadline, and GPU work is serialized
@@ -35,11 +39,18 @@ import numpy as np
 import pandas as pd
 import torch
 
-from cs2rl.data.schema import NUM_BUTTONS
+from cs2rl.data.parquet_trajectory import _P_IDX
+from cs2rl.data.schema import BUTTON_INDEX, DEMO_TICK_RATE, NUM_BUTTONS, pack_buttons
 from cs2rl.env.config import DreamedEnvConfig, EngineConfig, ObservationConfig, ScenarioConfig
 from cs2rl.env.dreamed_env import NoopBot, RandomBot, Stage2PolicyBot
 from cs2rl.env.engine import EngineStepResult, FactDiTWorldEngine, MockWorldEngine
+from cs2rl.env.physics import (
+    GLOBAL_COLLIDER_CACHE,
+    CS2PhysicsStepper,
+    sync_engine_slot_kinematics,
+)
 from cs2rl.env.reward import RewardComputer, zero_reward_terms
+from cs2rl.eval.map_assets import MapAssetStore
 from cs2rl.eval.offline_action import _extract_gt_player_actions_k10
 
 if TYPE_CHECKING:
@@ -211,11 +222,10 @@ def _slice_window_context(
 
 
 def _human_actions_8hz(
-    er: Any, start_step: int, n_engine_steps: int, stride: int
+    gt_16: Mapping[str, np.ndarray], start_step: int, n_engine_steps: int, stride: int
 ) -> dict[str, np.ndarray]:
     """Recorded `(n_engine_steps, 10, ...)` actions aggregated from 16 Hz replay steps; noop past the end."""
-    gt = _extract_gt_player_actions_k10(er)
-    k_len = int(gt["delta_pitch"].shape[0])
+    k_len = int(gt_16["delta_pitch"].shape[0])
     dp = np.zeros((n_engine_steps, 10), dtype=np.float32)
     dy = np.zeros((n_engine_steps, 10), dtype=np.float32)
     btn = np.zeros((n_engine_steps, 10, NUM_BUTTONS), dtype=np.float32)
@@ -225,11 +235,121 @@ def _human_actions_8hz(
         hi = min(lo + stride, k_len)
         if lo >= k_len:
             break
-        dp[k] = gt["delta_pitch"][lo:hi].sum(axis=0)
-        dy[k] = gt["delta_yaw"][lo:hi].sum(axis=0)
-        btn[k] = (gt["buttons"][lo:hi] > 0.5).any(axis=0).astype(np.float32)
-        wc[k] = gt["weapon_class"][lo]
+        dp[k] = gt_16["delta_pitch"][lo:hi].sum(axis=0)
+        dy[k] = gt_16["delta_yaw"][lo:hi].sum(axis=0)
+        btn[k] = (gt_16["buttons"][lo:hi] > 0.5).any(axis=0).astype(np.float32)
+        wc[k] = gt_16["weapon_class"][lo]
     return {"delta_pitch": dp, "delta_yaw": dy, "buttons": btn, "weapon_class": wc}
+
+
+def _extract_round_kinematics_k10(er: Any, sample_hz: float) -> dict[str, np.ndarray]:
+    """Extract per-step `(K, 10, ...)` physical CS2 states and action-mutation flags from `er`."""
+    k_len = int(len(er.ticks))
+    pos = np.zeros((k_len, 10, 3), dtype=np.float32)
+    vel = np.zeros((k_len, 10, 3), dtype=np.float32)
+    alive = np.zeros((k_len, 10), dtype=bool)
+    grounded = np.ones((k_len, 10), dtype=bool)
+    duck = np.zeros((k_len, 10), dtype=np.float32)
+    scoped = np.zeros((k_len, 10), dtype=bool)
+    weapon_id = np.asarray(er.active_weapon_id, dtype=np.int64).reshape(k_len, 10).copy()
+
+    i_px, i_py, i_pz = _P_IDX["pos_x"], _P_IDX["pos_y"], _P_IDX["pos_z"]
+    i_vx, i_vy, i_vz = _P_IDX["vel_x"], _P_IDX["vel_y"], _P_IDX["vel_z"]
+    i_gr = _P_IDX["grounded"]
+    i_dk = _P_IDX["duck_amount"]
+    i_sc = _P_IDX["is_scoped"]
+
+    ct_f = er.ct_features_norm
+    t_f = er.t_features_norm
+    for k in range(k_len):
+        for feats, mask_row, alive_row, pids_row in (
+            (ct_f[k], er.ct_mask[k], er.ct_alive[k], er.ct_player_ids[k]),
+            (t_f[k], er.t_mask[k], er.t_alive[k], er.t_player_ids[k]),
+        ):
+            for s in range(5):
+                if not bool(mask_row[s]):
+                    continue
+                pid = int(pids_row[s])
+                if not (0 <= pid < 10):
+                    continue
+                alive[k, pid] = bool(alive_row[s])
+                pos[k, pid, 0] = float(feats[s, i_px])
+                pos[k, pid, 1] = float(feats[s, i_py])
+                pos[k, pid, 2] = float(feats[s, i_pz])
+                vel[k, pid, 0] = float(feats[s, i_vx])
+                vel[k, pid, 1] = float(feats[s, i_vy])
+                vel[k, pid, 2] = float(feats[s, i_vz])
+                grounded[k, pid] = bool(feats[s, i_gr] > 0.5)
+                duck[k, pid] = float(np.clip(feats[s, i_dk], 0.0, 1.0))
+                scoped[k, pid] = bool(feats[s, i_sc] > 0.5)
+
+    # Detect whether a caller mutated `er.*_actions["buttons"]` in memory (e.g. unit test overrides).
+    buttons_mutated = np.zeros(10, dtype=bool)
+    if k_len > 0:
+        for act_dict, pids_arr, mask_arr in (
+            (er.ct_actions, er.ct_player_ids, er.ct_mask),
+            (er.t_actions, er.t_player_ids, er.t_mask),
+        ):
+            if "buttons" in act_dict and "buttons_mask" in act_dict:
+                repacked = pack_buttons(act_dict["buttons"])
+                stored = np.asarray(act_dict["buttons_mask"], dtype=np.uint16)
+                diff_slots = np.any(repacked != stored, axis=0)
+                for s in range(min(5, len(diff_slots))):
+                    if bool(diff_slots[s]) and bool(mask_arr[0, s]):
+                        pid = int(pids_arr[0, s])
+                        if 0 <= pid < 10:
+                            buttons_mutated[pid] = True
+
+    # Real Source 2 demos satisfy dx/dt ~= vel_xy; synthetic test fixtures with dummy vel_x do not.
+    kinematic_real = np.zeros(10, dtype=bool)
+    if k_len >= 2:
+        disp_v = (pos[1:, :, :2] - pos[:-1, :, :2]) * float(sample_hz)
+        avg_v = 0.5 * (vel[1:, :, :2] + vel[:-1, :, :2])
+        err_v = np.linalg.norm(disp_v - avg_v, axis=-1)
+        both_alive = alive[1:] & alive[:-1]
+        for pid in range(10):
+            valid_e = err_v[both_alive[:, pid], pid]
+            if valid_e.size > 0 and float(np.median(valid_e)) < 35.0:
+                kinematic_real[pid] = True
+
+    return {
+        "pos": pos,
+        "vel": vel,
+        "alive": alive,
+        "grounded": grounded,
+        "duck": duck,
+        "scoped": scoped,
+        "weapon_id": weapon_id,
+        "buttons_mutated": buttons_mutated,
+        "kinematic_real": kinematic_real,
+    }
+
+
+def _wrap_mps_decode_telemetry(model: Any) -> None:
+    """Move small telemetry tensors to CPU before `decode_telemetry` on MPS to avoid float64 cast errors."""
+    if getattr(model, "_mps_safe_decode_wrapped", False):
+        return
+    orig_decode = model.decode_telemetry
+
+    def _safe_decode(
+        telemetry_pred: dict[str, torch.Tensor],
+        *,
+        anchor_view_matrix: torch.Tensor | None = None,
+        anchor_valid: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        cpu_pred = {
+            k: (v.detach().cpu() if torch.is_tensor(v) else v) for k, v in telemetry_pred.items()
+        }
+        cpu_avm = (
+            anchor_view_matrix.detach().cpu()
+            if torch.is_tensor(anchor_view_matrix)
+            else anchor_view_matrix
+        )
+        cpu_av = anchor_valid.detach().cpu() if torch.is_tensor(anchor_valid) else anchor_valid
+        return orig_decode(cpu_pred, anchor_view_matrix=cpu_avm, anchor_valid=cpu_av)
+
+    model.decode_telemetry = _safe_decode
+    model._mps_safe_decode_wrapped = True
 
 
 def _round_opt(val: Any, digits: int) -> float | None:
@@ -238,7 +358,7 @@ def _round_opt(val: Any, digits: int) -> float | None:
 
 
 class DreamedRolloutProvider:
-    """`RolloutProvider` that dreams a branched continuation with a world engine (Stage 3c)."""
+    """`RolloutProvider` that dreams a branched continuation with CS2 ground/jump physics (Stage 3c)."""
 
     provider_id: str = "dreamed_rollout"
     label: str = "Dreamed rollout (Stage 3c)"
@@ -258,6 +378,7 @@ class DreamedRolloutProvider:
         timeout_sec: float = 120.0,
         world_identity: str = "",
         allow_unsafe_pickle: bool = False,
+        map_assets: MapAssetStore | None = None,
     ) -> None:
         backend = str(backend).strip().lower()
         if backend not in ("mock", "factdit"):
@@ -270,10 +391,13 @@ class DreamedRolloutProvider:
         self.world_model = world_model
         self.vae = vae
         self.world_device = torch.device(world_device)
+        if self.world_model is not None and self.world_device.type == "mps":
+            _wrap_mps_decode_telemetry(self.world_model)
         self.latents = LocalLatentContextIndex(latents_dir, allow_unsafe_pickle=allow_unsafe_pickle)
         self.context_frames = max(1, int(context_frames))
         self.timeout_sec = float(timeout_sec)
         self.world_identity = str(world_identity)
+        self.map_assets = map_assets
         self._busy = threading.Lock()
 
     @classmethod
@@ -423,7 +547,10 @@ class DreamedRolloutProvider:
         t_start = time.monotonic()
         deadline = t_start + self.timeout_sec
         er = round_ctx.raw_round
-        stride = max(1, int(round(float(replay["sample_hz"]) / STEP_HZ)))
+        sample_hz = float(replay["sample_hz"]) or float(
+            DEMO_TICK_RATE // max(1, round_ctx.tick_stride)
+        )
+        stride = max(1, int(round(sample_hz / STEP_HZ)))
         frame0 = replay["frames"][step]
         players0 = sorted(
             frame0["players"], key=lambda p: (0 if p["team"] == "CT" else 1, p["slot"])
@@ -449,7 +576,37 @@ class DreamedRolloutProvider:
         carrier_id = bomb0.get("carrier_id")
         site = self._plant_site(er, bomb0)
 
-        human = _human_actions_8hz(er, step, horizon, stride)
+        gt_16 = _extract_gt_player_actions_k10(er)
+        k_len = int(gt_16["delta_pitch"].shape[0])
+        human = _human_actions_8hz(gt_16, step, horizon, stride)
+        kin = _extract_round_kinematics_k10(er, sample_hz)
+
+        collider = GLOBAL_COLLIDER_CACHE.get(self.map_assets, round_ctx.map_name)
+        stepper = CS2PhysicsStepper(num_players=10, step_hz=STEP_HZ, collider=collider)
+        vel0 = np.zeros((10, 3), dtype=np.float32)
+        wids0 = np.zeros(10, dtype=np.int64)
+        for pid in range(10):
+            if bool(kin["kinematic_real"][pid]) and not bool(kin["buttons_mutated"][pid]):
+                vel0[pid] = kin["vel"][step, pid]
+            if (collider is not None or bool(kin["kinematic_real"][pid])) and not bool(
+                kin["buttons_mutated"][pid]
+            ):
+                wids0[pid] = int(kin["weapon_id"][step, pid])
+
+        stepper.reset(
+            positions=pos0,
+            alive=alive0,
+            pitch=pitch0,
+            yaw=yaw0,
+            velocities=vel0,
+            grounded=kin["grounded"][step],
+            duck_amount=kin["duck"][step],
+            scoped=kin["scoped"][step],
+            weapon_ids=wids0,
+            collider=collider,
+            snap_grounded_to_floor=False,
+        )
+
         try:
             engine, reset_res, observation = self._make_engine(
                 controller=controller,
@@ -489,6 +646,17 @@ class DreamedRolloutProvider:
                 "status": "unavailable",
                 "message": f"The local latent context has no POV for player {player_id}; cannot drive it.",
             }
+
+        sync_engine_slot_kinematics(
+            engine,
+            0,
+            stepper,
+            alive=alive0,
+            hp=hp0,
+            bomb_planted=planted0,
+            bomb_coords=site,
+        )
+
         bot = self._make_bot(controller, seed)
         obs0 = {"rgb": reset_res.rgb}
         bot.reset(obs0, {"seed": seed})
@@ -535,9 +703,13 @@ class DreamedRolloutProvider:
         ]
         events: list[dict[str, Any]] = []
         prev_alive = alive0.copy()
+        prev_hp = hp0.copy()
         prev_planted = planted0
-        angles_pitch = pitch0.copy()
-        angles_yaw = yaw0.copy()
+        planted_coords: np.ndarray | None = (
+            stepper.snap_point_to_floor(site) if planted0 else None
+        )
+        noop_btns = np.zeros(NUM_BUTTONS, dtype=np.float32)
+        n_sub_16 = max(1, stepper.substeps_per_step // stride)
         last_rgb = reset_res.rgb
         status, message = "ready", ""
         total_reward = 0.0
@@ -564,15 +736,6 @@ class DreamedRolloutProvider:
                                 "weapon_class": int(human["weapon_class"][k - 1, slot]),
                             }
                         )
-                # Players without an engine view integrate their own recorded/controlled aim.
-                for slot in range(10):
-                    if slot not in view_slots:
-                        angles_pitch[slot] = np.clip(
-                            angles_pitch[slot] + human["delta_pitch"][k - 1, slot], -89.0, 89.0
-                        )
-                        angles_yaw[slot] = (
-                            (angles_yaw[slot] + human["delta_yaw"][k - 1, slot] + 180.0) % 360.0
-                        ) - 180.0
 
                 res = self._engine_step(engine, view_actions, deadline)
                 if not res.is_finite:
@@ -581,20 +744,113 @@ class DreamedRolloutProvider:
                     )
                 last_rgb = res.rgb
                 tel = res.telemetry
-                alive = np.asarray(tel["alive"], dtype=bool).reshape(10)
-                pos = np.asarray(tel["player_positions"], dtype=np.float32).reshape(10, 3)
-                hp = np.asarray(tel["player_hp"], dtype=np.float32).reshape(10)
-                planted = bool(tel["bomb_planted"])
-                bomb_xyz = np.asarray(tel["bomb_coords"], dtype=np.float32).reshape(3)
-                e_pitch = np.asarray(
-                    res.extra.get("pitch", angles_pitch), dtype=np.float32
-                ).reshape(10)
-                e_yaw = np.asarray(res.extra.get("yaw", angles_yaw), dtype=np.float32).reshape(10)
-                for slot in view_slots:
-                    angles_pitch[slot] = e_pitch[slot]
-                    angles_yaw[slot] = e_yaw[slot]
 
-                reward, terms = rewarder.compute({**tel, "is_ct": is_ct}, step=k)
+                # Enforce CS2 combat invariants: dead stay dead, HP is non-increasing.
+                raw_alive = np.asarray(tel["alive"], dtype=bool).reshape(10) & prev_alive
+                raw_hp = np.minimum(
+                    np.asarray(tel["player_hp"], dtype=np.float32).reshape(10),
+                    prev_hp,
+                )
+                alive, hp = stepper.sync_alive_and_combat(raw_alive, raw_hp, monotonic_combat=True)
+
+                # 1. Controlled player moves strictly under CS2 ground/jump/map-collision physics.
+                stepper.step_player_substeps(
+                    player_id,
+                    delta_pitch=float(ego_act["delta_pitch"]),
+                    delta_yaw=float(ego_act["delta_yaw"]),
+                    buttons=np.asarray(ego_act["buttons"], dtype=np.float32),
+                    weapon_class=int(ego_act["weapon_class"]),
+                )
+
+                # 2. Other 9 players follow realistic CS2 human movement constrained by CS2 physics.
+                for sub_i in range(stride):
+                    s_idx = step + (k - 1) * stride + sub_i
+                    for slot in range(10):
+                        if slot == player_id:
+                            continue
+                        if s_idx < k_len:
+                            dp_s = float(gt_16["delta_pitch"][s_idx, slot])
+                            dy_s = float(gt_16["delta_yaw"][s_idx, slot])
+                            btn_s = gt_16["buttons"][s_idx, slot].copy()
+                            wc_s = int(gt_16["weapon_class"][s_idx, slot])
+                            use_guided = (
+                                not bool(kin["buttons_mutated"][slot])
+                                and bool(kin["kinematic_real"][slot])
+                                and (s_idx + 1 < k_len)
+                                and bool(kin["alive"][s_idx, slot])
+                                and bool(kin["alive"][s_idx + 1, slot])
+                            )
+                            guided_xy: np.ndarray | None = None
+                            wid_override: int | None = None
+                            if use_guided:
+                                guided_xy = (
+                                    kin["pos"][s_idx + 1, slot, :2] - stepper.positions[slot, :2]
+                                ) * sample_hz
+                                wid_override = int(kin["weapon_id"][s_idx + 1, slot])
+                                # Preserve sub-16Hz scrollwheel jumps and crouch-jumps from the demo.
+                                if (
+                                    not bool(kin["grounded"][s_idx + 1, slot])
+                                    and float(kin["vel"][s_idx + 1, slot, 2]) > 140.0
+                                    and bool(stepper.grounded[slot])
+                                ):
+                                    btn_s[BUTTON_INDEX["jump"]] = 1.0
+                                if float(kin["duck"][s_idx + 1, slot]) >= 0.4:
+                                    btn_s[BUTTON_INDEX["duck"]] = 1.0
+                            stepper.step_player_substeps(
+                                slot,
+                                delta_pitch=dp_s,
+                                delta_yaw=dy_s,
+                                buttons=btn_s,
+                                weapon_class=wc_s,
+                                weapon_id_override=wid_override,
+                                num_substeps=n_sub_16,
+                                guided_wish_xy=guided_xy,
+                            )
+                        else:
+                            stepper.step_player_substeps(
+                                slot,
+                                delta_pitch=0.0,
+                                delta_yaw=0.0,
+                                buttons=noop_btns,
+                                num_substeps=n_sub_16,
+                            )
+
+                pos = stepper.positions.copy()
+                angles_pitch = stepper.pitch.copy()
+                angles_yaw = stepper.yaw.copy()
+
+                planted = bool(tel["bomb_planted"])
+                raw_bomb_xyz = np.asarray(tel["bomb_coords"], dtype=np.float32).reshape(3)
+                if planted:
+                    if planted_coords is None:
+                        cand_site = raw_bomb_xyz if np.linalg.norm(raw_bomb_xyz[:2]) < 5.0e5 else site
+                        planted_coords = stepper.snap_point_to_floor(cand_site)
+                    bomb_xyz = planted_coords.copy()
+                else:
+                    planted_coords = None
+                    bomb_xyz = stepper.snap_point_to_floor(raw_bomb_xyz)
+
+                # Feed grounded CS2 positions & eye heights back into the engine for step k + 1.
+                sync_engine_slot_kinematics(
+                    engine,
+                    0,
+                    stepper,
+                    alive=alive,
+                    hp=hp,
+                    bomb_planted=planted,
+                    bomb_coords=bomb_xyz,
+                )
+
+                grounded_tel = {
+                    **tel,
+                    "alive": alive,
+                    "player_hp": hp,
+                    "player_positions": pos,
+                    "bomb_planted": planted,
+                    "bomb_coords": bomb_xyz,
+                    "is_ct": is_ct,
+                }
+                reward, terms = rewarder.compute(grounded_tel, step=k)
                 total_reward += reward
                 drift = float(res.latent_rms) / rms0 if rms0 > 0 else 1.0
                 max_drift = max(max_drift, drift)
@@ -617,7 +873,9 @@ class DreamedRolloutProvider:
                             "player_id": self._nearest(pos, alive, is_ct, bomb_xyz),
                         }
                     )
-                prev_alive, prev_planted = alive, planted
+                prev_alive = alive.copy()
+                prev_hp = hp.copy()
+                prev_planted = planted
 
                 if planted:
                     bomb = {
@@ -635,7 +893,19 @@ class DreamedRolloutProvider:
                         "z": _round_opt(cp[2], 1),
                     }
                 else:
-                    bomb = {"planted": False, "x": bomb0["x"], "y": bomb0["y"], "z": bomb0["z"]}
+                    dp_xyz = (
+                        stepper.snap_point_to_floor(
+                            np.array([bomb0["x"], bomb0["y"], bomb0["z"] or 0.0], dtype=np.float32)
+                        )
+                        if bomb0["x"] is not None and bomb0["y"] is not None
+                        else None
+                    )
+                    bomb = {
+                        "planted": False,
+                        "x": _round_opt(dp_xyz[0], 1) if dp_xyz is not None else bomb0["x"],
+                        "y": _round_opt(dp_xyz[1], 1) if dp_xyz is not None else bomb0["y"],
+                        "z": _round_opt(dp_xyz[2], 1) if dp_xyz is not None else bomb0["z"],
+                    }
 
                 frames.append(
                     {
@@ -684,7 +954,7 @@ class DreamedRolloutProvider:
         if status == "ready":
             message = (
                 f"Dreamed {len(frames) - 1} steps ({(len(frames) - 1) / STEP_HZ:.1f} s) with the {self.backend} engine; "
-                f"player {player_id} driven by {controller}, others replay recorded human actions."
+                f"player {player_id} driven by {controller}, others follow grounded CS2 human trajectories."
             )
         return {
             **base,
@@ -717,14 +987,15 @@ class DreamedRolloutProvider:
             plants = ev[ev["event"] == "bomb_planted"]
             if not plants.empty and {"event_x", "event_y"}.issubset(plants.columns):
                 row = plants.iloc[0]
-                bx, by = float(row["event_x"]), float(row["event_y"])
-                bz = (
-                    float(row["event_z"])
-                    if "event_z" in plants.columns and pd.notna(row["event_z"])
-                    else 0.0
-                )
-                if math.isfinite(bx) and math.isfinite(by):
-                    return np.array([bx, by, bz], dtype=np.float32)
+                if pd.notna(row["event_x"]) and pd.notna(row["event_y"]):
+                    bx, by = float(row["event_x"]), float(row["event_y"])
+                    bz = (
+                        float(row["event_z"])
+                        if "event_z" in plants.columns and pd.notna(row["event_z"])
+                        else 0.0
+                    )
+                    if math.isfinite(bx) and math.isfinite(by):
+                        return np.array([bx, by, bz], dtype=np.float32)
         return _FAR_SITE.copy()
 
     @staticmethod
