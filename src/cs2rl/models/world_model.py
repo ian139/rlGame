@@ -62,7 +62,7 @@ def select_anchor_view_matrices(
     calc_device = torch.device("cpu") if orig_device.type == "mps" else orig_device
     bsz, views, frames = view_matrix.shape[:3]
 
-    vm = view_matrix.detach().to(device=calc_device, dtype=torch.float64)
+    vm = view_matrix.detach().to(device=calc_device).to(dtype=torch.float64)
     if valid_frames is None:
         vf = torch.ones((bsz, views, frames), dtype=torch.bool, device=calc_device)
     else:
@@ -98,7 +98,7 @@ def select_anchor_view_matrices(
 
     out_dtype = torch.float32 if orig_device.type == "mps" else torch.float64
     return (
-        anchor_vm.to(device=orig_device, dtype=out_dtype),
+        anchor_vm.to(dtype=out_dtype).to(device=orig_device),
         anchor_valid.to(device=orig_device, dtype=torch.bool),
     )
 
@@ -116,15 +116,15 @@ def _apply_homogeneous_4x4(points: torch.Tensor, mat: torch.Tensor) -> torch.Ten
     calc_device = torch.device("cpu") if orig_device.type == "mps" else orig_device
 
     bsz = points.shape[0]
-    pts = points.to(device=calc_device, dtype=torch.float64).reshape(bsz, -1, 3)
-    m = mat.to(device=calc_device, dtype=torch.float64)
+    pts = points.to(device=calc_device).to(dtype=torch.float64).reshape(bsz, -1, 3)
+    m = mat.to(device=calc_device).to(dtype=torch.float64)
     ones = torch.ones((bsz, pts.shape[1], 1), device=calc_device, dtype=torch.float64)
     pts_h = torch.cat([pts, ones], dim=-1)
     out_h = torch.matmul(pts_h, m.transpose(-1, -2))
     w = out_h[..., 3:4]
     w = torch.where(w.abs() < 1e-12, torch.ones_like(w), w)
     out = out_h[..., :3] / w
-    return out.reshape(points.shape).to(device=orig_device, dtype=orig_dtype)
+    return out.reshape(points.shape).to(dtype=orig_dtype).to(device=orig_device)
 
 
 def world_to_anchor_positions(positions: torch.Tensor, anchor_vm: torch.Tensor) -> torch.Tensor:
@@ -147,7 +147,7 @@ def anchor_to_world_positions(rel_positions: torch.Tensor, anchor_vm: torch.Tens
     orig_device = rel_positions.device
     orig_dtype = rel_positions.dtype
     calc_device = torch.device("cpu") if orig_device.type == "mps" else orig_device
-    m = anchor_vm.detach().to(device=calc_device, dtype=torch.float64)
+    m = anchor_vm.detach().to(device=calc_device).to(dtype=torch.float64)
     eye4 = torch.eye(4, device=calc_device, dtype=torch.float64)
     finite = torch.isfinite(m).all(dim=(-2, -1))
     m_safe = torch.where(finite[:, None, None], m, eye4)
@@ -156,7 +156,7 @@ def anchor_to_world_positions(rel_positions: torch.Tensor, anchor_vm: torch.Tens
     inv_safe = torch.where(ok[:, None, None], inv_m, eye4)
 
     bsz = rel_positions.shape[0]
-    pts = rel_positions.to(device=calc_device, dtype=torch.float64).reshape(bsz, -1, 3)
+    pts = rel_positions.to(device=calc_device).to(dtype=torch.float64).reshape(bsz, -1, 3)
     ones = torch.ones((bsz, pts.shape[1], 1), device=calc_device, dtype=torch.float64)
     pts_h = torch.cat([pts, ones], dim=-1)
     out_h = torch.matmul(pts_h, inv_safe.transpose(-1, -2))
@@ -167,7 +167,7 @@ def anchor_to_world_positions(rel_positions: torch.Tensor, anchor_vm: torch.Tens
     while ok_b.ndim < out.ndim:
         ok_b = ok_b.unsqueeze(-1)
     out = torch.where(ok_b, out, torch.full_like(out, float("nan")))
-    return out.to(device=orig_device, dtype=orig_dtype)
+    return out.to(dtype=orig_dtype).to(device=orig_device)
 
 
 @dataclass(frozen=True)
