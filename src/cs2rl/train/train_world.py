@@ -19,6 +19,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader, Sampler
@@ -39,6 +41,39 @@ VALID_STAGES: tuple[str, ...] = (
     "stage3b_synced",
     "stage3b_unmatched",
 )
+
+
+class _LossForwardWrapper(torch.nn.Module):
+    """Wrap `FactDiTWorldModel.compute_loss` as `forward` so DDP syncs gradients."""
+
+    def __init__(self, model: torch.nn.Module) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, batch: dict[str, Any]) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        return self.model.compute_loss(batch)
+
+
+class _DistributedBatchSamplerWrapper(Sampler[list[int]]):
+    """Shard a batch sampler evenly across DDP ranks so all ranks execute equal steps."""
+
+    def __init__(self, base_sampler: Sampler[list[int]], *, rank: int, world_size: int) -> None:
+        self.base_sampler = base_sampler
+        self.rank = int(rank)
+        self.world_size = int(world_size)
+
+    def set_epoch(self, epoch: int) -> None:
+        if hasattr(self.base_sampler, "set_epoch"):
+            self.base_sampler.set_epoch(epoch)
+
+    def __len__(self) -> int:
+        return len(self.base_sampler) // self.world_size
+
+    def __iter__(self) -> Iterator[list[int]]:
+        batches = list(self.base_sampler)
+        usable = (len(batches) // self.world_size) * self.world_size
+        for batch in batches[self.rank : usable : self.world_size]:
+            yield batch
 
 
 def resolve_device(device_str: str = "cpu", *, allow_mps: bool = False) -> torch.device:
@@ -810,8 +845,15 @@ def train(
     mmap: bool = False,
     shard_cache_size: int | None = None,
     model_overrides: dict[str, Any] | None = None,
+    compile_model: bool = False,
 ) -> dict[str, Any]:
     """Train `FactDiTWorldModel` with `CheckpointManager`, `PreemptionHandler`, and AMP."""
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    is_ddp = world_size > 1
+    is_main = rank == 0
+
     runtime = resolve_stage_config(
         cfg,
         stage=stage,
@@ -840,9 +882,15 @@ def train(
         seed=seed,
     )
 
-    dev = resolve_device(device, allow_mps=allow_mps)
+    if is_ddp:
+        torch.cuda.set_device(local_rank)
+        dev = torch.device(f"cuda:{local_rank}")
+        if not dist.is_initialized():
+            dist.init_process_group(backend="nccl")
+    else:
+        dev = resolve_device(device, allow_mps=allow_mps)
     eff_precision, amp_dtype, use_scaler = resolve_precision(runtime["precision"], dev)
-    _seed_all(runtime["seed"], dev)
+    _seed_all(runtime["seed"] + rank, dev)
 
     eff_cfg = json.loads(json.dumps(cfg))
     if model_overrides:
@@ -873,6 +921,19 @@ def train(
         shard_cache_size=runtime["shard_cache_size"],
         seed=runtime["seed"],
     )
+    if is_ddp:
+        batch_sampler = _DistributedBatchSamplerWrapper(
+            batch_sampler, rank=rank, world_size=world_size
+        )
+        eff_nw = max(0, int(runtime["num_workers"]))
+        train_loader = DataLoader(
+            train_ds,
+            batch_sampler=batch_sampler,
+            num_workers=eff_nw,
+            pin_memory=pin_memory,
+            collate_fn=train_loader.collate_fn,
+            worker_init_fn=_worker_init_ignore_signals if eff_nw > 0 else None,
+        )
 
     val_loader: DataLoader | None = None
     if val_data_dir is not None:
@@ -925,9 +986,15 @@ def train(
         num_epochs = max(1, runtime["fallback_epochs"])
         total_steps = _compute_epoch_steps(num_epochs)
 
-    model = FactDiTWorldModel(model_cfg).to(dev)
+    raw_model = FactDiTWorldModel(model_cfg).to(dev)
+    model = raw_model
+    train_module: torch.nn.Module = _LossForwardWrapper(
+        torch.compile(raw_model) if (compile_model and dev.type == "cuda") else raw_model
+    )
+    if is_ddp:
+        train_module = DDP(train_module, device_ids=[local_rank], output_device=local_rank)
     optimizer = AdamW(
-        model.parameters(),
+        raw_model.parameters(),
         lr=runtime["lr"],
         weight_decay=runtime["weight_decay"],
     )
@@ -984,9 +1051,11 @@ def train(
             effective_metrics = None
         if effective_metrics and uncheckpointed_streamed_step == save_step:
             _drop_trailing_streamed_metric_step(run_path, save_step)
+        if not is_main:
+            return
         uncheckpointed_streamed_step = None
         ckpt_mgr.save(
-            model=model,
+            model=raw_model,
             optimizer=optimizer,
             global_step=save_step,
             epoch=save_epoch,
@@ -1159,7 +1228,7 @@ def train(
                         else contextlib.nullcontext()
                     )
                     with ctx:
-                        total_loss, loss_dict = model.compute_loss(batch)
+                        total_loss, loss_dict = train_module(batch)
 
                     if not torch.isfinite(total_loss):
                         raise FloatingPointError(
@@ -1240,9 +1309,9 @@ def train(
                         or bool(save_every and global_step % save_every == 0)
                     )
 
-                    if ran_val and val_loader is not None:
+                    if ran_val and val_loader is not None and is_main:
                         val_metrics = evaluate_validation(
-                            model,
+                            raw_model,
                             val_loader,
                             dev,
                             amp_dtype=amp_dtype,
@@ -1251,6 +1320,8 @@ def train(
                         step_metrics = {**step_metrics, **val_metrics}
                         last_metrics = step_metrics
                         has_unsaved_val_metrics = True
+                    if ran_val and is_ddp:
+                        dist.barrier()
 
                     if should_save and global_step < total_steps:
                         _save_with_dedup(
@@ -1261,7 +1332,8 @@ def train(
                             block_mirror=False,
                         )
                     elif (
-                        global_step < total_steps
+                        is_main
+                        and global_step < total_steps
                         and log_every_steps > 0
                         and (global_step % log_every_steps == 0)
                         and last_logged_step != global_step
@@ -1295,9 +1367,9 @@ def train(
             epoch += 1
 
         if not preempted and steps_this_run > 0:
-            if val_loader is not None and "val_loss" not in last_metrics:
+            if val_loader is not None and "val_loss" not in last_metrics and is_main:
                 val_metrics = evaluate_validation(
-                    model,
+                    raw_model,
                     val_loader,
                     dev,
                     amp_dtype=amp_dtype,
@@ -1305,6 +1377,8 @@ def train(
                 )
                 last_metrics = {**last_metrics, **val_metrics}
                 has_unsaved_val_metrics = True
+            if is_ddp:
+                dist.barrier()
             _save_with_dedup(
                 save_step=global_step,
                 save_epoch=last_epoch_completed,
@@ -1315,6 +1389,8 @@ def train(
 
         best_metric = ckpt_mgr.best_metric
 
+    if is_ddp and dist.is_initialized():
+        dist.destroy_process_group()
     clear_device_cache(dev)
     return {
         "stage": runtime["stage"],

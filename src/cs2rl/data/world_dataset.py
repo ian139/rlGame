@@ -547,8 +547,8 @@ def _query_covisible_ticks(
             source_expr = "read_parquet(?)"
             params.append(str(vis_source))
             has_match_col = False
-            row_count_row = con.execute(f"SELECT COUNT(*) FROM {source_expr}", [str(vis_source)]).fetchone()
-            if not row_count_row or int(row_count_row[0]) == 0:
+            row_count_rows = con.execute(f"SELECT COUNT(*) FROM {source_expr}", [str(vis_source)]).fetchall()
+            if not row_count_rows or int(row_count_rows[0][0]) == 0:
                 return pd.DataFrame(columns=empty_cols)
 
         if pov_slot_df is not None and not pov_slot_df.empty:

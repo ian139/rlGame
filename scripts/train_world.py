@@ -56,6 +56,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-unsafe-pickle", action="store_true")
     parser.add_argument("--mmap", action="store_true")
     parser.add_argument("--shard-cache-size", type=int, default=None)
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA.")
     return parser
 
 
@@ -103,6 +104,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         allow_unsafe_pickle=args.allow_unsafe_pickle,
         mmap=args.mmap,
         shard_cache_size=args.shard_cache_size,
+        compile_model=args.compile,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return summary

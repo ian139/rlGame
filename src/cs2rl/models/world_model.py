@@ -326,7 +326,21 @@ class _FactorizedAttention(nn.Module):
             k = _apply_rope(k, cos, sin)
 
         dp = sdpa_dropout(q.device, self.dropout if self.training else 0.0)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dp)
+        max_sdpa_batch = 32768
+        if b_eff > max_sdpa_batch:
+            chunks = []
+            mask_has_batch = attn_mask is not None and attn_mask.ndim >= 3 and attn_mask.shape[0] == b_eff
+            for start in range(0, b_eff, max_sdpa_batch):
+                end = min(start + max_sdpa_batch, b_eff)
+                m_slice = attn_mask[start:end] if mask_has_batch else attn_mask
+                chunks.append(
+                    F.scaled_dot_product_attention(
+                        q[start:end], k[start:end], v[start:end], attn_mask=m_slice, dropout_p=dp
+                    )
+                )
+            out = torch.cat(chunks, dim=0)
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dp)
         out = out.transpose(1, 2).reshape(b_eff, seq_len, dim)
         return self.proj(out)
 
