@@ -1591,15 +1591,26 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       btn.title = "The world engine is dreaming this branch";
       return;
     }
+    const fp = Sandbox.state.replay && Sandbox.state.replay.frames[Sandbox.state.step]
+      ? Sandbox.state.replay.frames[Sandbox.state.step].players.find((p) => p.id === pid)
+      : null;
     let why = null;
     if (!branchProvider) why = "No branching rollout provider is available";
     else if (!ctrls.length) why = "No controller can run right now";
     else if (!Sandbox.state.replay) why = "Load a round first";
     else if (pid === null || pid === undefined) why = "Select a player to take over (click one on the radar or roster)";
+    else if (fp && !fp.alive) why = `Player #${pid} is dead at this step (select an alive player or scrub earlier)`;
     btn.disabled = Boolean(why);
     btn.classList.toggle("primary", !why);
     btn.textContent = "Branch Here";
     btn.title = why || `Dream from step ${Sandbox.state.step} with #${pid} driven by ${controllerLabel(els.branchController.value)}`;
+  }
+
+  function dreamEndStep() {
+    const b = Sandbox.state.branch;
+    const rep = Sandbox.state.replay;
+    if (!b || !rep || Sandbox.state.branchMode !== "dream") return null;
+    return Math.min(rep.n_steps - 1, b.start_step + (b.frames.length - 1) * (b.replay_step_stride || 2));
   }
 
   function setBranch(data) {
@@ -1612,6 +1623,7 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
     Sandbox.state.branchMode = "dream";
     renderEventListAndMarkers();
     setStep(data.start_step);
+    setPlaying(true);
   }
 
   function clearBranch() {
@@ -3253,7 +3265,8 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
       if (accumSec >= stepDur) {
         const advance = Math.floor(accumSec / stepDur);
         accumSec -= advance * stepDur;
-        const maxStep = Sandbox.state.replay.n_steps - 1;
+        const dEnd = dreamEndStep();
+        const maxStep = dEnd !== null ? dEnd : Sandbox.state.replay.n_steps - 1;
         if (Sandbox.state.step + advance >= maxStep) {
           setStep(maxStep);
           setPlaying(false);
@@ -3411,7 +3424,10 @@ _SANDBOX_HTML = r"""<!DOCTYPE html>
   );
 
   els.playBtn.addEventListener("click", () => {
-    if (Sandbox.state.replay && Sandbox.state.step >= Sandbox.state.replay.n_steps - 1) {
+    const dEnd = dreamEndStep();
+    if (!Sandbox.state.playing && dEnd !== null && Sandbox.state.step >= dEnd) {
+      setStep(Sandbox.state.branch.start_step);
+    } else if (Sandbox.state.replay && Sandbox.state.step >= Sandbox.state.replay.n_steps - 1) {
       setStep(0);
     }
     setPlaying(!Sandbox.state.playing);

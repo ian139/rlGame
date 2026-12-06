@@ -29,7 +29,7 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,20 +38,27 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn.functional as F
 
 from cs2rl.data.parquet_trajectory import _P_IDX
 from cs2rl.data.schema import BUTTON_INDEX, DEMO_TICK_RATE, NUM_BUTTONS, pack_buttons
 from cs2rl.env.config import DreamedEnvConfig, EngineConfig, ObservationConfig, ScenarioConfig
-from cs2rl.env.dreamed_env import NoopBot, RandomBot, Stage2PolicyBot
+from cs2rl.env.dreamed_env import NoopBot, RandomBot
 from cs2rl.env.engine import EngineStepResult, FactDiTWorldEngine, MockWorldEngine
 from cs2rl.env.physics import (
+    CS2_DUCK_HEIGHT,
+    CS2_STAND_HEIGHT,
+    CS2_STEP_SIZE,
     GLOBAL_COLLIDER_CACHE,
     CS2PhysicsStepper,
+    MapCollisionWorld,
+    cs2_max_speed,
     sync_engine_slot_kinematics,
 )
 from cs2rl.env.reward import RewardComputer, zero_reward_terms
 from cs2rl.eval.map_assets import MapAssetStore
 from cs2rl.eval.offline_action import _extract_gt_player_actions_k10
+from cs2rl.models.action_space import ActionSpace
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -357,6 +364,405 @@ def _round_opt(val: Any, digits: int) -> float | None:
     return round(f, digits) if math.isfinite(f) else None
 
 
+def _sanitize_recorded_buttons(raw_buttons: np.ndarray, *, phase_idx: int = 0) -> np.ndarray:
+    """Resolve mutually-exclusive OR-aggregated 16 Hz CS2 buttons (`W+S` or `A+D`) cleanly."""
+    btns = (np.asarray(raw_buttons, dtype=np.float32).reshape(NUM_BUTTONS) > 0.5).astype(np.float32)
+    i_fwd, i_back = BUTTON_INDEX["forward"], BUTTON_INDEX["back"]
+    i_left, i_right = BUTTON_INDEX["left"], BUTTON_INDEX["right"]
+    if btns[i_fwd] > 0.5 and btns[i_back] > 0.5:
+        btns[i_back] = 0.0
+    if btns[i_left] > 0.5 and btns[i_right] > 0.5:
+        if (phase_idx // 2) % 2 == 0:
+            btns[i_right] = 0.0
+        else:
+            btns[i_left] = 0.0
+    return btns
+
+
+class _Stage2DreamBot:
+    """Active closed-loop CS2 dream controller wrapping `VisualActionPolicy`.
+
+    Fixes three failure points of naive `argmax` / independent-threshold decoding on dreamed RGB:
+    1. Computes continuous expected `(delta_pitch, delta_yaw)` (`softmax @ bin_centers`) so small
+       turns do not collapse onto modal `bin 32 == 0.0 deg`.
+    2. Decodes mutually-exclusive Counter-Strike directional buttons (`forward` vs `back`, `left` vs
+       `right`), converting dual `left + right` jiggle-peek probabilities (from 16 Hz OR-aggregated
+       labels) into real strafe bursts rather than `1 - 1 = 0` self-cancellation.
+    3. Warm-starts its 16-frame history buffer from pre-branch latent context and recorded human
+       actions, while keeping unengaged players moving rather than squatting motionless on blurry
+       VAE frames.
+    """
+
+    def __init__(
+        self,
+        policy: VisualActionPolicy,
+        *,
+        seed: int = 0,
+        context_len: int = 16,
+    ) -> None:
+        self.policy = policy
+        self.policy.eval()
+        self.policy.requires_grad_(False)
+        ref_p = next(self.policy.parameters(), None)
+        self.device = ref_p.device if ref_p is not None else torch.device("cpu")
+        self.seed = int(seed)
+        self.context_len = max(1, int(context_len))
+        self.action_space = ActionSpace(self.policy.cfg.action_space)
+        self._pitch_centers = torch.as_tensor(
+            self.action_space.pitch_centers, device=self.device, dtype=torch.float32
+        )
+        self._yaw_centers = torch.as_tensor(
+            self.action_space.yaw_centers, device=self.device, dtype=torch.float32
+        )
+        self._rgb_frames: list[torch.Tensor] = []
+        self._prev_actions: list[dict[str, Any] | None] = []
+        self._last_emitted_action: dict[str, Any] | None = None
+        self._step_idx: int = 0
+        self._idle_steps: int = 0
+        self._crouch_steps: int = 0
+        self._rclick_cooldown: int = 0
+
+    def reset(self, obs: Any, info: dict[str, Any]) -> None:
+        self._rgb_frames.clear()
+        self._prev_actions.clear()
+        self._last_emitted_action = None
+        self._step_idx = 0
+        self._idle_steps = 0
+        self._crouch_steps = 0
+        self._rclick_cooldown = 0
+
+    def encode_prev_entry(
+        self,
+        *,
+        delta_pitch: float,
+        delta_yaw: float,
+        buttons: np.ndarray,
+        weapon_class: int,
+    ) -> dict[str, Any]:
+        pb = int(self.action_space.quantize_pitch(np.asarray(delta_pitch, dtype=np.float32)).item())
+        yb = int(self.action_space.quantize_yaw(np.asarray(delta_yaw, dtype=np.float32)).item())
+        return {
+            "pitch_bin": pb,
+            "yaw_bin": yb,
+            "delta_pitch": float(delta_pitch),
+            "delta_yaw": float(delta_yaw),
+            "buttons": np.asarray(buttons, dtype=np.float32).reshape(NUM_BUTTONS).copy(),
+            "weapon_class": int(weapon_class),
+        }
+
+    @torch.no_grad()
+    def warm_start(
+        self,
+        *,
+        context_rgbs: Sequence[np.ndarray],
+        context_prev_actions: Sequence[dict[str, Any] | None],
+        branch_prev_action: dict[str, Any] | None,
+    ) -> None:
+        """Seed pre-branch RGB frames and prior human actions so step `k=1` has motion context."""
+        for rgb_arr, prev_ent in zip(context_rgbs, context_prev_actions, strict=False):
+            self._rgb_frames.append(self._rgb_to_chw(rgb_arr))
+            self._prev_actions.append(prev_ent)
+        if len(self._rgb_frames) > self.context_len - 1:
+            keep = max(0, self.context_len - 1)
+            self._rgb_frames = self._rgb_frames[-keep:] if keep > 0 else []
+            self._prev_actions = self._prev_actions[-keep:] if keep > 0 else []
+        self._last_emitted_action = branch_prev_action
+
+    def _rgb_to_chw(self, rgb_arr: np.ndarray) -> torch.Tensor:
+        arr = np.asarray(rgb_arr)
+        if arr.ndim != 3 or arr.shape[-1] != 3:
+            raise ValueError(f"Expected HWC RGB array (H, W, 3), got {arr.shape}")
+        t = torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1)
+        if not t.is_floating_point():
+            x = t.to(device=self.device, dtype=torch.float32) / 255.0
+        else:
+            x = t.to(device=self.device, dtype=torch.float32)
+        x = x.unsqueeze(0)
+        target_h = int(self.policy.cfg.img_height or x.shape[-2])
+        target_w = int(self.policy.cfg.img_width or x.shape[-1])
+        if x.shape[-2:] != (target_h, target_w):
+            x = F.interpolate(
+                x,
+                size=(target_h, target_w),
+                mode="bilinear",
+                align_corners=False,
+            ).clamp(0.0, 1.0)
+        return x
+
+    def _build_prev_action_batch(self, seq_len: int) -> dict[str, torch.Tensor]:
+        n_btn = self.action_space.config.num_buttons
+        valid = torch.zeros((1, seq_len), device=self.device, dtype=torch.bool)
+        p_bin = torch.zeros((1, seq_len), device=self.device, dtype=torch.long)
+        y_bin = torch.zeros((1, seq_len), device=self.device, dtype=torch.long)
+        dp = torch.zeros((1, seq_len), device=self.device, dtype=torch.float32)
+        dy = torch.zeros((1, seq_len), device=self.device, dtype=torch.float32)
+        btns = torch.zeros((1, seq_len, n_btn), device=self.device, dtype=torch.float32)
+        w_cls = torch.zeros((1, seq_len), device=self.device, dtype=torch.long)
+
+        for idx, prev in enumerate(self._prev_actions[-seq_len:]):
+            if prev is None:
+                continue
+            valid[0, idx] = True
+            p_bin[0, idx] = int(prev["pitch_bin"])
+            y_bin[0, idx] = int(prev["yaw_bin"])
+            dp[0, idx] = float(prev["delta_pitch"])
+            dy[0, idx] = float(prev["delta_yaw"])
+            btns[0, idx] = torch.as_tensor(prev["buttons"], device=self.device, dtype=torch.float32)
+            w_cls[0, idx] = int(prev["weapon_class"])
+
+        return {
+            "valid": valid,
+            "pitch_bin": p_bin,
+            "yaw_bin": y_bin,
+            "delta_pitch": dp,
+            "delta_yaw": dy,
+            "buttons": btns,
+            "weapon_class": w_cls,
+        }
+
+    def decode_buttons(self, btn_probs: np.ndarray) -> np.ndarray:
+        """Decode sigmoid button probabilities into physically active, non-canceling CS2 inputs."""
+        probs = np.asarray(btn_probs, dtype=np.float32).reshape(NUM_BUTTONS)
+        out = np.zeros(NUM_BUTTONS, dtype=np.float32)
+
+        i_fwd = BUTTON_INDEX["forward"]
+        i_back = BUTTON_INDEX["back"]
+        i_left = BUTTON_INDEX["left"]
+        i_right = BUTTON_INDEX["right"]
+        i_jump = BUTTON_INDEX["jump"]
+        i_duck = BUTTON_INDEX["duck"]
+        i_walk = BUTTON_INDEX["walk"]
+        i_fire = BUTTON_INDEX["fire"]
+        i_rclick = BUTTON_INDEX["rightclick"]
+        i_reload = BUTTON_INDEX["reload"]
+        i_use = BUTTON_INDEX["use"]
+
+        p_fwd, p_back = float(probs[i_fwd]), float(probs[i_back])
+        p_left, p_right = float(probs[i_left]), float(probs[i_right])
+        p_jump = float(probs[i_jump])
+        p_duck = float(probs[i_duck])
+        p_walk = float(probs[i_walk])
+        p_fire = float(probs[i_fire])
+        p_rclick = float(probs[i_rclick])
+        p_reload = float(probs[i_reload])
+        p_use = float(probs[i_use])
+
+        # 1. Mutually-exclusive longitudinal movement (never hold W + S simultaneously).
+        if max(p_fwd, p_back) >= 0.22:
+            out[i_fwd if p_fwd >= p_back else i_back] = 1.0
+
+        # 2. Mutually-exclusive lateral strafing (never cancel A + D to zero velocity).
+        if max(p_left, p_right) >= 0.22:
+            if abs(p_left - p_right) >= 0.10:
+                out[i_left if p_left > p_right else i_right] = 1.0
+            else:
+                # Dual high left+right comes from 16 Hz OR-aggregated jiggle/strafe peeks:
+                # execute clean 3-step (~0.375 s) strafe bursts rather than canceling to 0.
+                go_left = (((self._step_idx // 3) + self.seed) % 2) == 0
+                out[i_left if go_left else i_right] = 1.0
+
+        # 3. Combat, utility, stance, and jump buttons.
+        if p_fire >= 0.30:
+            out[i_fire] = 1.0
+        if p_use >= 0.45:
+            out[i_use] = 1.0
+        if p_reload >= 0.50 and out[i_fire] < 0.5:
+            out[i_reload] = 1.0
+
+        if self._rclick_cooldown > 0:
+            self._rclick_cooldown -= 1
+        elif p_rclick >= 0.55:
+            out[i_rclick] = 1.0
+            self._rclick_cooldown = 4
+
+        if p_jump >= 0.32 and out[i_use] < 0.5:
+            out[i_jump] = 1.0
+        if p_duck >= 0.58:
+            out[i_duck] = 1.0
+        if p_walk >= 0.55 and out[i_duck] < 0.5:
+            out[i_walk] = 1.0
+
+        # 4. Prevent stationary freezing or prolonged idle crouching on blurry dreamed RGB frames.
+        has_move = bool(
+            out[i_fwd] > 0.5 or out[i_back] > 0.5 or out[i_left] > 0.5 or out[i_right] > 0.5
+        )
+        engaged = bool(out[i_fire] > 0.5 or out[i_use] > 0.5)
+        if has_move:
+            self._idle_steps = 0
+            if out[i_duck] > 0.5 and not engaged and p_duck < 0.85 and self._crouch_steps >= 4:
+                out[i_duck] = 0.0
+        else:
+            self._idle_steps += 1
+            if (not engaged and self._idle_steps >= 2) or self._idle_steps >= 5:
+                out[i_duck] = 0.0
+                dir_candidates = (
+                    (p_fwd, i_fwd),
+                    (p_left, i_left),
+                    (p_right, i_right),
+                    (p_back, i_back),
+                )
+                best_p, best_idx = max(dir_candidates, key=lambda x: x[0])
+                out[best_idx if best_p >= 0.08 else i_fwd] = 1.0
+
+        self._crouch_steps = (self._crouch_steps + 1) if out[i_duck] > 0.5 else 0
+        self._step_idx += 1
+        return out
+
+    @torch.no_grad()
+    def act(self, obs: Any, info: dict[str, Any]) -> dict[str, Any]:
+        rgb_arr = obs["rgb"] if isinstance(obs, Mapping) else obs
+        if rgb_arr is None:
+            raise ValueError("_Stage2DreamBot requires an HWC RGB frame.")
+        frame_chw = self._rgb_to_chw(np.asarray(rgb_arr))
+        prev_entry = self._last_emitted_action
+
+        self._rgb_frames.append(frame_chw)
+        self._prev_actions.append(prev_entry)
+        if len(self._rgb_frames) > self.context_len:
+            self._rgb_frames = self._rgb_frames[-self.context_len :]
+            self._prev_actions = self._prev_actions[-self.context_len :]
+
+        rgb_seq = torch.stack(self._rgb_frames, dim=1).squeeze(2)
+        prev_act_batch = self._build_prev_action_batch(rgb_seq.shape[1])
+        outputs = self.policy(rgb_seq, prev_action=prev_act_batch, return_aux=False)
+
+        p_probs = torch.softmax(outputs["pitch_logits"][0, -1].float(), dim=-1)
+        y_probs = torch.softmax(outputs["yaw_logits"][0, -1].float(), dim=-1)
+        dp_val = float((p_probs @ self._pitch_centers).item())
+        dy_val = float((y_probs @ self._yaw_centers).item())
+
+        btn_probs = (
+            torch.sigmoid(outputs["button_logits"][0, -1].float()).detach().cpu().numpy()
+        )
+        buttons = self.decode_buttons(btn_probs)
+        weapon_class = int(outputs["weapon_logits"][0, -1].argmax().item())
+
+        self._last_emitted_action = self.encode_prev_entry(
+            delta_pitch=dp_val,
+            delta_yaw=dy_val,
+            buttons=buttons,
+            weapon_class=weapon_class,
+        )
+        return {
+            "delta_pitch": dp_val,
+            "delta_yaw": dy_val,
+            "buttons": buttons,
+            "weapon_class": weapon_class,
+        }
+
+
+def _steer_around_wall_if_blocked(
+    stepper: CS2PhysicsStepper,
+    collider: MapCollisionWorld,
+    slot: int,
+    *,
+    pre_xy: np.ndarray,
+    pre_grounded: bool,
+    buttons: np.ndarray,
+    weapon_class: int,
+    delta_yaw: float,
+    turn_sign: float,
+) -> float:
+    """When a bot walks head-on into a blocking wall, steer its yaw into the nearest open corridor."""
+    if not pre_grounded or not bool(stepper.alive[slot]):
+        return turn_sign
+
+    btns = np.asarray(buttons, dtype=np.float32).reshape(-1)
+    fwd_m = float(btns[BUTTON_INDEX["forward"]] > 0.5) - float(btns[BUTTON_INDEX["back"]] > 0.5)
+    side_m = float(btns[BUTTON_INDEX["right"]] > 0.5) - float(btns[BUTTON_INDEX["left"]] > 0.5)
+    if abs(fwd_m) == 0.0 and abs(side_m) == 0.0:
+        return turn_sign
+
+    expected_spd = cs2_max_speed(
+        weapon_id=int(stepper.weapon_ids[slot]),
+        scoped=bool(stepper.scoped[slot]),
+        walk=bool(btns[BUTTON_INDEX["walk"]] > 0.5),
+        duck_amount=float(stepper.duck_amount[slot]),
+        duck_pressed=bool(btns[BUTTON_INDEX["duck"]] > 0.5),
+    ) * float(stepper.stamina[slot])
+    expected_dist = expected_spd / float(stepper.step_hz)
+    if expected_dist <= 4.0:
+        return turn_sign
+
+    px = float(stepper.positions[slot, 0])
+    py = float(stepper.positions[slot, 1])
+    pz = float(stepper.positions[slot, 2])
+    actual_dist = math.hypot(px - float(pre_xy[0]), py - float(pre_xy[1]))
+    if actual_dist >= 0.35 * expected_dist:
+        return turn_sign
+
+    pref = (
+        (1.0 if delta_yaw >= 0.0 else -1.0)
+        if abs(delta_yaw) > 0.15
+        else (1.0 if turn_sign >= 0.0 else -1.0)
+    )
+    cur_yaw = float(stepper.yaw[slot])
+    duck_amt = float(stepper.duck_amount[slot])
+    height = CS2_STAND_HEIGHT - (CS2_STAND_HEIGHT - CS2_DUCK_HEIGHT) * duck_amt
+
+    chosen_offset: float | None = None
+    for mag in (25.0, 50.0, 75.0, 105.0, 135.0, 165.0):
+        for cand_off in (pref * mag, -pref * mag):
+            y_rad = math.radians(cur_yaw + cand_off)
+            fx, fy = math.cos(y_rad), math.sin(y_rad)
+            rx_v, ry_v = math.sin(y_rad), -math.cos(y_rad)
+            wx = fwd_m * fx + side_m * rx_v
+            wy = fwd_m * fy + side_m * ry_v
+            wn = math.hypot(wx, wy)
+            if wn <= 1e-6:
+                continue
+            wx /= wn
+            wy /= wn
+
+            clear = True
+            for d_probe in (18.0, 34.0):
+                tx = px + wx * d_probe
+                ty = py + wy * d_probe
+                res_x, res_y, _, _, hit_w = collider.resolve_walls(
+                    tx,
+                    ty,
+                    pz + CS2_STEP_SIZE,
+                    pz + height,
+                    wx,
+                    wy,
+                )
+                if hit_w:
+                    clear = False
+                    break
+                fz = collider.query_floor_z(
+                    res_x,
+                    res_y,
+                    pz,
+                    max_step_up=CS2_STEP_SIZE,
+                    max_drop=48.0,
+                    min_clearance=height - 2.0,
+                )
+                if fz is None:
+                    clear = False
+                    break
+            if clear:
+                chosen_offset = cand_off
+                break
+        if chosen_offset is not None:
+            break
+
+    if chosen_offset is None:
+        return -pref
+
+    new_sign = 1.0 if chosen_offset >= 0.0 else -1.0
+    applied_turn = float(np.clip(chosen_offset, -45.0, 45.0))
+    stepper.yaw[slot] = float(((cur_yaw + applied_turn + 180.0) % 360.0) - 180.0)
+    stepper.step_player_substeps(
+        slot,
+        delta_pitch=0.0,
+        delta_yaw=0.0,
+        buttons=btns,
+        weapon_class=weapon_class,
+        num_substeps=max(1, stepper.substeps_per_step // 2),
+    )
+    return new_sign
+
+
 class DreamedRolloutProvider:
     """`RolloutProvider` that dreams a branched continuation with CS2 ground/jump physics (Stage 3c)."""
 
@@ -571,6 +977,15 @@ class DreamedRolloutProvider:
             hp0[pid] = float(p["hp"])
             yaw0[pid] = float(p["yaw"])
             pitch0[pid] = float(p["pitch"])
+        if not bool(alive0[player_id]):
+            return {
+                **base,
+                "status": "unavailable",
+                "message": (
+                    f"Player #{player_id} is dead at step {step}; "
+                    "select an alive player or scrub earlier."
+                ),
+            }
         bomb0 = frame0["bomb"]
         planted0 = bool(bomb0["planted"])
         carrier_id = bomb0.get("carrier_id")
@@ -714,8 +1129,20 @@ class DreamedRolloutProvider:
         status, message = "ready", ""
         total_reward = 0.0
         max_drift = 1.0
+        wall_turn_sign = 1.0 if (seed % 2 == 0) else -1.0
 
         try:
+            if isinstance(bot, _Stage2DreamBot):
+                self._warm_start_stage2_bot(
+                    bot,
+                    engine,
+                    gt_16,
+                    step=step,
+                    stride=stride,
+                    player_id=player_id,
+                    seed=seed,
+                    deadline=deadline,
+                )
             for k in range(1, horizon + 1):
                 if time.monotonic() > deadline:
                     raise _RolloutAbort(
@@ -754,13 +1181,29 @@ class DreamedRolloutProvider:
                 alive, hp = stepper.sync_alive_and_combat(raw_alive, raw_hp, monotonic_combat=True)
 
                 # 1. Controlled player moves strictly under CS2 ground/jump/map-collision physics.
+                ego_pre_xy = stepper.positions[player_id, :2].copy()
+                ego_pre_grounded = bool(stepper.grounded[player_id])
+                ego_btns = np.asarray(ego_act["buttons"], dtype=np.float32)
+                ego_wc = int(ego_act["weapon_class"])
                 stepper.step_player_substeps(
                     player_id,
                     delta_pitch=float(ego_act["delta_pitch"]),
                     delta_yaw=float(ego_act["delta_yaw"]),
-                    buttons=np.asarray(ego_act["buttons"], dtype=np.float32),
-                    weapon_class=int(ego_act["weapon_class"]),
+                    buttons=ego_btns,
+                    weapon_class=ego_wc,
                 )
+                if collider is not None and controller in ("stage2_bot", "random"):
+                    wall_turn_sign = _steer_around_wall_if_blocked(
+                        stepper,
+                        collider,
+                        player_id,
+                        pre_xy=ego_pre_xy,
+                        pre_grounded=ego_pre_grounded,
+                        buttons=ego_btns,
+                        weapon_class=ego_wc,
+                        delta_yaw=float(ego_act["delta_yaw"]),
+                        turn_sign=wall_turn_sign,
+                    )
 
                 # 2. Other 9 players follow realistic CS2 human movement constrained by CS2 physics.
                 for sub_i in range(stride):
@@ -1014,7 +1457,99 @@ class DreamedRolloutProvider:
         if controller == "random":
             return RandomBot(action_mode="continuous", seed=seed)
         assert self.policy is not None
-        return Stage2PolicyBot(self.policy, action_mode="continuous")
+        return _Stage2DreamBot(self.policy, seed=seed)
+
+    def _warm_start_stage2_bot(
+        self,
+        bot: _Stage2DreamBot,
+        engine: MockWorldEngine | FactDiTWorldEngine,
+        gt_16: Mapping[str, np.ndarray],
+        *,
+        step: int,
+        stride: int,
+        player_id: int,
+        seed: int,
+        deadline: float,
+    ) -> None:
+        """Seed `_Stage2DreamBot` with pre-branch RGB context and sanitized prior human actions."""
+        k_len = int(gt_16["delta_pitch"].shape[0])
+
+        def _gt_prev(r_idx: int) -> dict[str, Any] | None:
+            if not (0 <= r_idx < k_len):
+                return None
+            btns_clean = _sanitize_recorded_buttons(
+                gt_16["buttons"][r_idx, player_id], phase_idx=r_idx + seed
+            )
+            return bot.encode_prev_entry(
+                delta_pitch=float(gt_16["delta_pitch"][r_idx, player_id]),
+                delta_yaw=float(gt_16["delta_yaw"][r_idx, player_id]),
+                buttons=btns_clean,
+                weapon_class=int(gt_16["weapon_class"][r_idx, player_id]),
+            )
+
+        branch_prev = _gt_prev(step - 1)
+        if (
+            self.backend != "factdit"
+            or not isinstance(engine, FactDiTWorldEngine)
+            or engine.vae is None
+            or not engine._slots
+        ):
+            bot.warm_start(
+                context_rgbs=(),
+                context_prev_actions=(),
+                branch_prev_action=branch_prev,
+            )
+            return
+
+        lat_seq = engine._slots[0].latents_seq
+        t_prev = int(lat_seq.shape[2]) - 1
+        if t_prev <= 0:
+            bot.warm_start(
+                context_rgbs=(),
+                context_prev_actions=(),
+                branch_prev_action=branch_prev,
+            )
+            return
+
+        from cs2rl.eval.offline_world import decode_latents_to_rgb
+
+        with self._gpu(deadline, "Stage 2 context warm-start"), torch.no_grad():
+            ego_prev_lat = lat_seq[0, 0, :-1].unsqueeze(1)  # (t_prev, 1, C, H, W)
+            if not bool(torch.isfinite(ego_prev_lat).all().item()):
+                bot.warm_start(
+                    context_rgbs=(),
+                    context_prev_actions=(),
+                    branch_prev_action=branch_prev,
+                )
+                return
+            decoded = decode_latents_to_rgb(
+                ego_prev_lat,
+                engine.vae,
+                scaling_factor=engine.vae_scaling_factor,
+            )[:, 0]
+            if decoded.shape[-2:] != (engine.obs_h, engine.obs_w):
+                decoded = F.interpolate(
+                    decoded,
+                    size=(engine.obs_h, engine.obs_w),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+            rgb_u8 = (
+                ((decoded.float().clamp(-1.0, 1.0) + 1.0) * 127.5)
+                .round()
+                .to(dtype=torch.uint8)
+                .permute(0, 2, 3, 1)
+                .contiguous()
+                .cpu()
+                .numpy()
+            )
+
+        ctx_prevs = [_gt_prev(step - (t_prev - i) * stride - 1) for i in range(t_prev)]
+        bot.warm_start(
+            context_rgbs=[rgb_u8[i] for i in range(t_prev)],
+            context_prev_actions=ctx_prevs,
+            branch_prev_action=branch_prev,
+        )
 
     def _bot_act(
         self, bot: Any, controller: str, rgb: np.ndarray | None, deadline: float

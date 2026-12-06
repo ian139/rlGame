@@ -110,10 +110,10 @@ CS2_SCOPED_WEAPON_SPEED: dict[int, float] = {
 
 
 def weapon_class_to_weapon_id(weapon_class: int) -> int:
-    """Convert an encoded `ActionSpace` `weapon_class` (`1..len(CANONICAL_WEAPON_IDS)`) to CS2 weapon ID."""
+    """Convert an encoded `ActionSpace` `weapon_class` (`1..len(CANONICAL_WEAPON_IDS)-1`) to CS2 weapon ID."""
     cls_i = int(weapon_class)
-    if 1 <= cls_i <= len(CANONICAL_WEAPON_IDS):
-        return int(CANONICAL_WEAPON_IDS[cls_i - 1])
+    if 0 <= cls_i < len(CANONICAL_WEAPON_IDS):
+        return int(CANONICAL_WEAPON_IDS[cls_i])
     return 0
 
 

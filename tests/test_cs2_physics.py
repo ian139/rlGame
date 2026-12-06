@@ -475,3 +475,197 @@ def test_plant_site_handles_pyarrow_na_coords() -> None:
     assert site.shape == (3,)
     assert np.all(np.isfinite(site))
 
+
+def test_weapon_class_to_weapon_id_canonical_roundtrip() -> None:
+    from cs2rl.env.physics import weapon_class_to_weapon_id
+    from cs2rl.models.action_space import ActionSpace
+
+    for wid in (0, 7, 16, 60, 9, 1, 4, 61, 42, 49):
+        cls_id = int(ActionSpace.encode_weapon_select(np.asarray([wid]))[0])
+        assert weapon_class_to_weapon_id(cls_id) == wid
+
+
+def test_stage2_dream_bot_never_cancels_opposing_keys_and_uses_expected_aim(
+    tmp_path: Path,
+) -> None:
+    from test_sandbox_stage15 import _write_synthetic_cached_match
+
+    from cs2rl.eval.sandbox_rollout import _Stage2DreamBot
+    from cs2rl.models.policy import VisualActionPolicy, VisualActionPolicyConfig
+
+    torch.manual_seed(0)
+    policy = VisualActionPolicy(
+        VisualActionPolicyConfig(
+            backbone="dinov2_s",
+            pretrained=False,
+            img_height=56,
+            img_width=112,
+            spatial_pool_h=4,
+            spatial_pool_w=8,
+            d_model=32,
+            n_layers=1,
+            n_heads=4,
+            mlp_ratio=2.0,
+            dropout=0.0,
+            use_aux_heads=False,
+        )
+    ).eval()
+
+    # Reproduce the exact OR-aggregated jiggle-peek pathology:
+    # simultaneous high left+right (~0.83) + high duck (~0.95) + modal yaw bin 32 (0 deg) with left skew.
+    with torch.no_grad():
+        for head in (policy.button_head, policy.yaw_head, policy.pitch_head):
+            last = head[-1] if isinstance(head, torch.nn.Sequential) else head
+            assert isinstance(last, torch.nn.Linear)
+            last.weight.zero_()
+            last.bias.zero_()
+        btn_last = (
+            policy.button_head[-1]
+            if isinstance(policy.button_head, torch.nn.Sequential)
+            else policy.button_head
+        )
+        yaw_last = (
+            policy.yaw_head[-1]
+            if isinstance(policy.yaw_head, torch.nn.Sequential)
+            else policy.yaw_head
+        )
+        assert isinstance(btn_last, torch.nn.Linear)
+        assert isinstance(yaw_last, torch.nn.Linear)
+        btn_last.bias.fill_(-3.0)
+        btn_last.bias[BUTTON_INDEX["left"]] = 1.6    # sigmoid ~ 0.832
+        btn_last.bias[BUTTON_INDEX["right"]] = 1.65  # sigmoid ~ 0.839 (within 0.10 -> strafe burst!)
+        btn_last.bias[BUTTON_INDEX["duck"]] = 2.9    # sigmoid ~ 0.948
+        # Bin 32 (0.0 deg) is the argmax mode, while bin 24 (-2.8 deg) carries skew mass.
+        yaw_last.bias.fill_(-8.0)
+        yaw_last.bias[32] = 3.0
+        yaw_last.bias[24] = 2.6
+
+    bot = _Stage2DreamBot(policy, seed=1)
+    bot.reset({"rgb": np.zeros((56, 112, 3), dtype=np.uint8)}, {})
+    dummy_rgb = np.zeros((56, 112, 3), dtype=np.uint8)
+    seen_left = False
+    seen_right = False
+    for _ in range(8):
+        act = bot.act({"rgb": dummy_rgb}, {})
+        b = act["buttons"]
+        # Opposing directional keys must never fire together!
+        assert not (b[BUTTON_INDEX["left"]] > 0.5 and b[BUTTON_INDEX["right"]] > 0.5)
+        assert not (b[BUTTON_INDEX["forward"]] > 0.5 and b[BUTTON_INDEX["back"]] > 0.5)
+        assert (b[BUTTON_INDEX["left"]] > 0.5) or (b[BUTTON_INDEX["right"]] > 0.5)
+        seen_left = seen_left or bool(b[BUTTON_INDEX["left"]] > 0.5)
+        seen_right = seen_right or bool(b[BUTTON_INDEX["right"]] > 0.5)
+        assert act["delta_yaw"] < -0.2  # Expected value reflects skew even though bin 32 is modal!
+    assert seen_left and seen_right
+
+    # Verify full DreamedRolloutProvider moves the controlled player rather than freezing at 0.0!
+    _write_synthetic_cached_match(tmp_path / "cs2")
+    store = SandboxDataStore(cache_dir=tmp_path / "cs2", release="1k", tick_stride=4)
+    ctx = store.load_round_context("m_synth_01", 0)
+    prov = DreamedRolloutProvider(backend="mock", policy=policy)
+    res = prov.branch(
+        ctx,
+        BranchRequest(
+            match_id="m_synth_01",
+            round_idx=0,
+            step=2,
+            player_id=1,
+            controller="stage2_bot",
+            horizon_steps=12,
+        ),
+    )
+    assert res["status"] == "ready", res["message"]
+    p_frames = [next(p for p in fr["players"] if p["player_id"] == 1) for fr in res["frames"]]
+    step_dists = [
+        float(np.hypot(b["x"] - a["x"], b["y"] - a["y"]))
+        for a, b in zip(p_frames, p_frames[1:], strict=False)
+    ]
+    assert sum(step_dists) > 100.0
+    assert p_frames[-1]["yaw"] != p_frames[0]["yaw"]
+
+
+def test_dead_player_branch_returns_unavailable(tmp_path: Path) -> None:
+    from test_sandbox_stage15 import _write_synthetic_cached_match
+
+    _write_synthetic_cached_match(tmp_path / "cs2")
+    store = SandboxDataStore(cache_dir=tmp_path / "cs2", release="1k", tick_stride=4)
+    ctx = store.load_round_context("m_synth_01", 0)
+    prov = DreamedRolloutProvider(backend="mock")
+
+    # Player 5 dies at tick 1032 (step 8); branching at step 10 must reject cleanly.
+    dead_res = prov.branch(
+        ctx,
+        BranchRequest(
+            match_id="m_synth_01",
+            round_idx=0,
+            step=10,
+            player_id=5,
+            controller="random",
+            horizon_steps=8,
+        ),
+    )
+    assert dead_res["status"] == "unavailable"
+    assert "dead" in dead_res["message"].lower()
+
+    # Before death (step 2), player 5 branches normally.
+    alive_res = prov.branch(
+        ctx,
+        BranchRequest(
+            match_id="m_synth_01",
+            round_idx=0,
+            step=2,
+            player_id=5,
+            controller="random",
+            horizon_steps=8,
+        ),
+    )
+    assert alive_res["status"] == "ready", alive_res["message"]
+
+
+def test_wall_corner_steering_turns_blocked_bot_into_open_corridor(tmp_path: Path) -> None:
+    from cs2rl.eval.sandbox_rollout import _steer_around_wall_if_blocked
+
+    assets = _build_test_arena_assets(tmp_path / "maps")
+    from cs2rl.env.physics import GLOBAL_COLLIDER_CACHE
+
+    col = GLOBAL_COLLIDER_CACHE.get(assets, "de_dust2")
+    assert col is not None
+
+    stepper = CS2PhysicsStepper(num_players=10, step_hz=8, collider=col)
+    pos = np.zeros((10, 3), dtype=np.float32)
+    pos[0] = (778.0, 0.0, 0.0)  # Facing +X (yaw = 0) directly into solid wall at x = 800
+    stepper.reset(
+        positions=pos,
+        alive=np.ones(10, dtype=bool),
+        yaw=np.zeros(10, dtype=np.float32),
+        weapon_ids=np.full(10, 7, dtype=np.int64),
+    )
+
+    turn_sign = 1.0
+    fwd_btns = _btns("forward")
+    path_xy: list[tuple[float, float]] = [(float(pos[0, 0]), float(pos[0, 1]))]
+    for _ in range(8):
+        pre_xy = stepper.positions[0, :2].copy()
+        pre_gr = bool(stepper.grounded[0])
+        stepper.step_player_substeps(0, delta_pitch=0.0, delta_yaw=0.0, buttons=fwd_btns)
+        turn_sign = _steer_around_wall_if_blocked(
+            stepper,
+            col,
+            0,
+            pre_xy=pre_xy,
+            pre_grounded=pre_gr,
+            buttons=fwd_btns,
+            weapon_class=0,
+            delta_yaw=0.0,
+            turn_sign=turn_sign,
+        )
+        path_xy.append((float(stepper.positions[0, 0]), float(stepper.positions[0, 1])))
+
+    tot_dist = sum(
+        float(np.hypot(b[0] - a[0], b[1] - a[1]))
+        for a, b in zip(path_xy, path_xy[1:], strict=False)
+    )
+    assert tot_dist > 140.0
+    assert abs(float(stepper.positions[0, 1])) > 100.0
+    assert abs(float(stepper.yaw[0])) >= 40.0
+
+
