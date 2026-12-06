@@ -100,6 +100,7 @@ When `num_views > 1` (e.g., 4-POV synced world model):
 ### 4.5 Termination & Drift Guardrails
 Neural world models drift over long rollouts. Episodes end cleanly under two distinct flags (standard Gymnasium semantics):
 - **`terminated = True`**: ego dies, all enemies eliminated, or round objective resolves.
+- **`objective_completed`** (episode summary): set by the terminating event (bomb exploded → T, defused → CT, enemies eliminated → ego, `round_over` winner). An episode that reaches `max_episode_steps` without terminating counts as completed only for a T-side ego whose bomb is still planted.
 - **`truncated = True`**:
   - `step >= max_episode_steps` (configurable up to `160` steps = `20 s` at 8 Hz; supports horizon curriculum starting at `40–80` steps and scaling to `120–160` steps).
   - Latent divergence cutoff: `rms(latent) > max_latent_norm` or non-finite tensor detected.
@@ -112,7 +113,7 @@ To keep 15–20 s rollouts coherent beyond the 4 s (`32`-frame) Stage 3 training
 
 ```yaml
 scenario:
-  maps: [de_dust2, de_mirage, de_inferno, de_nuke, de_ancient, de_anubis, de_overpass, de_vertigo]
+  maps: [de_dust2, de_mirage, de_inferno, de_nuke, de_ancient, de_anubis, de_overpass, de_cache]  # the 8 maps in 1k_train/val/test
   ego_slot: 0
   ego_team: "CT"
   num_views: 1                  # 1 for fast single-POV RL; 4 for synced multi-POV

@@ -1263,6 +1263,8 @@ class VectorizedDreamedCS2Env:
             terminated = False
             truncated = False
             objective_completed = False
+            # A T-side ego whose plant is still standing when the horizon expires has done its job.
+            ego_t_bomb_planted = False
             termination_reason: str | None = None
             truncation_reason: str | None = None
 
@@ -1299,6 +1301,7 @@ class VectorizedDreamedCS2Env:
                 )
                 curr_bomb = bool(step_res.telemetry["bomb_planted"])
                 bomb_exploded = bool(step_res.telemetry.get("bomb_exploded", False))
+                ego_t_bomb_planted = curr_bomb and not ego_is_ct
 
                 step_kills = int(np.sum(prev_alive[enemy_mask] & (~curr_alive[enemy_mask])))
                 step_deaths = int(bool(prev_alive[ego_slot] and (not curr_alive[ego_slot])))
@@ -1344,6 +1347,8 @@ class VectorizedDreamedCS2Env:
             if not truncated and step_cnt >= self.max_episode_steps:
                 truncated = True
                 truncation_reason = "max_episode_steps"
+                if not terminated:
+                    objective_completed = ego_t_bomb_planted
 
             self._ep_returns[b] += float(reward)
             for k in REWARD_TERM_NAMES:

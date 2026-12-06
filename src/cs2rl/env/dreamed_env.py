@@ -442,7 +442,7 @@ class Stage2PolicyBot:
 
 def _infer_map_from_path(path: Path, root: Path, known_maps: Sequence[str]) -> str | None:
     rel_parts = path.relative_to(root).parts
-    candidates = [*DEFAULT_SANDBOX_MAPS, "de_cache", *known_maps]
+    candidates = [*DEFAULT_SANDBOX_MAPS, *known_maps]
     unique_maps = list(dict.fromkeys(candidates))
     for part in rel_parts:
         clean = part.removeprefix("map=").removesuffix(".pt")
@@ -1155,6 +1155,8 @@ class DreamedCS2Env:
         terminated = False
         truncated = False
         objective_completed = False
+        # A T-side ego whose plant is still standing when the horizon expires has done its job.
+        ego_t_bomb_planted = False
         termination_reason: str | None = None
         truncation_reason: str | None = None
 
@@ -1191,6 +1193,7 @@ class DreamedCS2Env:
             )
             curr_bomb = bool(step_res.telemetry["bomb_planted"])
             bomb_exploded = bool(step_res.telemetry.get("bomb_exploded", False))
+            ego_t_bomb_planted = curr_bomb and not ego_is_ct
 
             # Track raw gameplay counts independently of reward weights.
             step_kills = int(np.sum(prev_alive[enemy_mask] & (~curr_alive[enemy_mask])))
@@ -1236,6 +1239,8 @@ class DreamedCS2Env:
         if not truncated and self._step_count >= self.config.scenario.max_episode_steps:
             truncated = True
             truncation_reason = "max_episode_steps"
+            if not terminated:
+                objective_completed = ego_t_bomb_planted
 
         self._ep_return += float(reward)
         for k in REWARD_TERM_NAMES:

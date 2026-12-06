@@ -17,7 +17,7 @@ DEFAULT_SANDBOX_MAPS: tuple[str, ...] = (
     "de_ancient",
     "de_anubis",
     "de_overpass",
-    "de_vertigo",
+    "de_cache",
 )
 
 VALID_TEAMS: frozenset[str] = frozenset({"CT", "T"})

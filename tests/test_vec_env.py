@@ -731,6 +731,59 @@ def test_p1_non_finite_reset_does_not_leak_previous_episode() -> None:
         np.testing.assert_allclose(obs_reset0["player_hp"], 0.0)
 
 
+@pytest.mark.parametrize(("ego_team", "expected"), [("T", True), ("CT", False)])
+def test_timeout_with_standing_plant_counts_as_t_objective(ego_team: str, expected: bool) -> None:
+    # Bomb planted far from everyone, nobody acts: the episode runs to the horizon without terminating.
+    is_ct = np.array([True] * 5 + [False] * 5, dtype=bool)
+    pos = np.zeros((10, 3), dtype=np.float32)
+    pos[:5, 0] = -2000.0
+    pos[5:, 0] = 2000.0
+    ego_slot = 0 if ego_team == "CT" else 5
+    context = {
+        "alive": np.ones(10, dtype=bool),
+        "is_ct": is_ct,
+        "player_positions": pos,
+        "bomb_planted": True,
+        "bomb_coords": np.array([0.0, 3000.0, 0.0], dtype=np.float32),
+    }
+    cfg = DreamedEnvConfig(
+        scenario=ScenarioConfig(
+            maps=("de_dust2",),
+            num_views=1,
+            max_episode_steps=2,
+            ego_slot=ego_slot,
+            ego_team=ego_team,
+        ),
+        engine=EngineConfig(backend="mock", vae_backend="mock", device="cpu", decode_rgb=False),
+        observation=ObservationConfig(mode="latent"),
+        action=ActionConfig(mode="discrete", opponent_controller="noop"),
+    )
+
+    def run_to_horizon(reset, step) -> dict[str, Any]:
+        obs, info = reset()
+        for _ in range(2):
+            _, _, terminated, truncated, info = step(NoopBot().act(obs, info))
+            assert not terminated
+        assert truncated and info["truncation_reason"] == "max_episode_steps"
+        return info["episode"]
+
+    with DreamedCS2Env(cfg) as env:
+        ep = run_to_horizon(lambda: env.reset(seed=0, options={"context": context}), env.step)
+    assert ep["objective_completed"] is expected
+
+    def vec_reset(vec_env: VectorizedDreamedCS2Env) -> tuple[None, dict[str, Any]]:
+        _, infos = vec_env.reset(seeds=[0], options={"context": context})
+        return None, infos[0]
+
+    def vec_step(vec_env: VectorizedDreamedCS2Env, act: dict[str, Any]) -> tuple[Any, ...]:
+        _, rewards, terms, truncs, infos = vec_env.step([act])
+        return None, rewards[0], bool(terms[0]), bool(truncs[0]), infos[0]
+
+    with VectorizedDreamedCS2Env(cfg, num_envs=1, auto_reset=False) as vec_env:
+        ep_vec = run_to_horizon(lambda: vec_reset(vec_env), lambda act: vec_step(vec_env, act))
+    assert ep_vec["objective_completed"] is expected
+
+
 def test_p2_shortening_horizon_mid_episode_keeps_observations_in_space() -> None:
     cfg = DreamedEnvConfig(
         scenario=ScenarioConfig(maps=("de_dust2",), num_views=1, max_episode_steps=20),
