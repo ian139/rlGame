@@ -28,6 +28,9 @@ dev = [
 viz = [
     "matplotlib>=3.9,<4",
 ]
+world = [
+    "diffusers>=0.32,<1",
+]
 
 [build-system]
 requires = ["hatchling>=1.26"]

@@ -80,6 +80,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Packed Stage 3 latent shards (scripts/pack_latents.py --out-dir) for FactDiT context",
     )
     parser.add_argument(
+        "--allow-unsafe-pickle",
+        action="store_true",
+        help=(
+            "Trust the FactDiT checkpoint and protocol-4 latent shards enough to load them with "
+            "torch.load(weights_only=False)"
+        ),
+    )
+    parser.add_argument(
         "--rollout-timeout",
         type=float,
         default=SandboxConfig.rollout_timeout_sec,
@@ -142,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         world_config=args.world_config,
         world_vae=args.world_vae,
         world_latents_dir=args.world_latents_dir,
+        world_allow_unsafe_pickle=args.allow_unsafe_pickle,
         rollout_timeout_sec=args.rollout_timeout,
     )
     service = SandboxService.from_config(cfg)

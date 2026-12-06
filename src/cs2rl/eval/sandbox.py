@@ -206,6 +206,7 @@ class SandboxConfig:
     world_config: str | None = None
     world_vae: str = "diffusers"
     world_latents_dir: str | None = None
+    world_allow_unsafe_pickle: bool = False
     rollout_timeout_sec: float = 120.0
 
 
@@ -479,24 +480,22 @@ class Stage1CriticOverlayProvider:
                             own_np = np.where(
                                 ic_b[:, None, None], ct_norm[st_b], t_norm[st_b]
                             ).astype(np.float32, copy=False)
-                            own_m_np = np.where(
-                                ic_b[:, None], ct_m_np[st_b], t_m_np[st_b]
-                            ).astype(bool, copy=False)
+                            own_m_np = np.where(ic_b[:, None], ct_m_np[st_b], t_m_np[st_b]).astype(
+                                bool, copy=False
+                            )
                             opp_np = np.where(
                                 ic_b[:, None, None], t_norm[st_b], ct_norm[st_b]
                             ).astype(np.float32, copy=False)
-                            opp_m_np = np.where(
-                                ic_b[:, None], t_m_np[st_b], ct_m_np[st_b]
-                            ).astype(bool, copy=False)
+                            opp_m_np = np.where(ic_b[:, None], t_m_np[st_b], ct_m_np[st_b]).astype(
+                                bool, copy=False
+                            )
                             glob_np = np.where(
                                 ic_b[:, None], g_ct_norm[st_b], g_t_norm[st_b]
                             ).astype(np.float32, copy=False)
 
                             pb_np = np.where(ic_b, ct_pb[st_b, sl_b], t_pb[st_b, sl_b])
                             yb_np = np.where(ic_b, ct_yb[st_b, sl_b], t_yb[st_b, sl_b])
-                            btn_np = np.where(
-                                ic_b[:, None], ct_btn[st_b, sl_b], t_btn[st_b, sl_b]
-                            )
+                            btn_np = np.where(ic_b[:, None], ct_btn[st_b, sl_b], t_btn[st_b, sl_b])
                             wc_np = np.where(ic_b, ct_wc[st_b, sl_b], t_wc[st_b, sl_b])
 
                             own_t = torch.from_numpy(np.ascontiguousarray(own_np)).to(
@@ -991,9 +990,21 @@ def _extract_dropped_bomb_coords(
     sub = sub.sort_values("tick", kind="mergesort")
     ev_ticks = sub["tick"].to_numpy(dtype=np.int64)
     ev_names = sub["event"].astype(str).tolist()
-    px_col = sub["player_x"].to_numpy(dtype=np.float64) if "player_x" in sub.columns else np.full(len(sub), np.nan)
-    py_col = sub["player_y"].to_numpy(dtype=np.float64) if "player_y" in sub.columns else np.full(len(sub), np.nan)
-    pz_col = sub["player_z"].to_numpy(dtype=np.float64) if "player_z" in sub.columns else np.full(len(sub), np.nan)
+    px_col = (
+        sub["player_x"].to_numpy(dtype=np.float64)
+        if "player_x" in sub.columns
+        else np.full(len(sub), np.nan)
+    )
+    py_col = (
+        sub["player_y"].to_numpy(dtype=np.float64)
+        if "player_y" in sub.columns
+        else np.full(len(sub), np.nan)
+    )
+    pz_col = (
+        sub["player_z"].to_numpy(dtype=np.float64)
+        if "player_z" in sub.columns
+        else np.full(len(sub), np.nan)
+    )
 
     ptr = 0
     cur_valid = False
@@ -1041,7 +1052,9 @@ def _extract_utility(events_df: pd.DataFrame, *, ticks: np.ndarray) -> list[dict
     t0, t1 = int(ticks[0]), int(ticks[-1])
     names = events_df["event"].astype(str)
     end_names = {v[1] for v in _UTILITY_EVENTS.values() if v[1] is not None}
-    sub = events_df[names.isin(set(_UTILITY_EVENTS) | end_names)].sort_values("tick", kind="mergesort")
+    sub = events_df[names.isin(set(_UTILITY_EVENTS) | end_names)].sort_values(
+        "tick", kind="mergesort"
+    )
     has_entity = "entity_id" in sub.columns
     has_z = "event_z" in sub.columns
 
@@ -1364,6 +1377,7 @@ def _build_dreamed_rollout_provider(
         "policy": policy_overlay.policy if policy_overlay is not None else None,
         "gpu_lock": policy_overlay.gpu_lock if policy_overlay is not None else None,
         "latents_dir": cfg.world_latents_dir,
+        "allow_unsafe_pickle": cfg.world_allow_unsafe_pickle,
         "timeout_sec": cfg.rollout_timeout_sec,
     }
     if backend == "mock":
@@ -1430,7 +1444,9 @@ class SandboxService:
                 )
                 registry.register_overlay(critic_overlay)
             else:
-                logger.warning("Critic checkpoint not found at %s; running without critic overlay.", ckpt_p)
+                logger.warning(
+                    "Critic checkpoint not found at %s; running without critic overlay.", ckpt_p
+                )
 
         policy_overlay: Stage2PolicyOverlayProvider | None = None
         if cfg.policy_checkpoint_path is not None:
@@ -1447,7 +1463,8 @@ class SandboxService:
                 registry.register_overlay(policy_overlay)
             else:
                 logger.warning(
-                    "Policy checkpoint not found at %s; running without Stage 2 policy overlay.", policy_p
+                    "Policy checkpoint not found at %s; running without Stage 2 policy overlay.",
+                    policy_p,
                 )
 
         if cfg.rollout_enabled:
@@ -1679,7 +1696,12 @@ class _SandboxRequestHandler(BaseHTTPRequestHandler):
                     self._send_bytes(assets.radar_png(parts[2], parts[4]), "image/png")
                     return
 
-            if len(parts) == 4 and parts[0] == "api" and parts[1] == "matches" and parts[3] == "rounds":
+            if (
+                len(parts) == 4
+                and parts[0] == "api"
+                and parts[1] == "matches"
+                and parts[3] == "rounds"
+            ):
                 match_id = parts[2]
                 self._send_json(
                     HTTPStatus.OK,

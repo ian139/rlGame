@@ -79,8 +79,9 @@ class _LatentWindow:
 class LocalLatentContextIndex:
     """Finds packed Stage 3 latent windows (`pack_latents.py` manifests) for a replay round."""
 
-    def __init__(self, root: str | Path | None) -> None:
+    def __init__(self, root: str | Path | None, *, allow_unsafe_pickle: bool = False) -> None:
         self.root = Path(root).resolve() if root is not None else None
+        self.allow_unsafe_pickle = bool(allow_unsafe_pickle)
         self._rows: pd.DataFrame | None = None
         self._lock = threading.Lock()
 
@@ -142,7 +143,11 @@ class LocalLatentContextIndex:
             if not win.shard_path.exists():
                 continue
             ctx = _slice_window_context(
-                win, branch_tick, context_frames=context_frames, tick_tolerance=tick_tolerance
+                win,
+                branch_tick,
+                context_frames=context_frames,
+                tick_tolerance=tick_tolerance,
+                allow_unsafe_pickle=self.allow_unsafe_pickle,
             )
             if ctx is not None:
                 return ctx, ""
@@ -158,10 +163,16 @@ def _slice_window_context(
     *,
     context_frames: int,
     tick_tolerance: int,
+    allow_unsafe_pickle: bool,
 ) -> dict[str, Any] | None:
     from cs2rl.data.world_dataset import load_world_latent_shard
 
-    shard = load_world_latent_shard(win.shard_path, map_location="cpu", validate_schema=False)
+    shard = load_world_latent_shard(
+        win.shard_path,
+        map_location="cpu",
+        allow_unsafe_pickle=allow_unsafe_pickle,
+        validate_schema=False,
+    )
     lat = shard["latents"]
     if lat.ndim == 6:
         n_items = int(lat.shape[0])
@@ -246,6 +257,7 @@ class DreamedRolloutProvider:
         context_frames: int = 8,
         timeout_sec: float = 120.0,
         world_identity: str = "",
+        allow_unsafe_pickle: bool = False,
     ) -> None:
         backend = str(backend).strip().lower()
         if backend not in ("mock", "factdit"):
@@ -258,7 +270,7 @@ class DreamedRolloutProvider:
         self.world_model = world_model
         self.vae = vae
         self.world_device = torch.device(world_device)
-        self.latents = LocalLatentContextIndex(latents_dir)
+        self.latents = LocalLatentContextIndex(latents_dir, allow_unsafe_pickle=allow_unsafe_pickle)
         self.context_frames = max(1, int(context_frames))
         self.timeout_sec = float(timeout_sec)
         self.world_identity = str(world_identity)
@@ -273,9 +285,14 @@ class DreamedRolloutProvider:
         vae_backend: str = "diffusers",
         vae_model_id: str = "madebyollin/sdxl-vae-fp16-fix",
         device: str | None = None,
+        allow_unsafe_pickle: bool = False,
         **kwargs: Any,
     ) -> DreamedRolloutProvider:
-        """Load a FactDiT checkpoint (and a locally cached VAE, never downloading) for `factdit`."""
+        """Load a FactDiT checkpoint (and a locally cached VAE, never downloading) for `factdit`.
+
+        `allow_unsafe_pickle` opts in to `weights_only=False` loads of the trusted checkpoint and
+        the protocol-4 latent shards that `pack_latents.py` writes.
+        """
         from cs2rl.data.world_dataset import MockImageVAE
         from cs2rl.eval.offline_world import load_world_model_checkpoint
         from cs2rl.train.device import pick_device
@@ -286,6 +303,7 @@ class DreamedRolloutProvider:
             config=world_config,
             device=dev,
             allow_mps=dev.type == "mps",
+            allow_unsafe_pickle=allow_unsafe_pickle,
         )
         model.eval().requires_grad_(False)
         if vae_backend == "mock":
@@ -305,6 +323,7 @@ class DreamedRolloutProvider:
             vae=vae,
             world_device=dev,
             world_identity=str(checkpoint_path),
+            allow_unsafe_pickle=allow_unsafe_pickle,
             **kwargs,
         )
 
