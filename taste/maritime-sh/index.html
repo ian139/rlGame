@@ -1,0 +1,566 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taste · maritime.sh</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
+<style>
+  /* The canvas around the pieces, never the pieces themselves. */
+  :root { --canvas: #141414; --canvas-ink: #8a8a8a; --canvas-ink-strong: #ededed; --canvas-panel: rgba(28,28,28,.92); --canvas-line: rgba(255,255,255,.1); }
+  /* The taste's values, named by role. Pieces use these, so they can be lifted in one go. */
+  :root {
+    --taste-ground: #0a0a0a;
+    --taste-panel: #000000;
+    --taste-raise: rgba(255,255,255,.06);
+    --taste-ink: #ffffff;
+    --taste-ink-mid: #d4d4d4;
+    --taste-ink-soft: #8a8a8a;
+    --taste-ink-faint: #545454;
+    --taste-line: rgba(255,255,255,.1);
+    --taste-line-strong: rgba(255,255,255,.25);
+    --taste-accent: #6b8ff0;
+    --taste-sans: "Geist", ui-sans-serif, system-ui, sans-serif;
+    --taste-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --taste-radius: 4px;
+    --taste-radius-lg: 10px;
+    --taste-ease: cubic-bezier(.4,0,.2,1);
+    --taste-ease-rise: cubic-bezier(.16,1,.3,1);
+  }
+</style>
+<script src="canvas.js"></script>
+<script>
+  // Ordered-dither renderer shared by the pieces that draw pictures: paint() draws greys in CSS
+  // pixels, each cell of the pitch becomes a dot when its grey beats a 4x4 Bayer threshold.
+  window.tasteDither = (canvas, paint, o = {}) => {
+    const pitch = o.pitch || 4, dot = o.dot || 2, ink = o.ink || 'rgba(255,255,255,.92)'
+    const B = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+    const draw = () => {
+      const w = canvas.clientWidth, h = canvas.clientHeight
+      if (!w || !h) return
+      const dpr = window.devicePixelRatio || 1
+      canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr)
+      const cols = Math.ceil(w / pitch), rows = Math.ceil(h / pitch)
+      const off = document.createElement('canvas'); off.width = cols; off.height = rows
+      const g = off.getContext('2d', { willReadFrequently: true })
+      g.fillStyle = '#000'; g.fillRect(0, 0, cols, rows)
+      g.save(); g.scale(cols / w, rows / h); paint(g, w, h); g.restore()
+      const d = g.getImageData(0, 0, cols, rows).data
+      const c = canvas.getContext('2d')
+      c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, w, h); c.fillStyle = ink
+      for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+        if (d[(y * cols + x) * 4] / 255 > (B[(y & 3) * 4 + (x & 3)] + .5) / 16) c.fillRect(x * pitch, y * pitch, dot, dot)
+      }
+    }
+    const ro = new ResizeObserver(draw); ro.observe(canvas); draw()
+    return () => ro.disconnect()
+  }
+  // Soft drifting bands, the field the source's windows float on.
+  window.tasteCloud = (seed, density = 1) => (g, w, h) => {
+    let s = seed
+    const r = () => (s = (s * 16807) % 2147483647) / 2147483647
+    g.save(); g.scale(2.2, 1)
+    for (let i = 0; i < 80 * density; i++) {
+      const x = r() * w / 2.2, y = h * r(), rad = 24 + r() * 90, a = .05 + r() * .2
+      const gr = g.createRadialGradient(x, y, 0, x, y, rad)
+      gr.addColorStop(0, `rgba(255,255,255,${a})`); gr.addColorStop(1, 'rgba(255,255,255,0)')
+      g.fillStyle = gr; g.fillRect(x - rad, y - rad, rad * 2, rad * 2)
+    }
+    g.restore()
+  }
+  // An isometric box in three greys: lit top, mid left, dark right.
+  window.tasteBox = (g, cx, cy, s, t = [.82, .5, .26]) => {
+    const k = s * .866, f = (v) => `rgb(${v * 255},${v * 255},${v * 255})`
+    const face = (pts, v) => { g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath(); g.fillStyle = f(v); g.fill() }
+    face([[cx, cy - s], [cx + k, cy - s / 2], [cx, cy], [cx - k, cy - s / 2]], t[0])
+    face([[cx - k, cy - s / 2], [cx, cy], [cx, cy + s], [cx - k, cy + s / 2]], t[1])
+    face([[cx + k, cy - s / 2], [cx, cy], [cx, cy + s], [cx + k, cy + s / 2]], t[2])
+  }
+</script>
+</head>
+<body>
+<!--
+TASTE · maritime.sh
+Source:   https://maritime.sh/ · captured 2026-12-06 · desktop 1440, phone, hover states
+          source.png is the reference: not committed, remove it before sharing
+Feels:    open, quiet and readable; near-black ground, pure black panels, one grey, one blue; pictures made of dots
+Rules:    - Ink #fff / #d4d4d4 / #8a8a8a on #0a0a0a; panels pure #000; one accent #6b8ff0 for live state and counted values only
+          - Headings Geist 400 at 36/45, tracking -0.025em, set as a pair: first line #fff, second #8a8a8a; nothing above 600
+          - Titles 16/22 at 600, -0.025em; body 15/24.5 at 400 in #8a8a8a; data Geist Mono 12/18; captions Geist Mono 11/16.5
+          - A panel is one #000 frame cut by 1px white-at-10% hairlines, radius 4: cells share lines, no gaps, no shadows
+          - Sections sit ≈ 180px apart, 3.5× the 52px between a heading and its panel; content column 84% of the width, set left
+          - Hover is colour only, 150ms cubic-bezier(.4,0,.2,1); entrances rise 12px over 900ms cubic-bezier(.16,1,.3,1)
+Swaps:    none: Geist, Geist Mono are open (OFL). The source's pixel face for three labels is left out; Geist Mono 20 stands in
+Avoid:    uppercase tracked labels as the default, bold weights, coloured gradients, glows, borders above 1px, a second accent
+Scale:    "Sheet · run status" is drawn at 1.85× the size the source shows its dashboard, so every value in it is 1.85× too
+By eye:   display size ≈ 96/100 at 500, -0.04em; mono label tracking ≈ 0.08em; press and focus states (not captured)
+-->
+
+<template id="source" data-name="Source · maritime.sh, first desktop screen" data-w="720">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink-soft); font: 12px/18px var(--taste-mono); }
+    img { display: block; width: 100%; height: auto; }
+    p { margin: 0; padding: 12px 16px; border-top: 1px solid var(--taste-line); }
+  </style>
+  <img src="source.png" alt="The source's first desktop screen: a centred headline over a field of white dots on black">
+  <p>maritime.sh · 1440 × 900 capture · 6 Dec 2026 · reference only</p>
+</template>
+
+<template id="palette" data-name="Palette · near-black, one grey, one blue" data-w="680">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 13px/18px var(--taste-sans); }
+    .wrap { padding: 32px; }
+    .strip { display: flex; height: 120px; border-radius: var(--taste-radius); overflow: hidden; outline: 1px solid var(--taste-line); }
+    .keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px 16px; margin-top: 24px; }
+    .keys i { display: block; width: 100%; height: 28px; border-radius: var(--taste-radius); margin-bottom: 8px; outline: 1px solid var(--taste-line); }
+    .hex { font: 12px/18px var(--taste-mono); }
+    .role { color: var(--taste-ink-soft); }
+  </style>
+  <div class="wrap">
+    <div class="strip">
+      <div style="flex:54;background:#0a0a0a"></div><div style="flex:22;background:#000"></div><div style="flex:3;background:#161618"></div><div style="flex:9;background:#8a8a8a"></div><div style="flex:3;background:#d4d4d4"></div><div style="flex:6;background:#fff"></div><div style="flex:3;background:#6b8ff0"></div>
+    </div>
+    <div class="keys">
+      <div><i style="background:#0a0a0a"></i><div class="hex">#0a0a0a</div><div class="role">ground · the page, 54%</div></div>
+      <div><i style="background:#000"></i><div class="hex">#000000</div><div class="role">panel · every framed surface, 22%</div></div>
+      <div><i style="background:#161618"></i><div class="hex">#161618 at 92%</div><div class="role">window · floating surfaces</div></div>
+      <div><i style="background:rgba(255,255,255,.1)"></i><div class="hex">#ffffff at 10%</div><div class="role">hairline · all frames, dividers</div></div>
+      <div><i style="background:#fff"></i><div class="hex">#ffffff</div><div class="role">ink · headings, titles, values</div></div>
+      <div><i style="background:#d4d4d4"></i><div class="hex">#d4d4d4</div><div class="role">ink · list items, terminal text</div></div>
+      <div><i style="background:#8a8a8a"></i><div class="hex">#8a8a8a</div><div class="role">ink · body, labels, second line</div></div>
+      <div><i style="background:#6b8ff0"></i><div class="hex">#6b8ff0</div><div class="role">accent · live dots, counted values</div></div>
+    </div>
+  </div>
+</template>
+
+<template id="fonts" data-name="Fonts · Geist and Geist Mono" data-w="680">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .card { padding: 32px; display: grid; grid-template-columns: auto 1fr; gap: 6px 28px; align-items: end; }
+    .card + .card { border-top: 1px solid var(--taste-line); }
+    .aa { font-size: 112px; line-height: .82; letter-spacing: -0.04em; font-weight: 400; }
+    .set { font-size: 15px; line-height: 22px; color: var(--taste-ink-soft); word-break: break-all; }
+    .weights { grid-column: 1 / -1; margin-top: 22px; border-top: 1px solid var(--taste-line); }
+    .weights div { display: flex; justify-content: space-between; align-items: baseline; padding: 10px 0; border-bottom: 1px solid var(--taste-line); font-size: 20px; letter-spacing: -0.025em; }
+    .weights span { font: 400 12px/18px var(--taste-mono); letter-spacing: 0; color: var(--taste-ink-soft); }
+    .name { grid-column: 1 / -1; margin-top: 14px; font: 12px/18px var(--taste-mono); color: var(--taste-ink-soft); }
+    .mono { font-family: var(--taste-mono); }
+    .mono .aa { letter-spacing: -0.02em; }
+    .mono .weights div { letter-spacing: 0; font-size: 16px; }
+  </style>
+  <div class="card">
+    <div class="aa">Aa</div>
+    <div class="set">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789</div>
+    <div class="weights">
+      <div style="font-weight:400">Leave the machine running <span>400 · headings, body, navigation</span></div>
+      <div style="font-weight:500">Leave the machine running <span>500 · buttons, display</span></div>
+      <div style="font-weight:600">Leave the machine running <span>600 · titles, bold lead-ins</span></div>
+    </div>
+    <div class="name">Geist · open licence, no swap</div>
+  </div>
+  <div class="card mono">
+    <div class="aa">Aa</div>
+    <div class="set">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789</div>
+    <div class="weights">
+      <div style="font-weight:400">step 412 · return 0.84 <span>400 · data, captions, terminal</span></div>
+    </div>
+    <div class="name">Geist Mono · open licence, no swap</div>
+  </div>
+</template>
+
+<template id="type-scale" data-name="Type scale · display to mono caption" data-w="720">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .row { display: grid; grid-template-columns: 1fr 200px; align-items: baseline; gap: 24px; padding: 14px 32px; border-top: 1px solid var(--taste-line); }
+    .row:first-child { border-top: 0; padding-top: 32px; }
+    .row:last-child { padding-bottom: 32px; }
+    .label { font: 11px/16.5px var(--taste-mono); color: var(--taste-ink-soft); }
+    .soft { color: var(--taste-ink-soft); }
+  </style>
+  <div class="row"><span style="font: 500 96px/100px var(--taste-sans); letter-spacing: -0.04em">Stay up.</span><span class="label">display · 500 · ≈96/100 · ≈−0.04em</span></div>
+  <div class="row"><span style="font: 400 36px/45px var(--taste-sans); letter-spacing: -0.025em">Runs take hours.<br><span class="soft">Timeouts take minutes.</span></span><span class="label">heading pair · 400 · 36/45 · −0.025em</span></div>
+  <div class="row"><span style="font: 400 22px/30px var(--taste-sans)">One place for a run to live, from first step to last.</span><span class="label">lead · 400 · ≈22/30 · 0</span></div>
+  <div class="row"><span style="font: 400 20px/28px var(--taste-mono)">Console</span><span class="label">mono title · 400 · ≈20/28 · 0</span></div>
+  <div class="row"><span class="soft" style="font: 400 18px/29.3px var(--taste-sans)"><b style="font-weight:600;color:var(--taste-ink)">Overnight sweeps.</b> Start forty seeds, close the laptop.</span><span class="label">large body · 400, lead-in 600 · 18/29.3</span></div>
+  <div class="row"><span style="font: 600 16px/22px var(--taste-sans); letter-spacing: -0.025em">It keeps its disk.</span><span class="label">title · 600 · 16/22 · −0.025em</span></div>
+  <div class="row"><span class="soft" style="font: 400 15px/24.5px var(--taste-sans)">Checkpoints, logs and caches are still there in the morning.</span><span class="label">body · 400 · 15/24.5 · 0</span></div>
+  <div class="row"><span class="soft" style="font: 400 14px/20px var(--taste-sans)">Runs &nbsp;&nbsp; Checkpoints &nbsp;&nbsp; Docs</span><span class="label">navigation, button · 400–500 · 14/20</span></div>
+  <div class="row"><span style="font: 400 12px/18px var(--taste-mono); color: var(--taste-ink-mid)">$ python eval.py --episodes 40</span><span class="label">mono data · 400 · 12/18 · 0</span></div>
+  <div class="row"><span class="soft" style="font: 400 11px/16.5px var(--taste-mono)">Left: cut off at the limit &nbsp; Right: still going</span><span class="label">mono caption · 400 · 11/16.5 · 0</span></div>
+  <div class="row"><span class="soft" style="font: 400 11px/16.5px var(--taste-mono); letter-spacing: .08em; text-transform: uppercase">Under the surface</span><span class="label">eyebrow · 400 · 11/16.5 · ≈+0.08em caps</span></div>
+</template>
+
+<template id="signature" data-name="Signature · a run's own desktop on the dot field" data-w="960">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .wrap { padding: 56px 48px 48px; }
+    h2 { margin: 0 0 52px; font: 400 36px/45px var(--taste-sans); letter-spacing: -0.025em; }
+    h2 span { display: block; color: var(--taste-ink-soft); }
+    .stage { position: relative; height: 400px; background: var(--taste-panel); overflow: hidden; }
+    canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    .win { position: absolute; background: rgba(22,22,24,.92); border: 1px solid var(--taste-line); border-radius: var(--taste-radius-lg); box-shadow: 0 24px 48px -24px rgba(0,0,0,.6); overflow: hidden; }
+    .bar { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-bottom: 1px solid var(--taste-line); font: 11px/16.5px var(--taste-mono); color: var(--taste-ink-soft); }
+    .bar i { width: 7px; height: 7px; border-radius: 50%; background: #4a4a4a; }
+    .bar b { font-weight: 400; margin-left: 8px; }
+    .files { left: 96px; top: 62px; width: 330px; height: 276px; }
+    .tree { padding: 10px 14px; font: 12px/23px var(--taste-sans); color: var(--taste-ink-mid); }
+    .tree div { display: flex; align-items: center; gap: 8px; }
+    .tree svg { width: 13px; height: 13px; flex: none; fill: none; stroke: #a1a1aa; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+    .tree .d1 { padding-left: 18px; } .tree .d2 { padding-left: 44px; }
+    .term { left: 468px; top: 122px; width: 400px; height: 236px; background: rgba(12,12,13,.94); }
+    .term .bar { padding-left: 12px; justify-content: flex-start; background: rgba(255,255,255,.04); }
+    .term .bar i:nth-child(1) { background: #ff5f57; } .term .bar i:nth-child(2) { background: #febc2e; } .term .bar i:nth-child(3) { background: #28c840; }
+    .term .bar b { flex: 1; text-align: center; margin: 0 40px 0 0; }
+    pre { margin: 0; padding: 12px 14px; font: 12px/18px var(--taste-mono); color: var(--taste-ink-mid); white-space: pre; }
+    pre s { text-decoration: none; color: var(--taste-ink-soft); }
+    pre em { font-style: normal; color: var(--taste-accent); }
+    .cur { display: inline-block; width: 7px; height: 13px; vertical-align: -2px; background: var(--taste-ink-mid); }
+    .note { left: 300px; top: 252px; width: 214px; background: rgba(24,24,27,.72); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); padding: 12px 14px; font: 11px/16.5px var(--taste-mono); color: var(--taste-ink-mid); }
+    .note u { text-decoration: none; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #7ee2a8; margin-right: 8px; }
+    .note hr { border: 0; height: 3px; border-radius: 2px; background: rgba(255,255,255,.22); margin: 10px 0 0; }
+    .note hr + hr { width: 62%; margin-top: 6px; }
+    .cap { margin: 24px 0 0; max-width: 620px; font: 400 18px/29.3px var(--taste-sans); color: var(--taste-ink-soft); }
+    .cap b { font-weight: 600; color: var(--taste-ink); }
+    .tags { margin-top: 10px; display: flex; gap: 16px; font: 400 14px/20px var(--taste-sans); color: var(--taste-ink-soft); }
+  </style>
+  <div class="wrap">
+    <h2>Give every run its own room.<span>Then leave the door open.</span></h2>
+    <div class="stage">
+      <canvas role="img" aria-label="A field of white dots drifting in soft bands across black"></canvas>
+      <div class="win files">
+        <div class="bar"><i></i><i></i><b>orchard · /data</b></div>
+        <div class="tree">
+          <div><svg viewBox="0 0 14 14"><path d="M3 5l4 4 4-4"/></svg><svg viewBox="0 0 14 14"><path d="M1.5 3.5h4l1.5 1.5h5.5v6.5h-11z"/></svg>orchard</div>
+          <div class="d1"><svg viewBox="0 0 14 14"><path d="M3 5l4 4 4-4"/></svg><svg viewBox="0 0 14 14"><path d="M1.5 3.5h4l1.5 1.5h5.5v6.5h-11z"/></svg>checkpoints</div>
+          <div class="d2"><svg viewBox="0 0 14 14"><path d="M3.5 1.5h5l2.5 2.5v8.500h-7.500z M5.500 7h3 M5.500 9.500h3"/></svg>step-412000.pt</div>
+          <div class="d1"><svg viewBox="0 0 14 14"><path d="M3 5l4 4 4-4"/></svg><svg viewBox="0 0 14 14"><path d="M1.5 3.5h4l1.5 1.5h5.5v6.5h-11z"/></svg>episodes</div>
+          <div class="d2"><svg viewBox="0 0 14 14"><path d="M3.5 1.5h5l2.5 2.5v8.500h-7.500z M5.500 7h3 M5.500 9.500h3"/></svg>round-014.parquet</div>
+          <div class="d2"><svg viewBox="0 0 14 14"><path d="M3.5 1.5h5l2.5 2.5v8.500h-7.500z M5.500 7h3 M5.500 9.500h3"/></svg>notes.md</div>
+          <div class="d1"><svg viewBox="0 0 14 14"><path d="M3 5l4 4 4-4"/></svg><svg viewBox="0 0 14 14"><path d="M1.5 3.5h4l1.5 1.5h5.5v6.5h-11z"/></svg>logs</div>
+          <div class="d2"><svg viewBox="0 0 14 14"><path d="M3.5 1.5h5l2.5 2.5v8.500h-7.500z M5.500 7h3 M5.500 9.500h3"/></svg>2026-12.log</div>
+        </div>
+      </div>
+      <div class="win term">
+        <div class="bar"><i></i><i></i><i></i><b>root@orchard: ~/runs</b></div>
+<pre>$ python eval.py --episodes 40
+<s>episode 12 · 1028 steps · return</s> <em>0.84</em>
+<s>episode 13 · 0964 steps · return</s> <em>0.79</em>
+<s>saved</s> checkpoints/step-412000.pt
+$ <span class="cur"></span></pre>
+      </div>
+      <div class="win note"><u></u>awake · 6 h 12 m<hr><hr></div>
+    </div>
+    <p class="cap"><b>Long evaluations.</b> Install anything, write to disk, and find it all where you left it tomorrow.</p>
+    <div class="tags"><span>Linux boxes</span><span>Persistent disks</span></div>
+  </div>
+</template>
+<script>
+  taste.setup('signature', (root) => tasteDither(root.querySelector('canvas'), tasteCloud(41, 1.2), { pitch: 5, dot: 3, ink: 'rgba(255,255,255,.42)' }))
+</script>
+
+<template id="button" data-name="Button · primary, secondary and pill, every state" data-w="720">
+  <style>
+    :host { display: block; background: var(--taste-panel); font-family: var(--taste-sans); }
+    .grid { display: grid; grid-template-columns: repeat(4, auto); justify-content: start; gap: 18px 20px; padding: 32px; align-items: center; }
+    .label { font: 11px/16.5px var(--taste-mono); color: var(--taste-ink-soft); }
+    button { display: inline-flex; align-items: center; gap: 10px; height: 44px; padding: 0 24px; font: 500 14px/20px var(--taste-sans); border-radius: var(--taste-radius); cursor: pointer; white-space: nowrap;
+             transition: color 150ms var(--taste-ease), background-color 150ms var(--taste-ease), border-color 150ms var(--taste-ease); }
+    button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    .primary { color: #111; background: #fff; border: 1px solid #fff; }
+    .primary:hover, .primary.is-hover { background: #e5e5e5; border-color: #e5e5e5; }
+    .primary:active, .primary.is-press { background: #d4d4d4; border-color: #d4d4d4; }
+    .secondary { color: #fff; font-weight: 600; background: rgba(0,0,0,.2); border: 1px solid rgba(255,255,255,.15); }
+    .secondary:hover, .secondary.is-hover { background: var(--taste-raise); border-color: var(--taste-line-strong); }
+    .secondary:active, .secondary.is-press { background: rgba(255,255,255,.1); }
+    .pill { color: #e4e4e7; background: rgba(24,24,27,.72); border: 1px solid var(--taste-line-strong); border-radius: 9999px; padding: 0 20px; }
+    .pill:hover, .pill.is-hover { color: #fff; background: rgba(39,39,42,.8); }
+    .pill:active, .pill.is-press { background: rgba(52,52,56,.8); }
+    .small { height: 36px; padding: 0 16px; border-radius: 8px; }
+    button:focus-visible, button.is-focus { outline: 2px solid var(--taste-accent); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+  </style>
+  <div class="grid">
+    <span class="label">rest</span><span class="label">hover</span><span class="label">press</span><span class="label">focus</span>
+    <button class="primary" type="button">Start a run <svg viewBox="0 0 14 14"><path d="M2 7h10M8 3l4 4-4 4"/></svg></button><button class="primary is-hover" type="button">Start a run <svg viewBox="0 0 14 14"><path d="M2 7h10M8 3l4 4-4 4"/></svg></button><button class="primary is-press" type="button">Start a run <svg viewBox="0 0 14 14"><path d="M2 7h10M8 3l4 4-4 4"/></svg></button><button class="primary is-focus" type="button">Start a run <svg viewBox="0 0 14 14"><path d="M2 7h10M8 3l4 4-4 4"/></svg></button>
+    <button class="secondary" type="button">Read the guide</button><button class="secondary is-hover" type="button">Read the guide</button><button class="secondary is-press" type="button">Read the guide</button><button class="secondary is-focus" type="button">Read the guide</button>
+    <button class="pill" type="button"><svg viewBox="0 0 14 14"><rect x="4.500" y="4.500" width="8" height="8" rx="1.500"/><path d="M9.500 2.500v-1h-8v8h1"/></svg>Copy setup</button><button class="pill is-hover" type="button"><svg viewBox="0 0 14 14"><rect x="4.500" y="4.500" width="8" height="8" rx="1.500"/><path d="M9.500 2.500v-1h-8v8h1"/></svg>Copy setup</button><button class="pill is-press" type="button"><svg viewBox="0 0 14 14"><rect x="4.500" y="4.500" width="8" height="8" rx="1.500"/><path d="M9.500 2.500v-1h-8v8h1"/></svg>Copy setup</button><button class="pill is-focus" type="button"><svg viewBox="0 0 14 14"><rect x="4.500" y="4.500" width="8" height="8" rx="1.500"/><path d="M9.500 2.500v-1h-8v8h1"/></svg>Copy setup</button>
+    <button class="primary small" type="button">Sign in <svg viewBox="0 0 14 14"><path d="M2 7h10M8 3l4 4-4 4"/></svg></button><button class="primary small is-hover" type="button">Sign in <svg viewBox="0 0 14 14"><path d="M2 7h10M8 3l4 4-4 4"/></svg></button><button class="primary small is-press" type="button">Sign in <svg viewBox="0 0 14 14"><path d="M2 7h10M8 3l4 4-4 4"/></svg></button><button class="primary small is-focus" type="button">Sign in <svg viewBox="0 0 14 14"><path d="M2 7h10M8 3l4 4-4 4"/></svg></button>
+  </div>
+</template>
+
+<template id="card" data-name="Card · dotted picture, caption strip, title and body" data-w="720">
+  <style>
+    :host { display: block; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .wrap { padding: 32px; }
+    .frame { display: grid; grid-template-columns: 1fr 1fr; background: var(--taste-panel); border: 1px solid var(--taste-line); border-radius: var(--taste-radius); overflow: hidden; }
+    .cell + .cell { border-left: 1px solid var(--taste-line); }
+    canvas { display: block; width: 100%; height: 190px; }
+    .strip { display: flex; justify-content: space-between; padding: 8px 16px 14px; font: 11px/16.5px var(--taste-mono); color: var(--taste-ink-soft); border-bottom: 1px solid var(--taste-line); }
+    .body { padding: 32px; }
+    h3 { margin: 0 0 10px; font: 600 16px/22px var(--taste-sans); letter-spacing: -0.025em; color: var(--taste-ink); }
+    p { margin: 0; font: 400 15px/24.5px var(--taste-sans); color: var(--taste-ink-soft); }
+  </style>
+  <div class="wrap"><div class="frame">
+    <div class="cell">
+      <canvas data-pic="stack" role="img" aria-label="Two boxes stacked, drawn in dots, lit from above"></canvas>
+      <div class="strip"><span>Night passes</span><span>The disk stays</span></div>
+      <div class="body"><h3>It remembers.</h3><p>Weights, replays and caches are still on the disk when the next job starts.</p></div>
+    </div>
+    <div class="cell">
+      <canvas data-pic="rows" role="img" aria-label="Three separate boxes in their own outlined bays, drawn in dots"></canvas>
+      <div class="strip"><span>Shared: it leaks</span><span>Own box: it holds</span></div>
+      <div class="body"><h3>It keeps to itself.</h3><p>One kernel per run, so a crashed policy never takes its neighbours with it.</p></div>
+    </div>
+  </div></div>
+</template>
+<script>
+  taste.setup('card', (root) => {
+    const pics = {
+      stack: (g, w, h) => { tasteBox(g, w / 2 + 14, h / 2 + 34, 46, [.62, .4, .2]); tasteBox(g, w / 2 - 6, h / 2 - 22, 34) },
+      rows: (g, w, h) => {
+        for (let i = 0; i < 3; i++) {
+          const x = w / 2 + (i - 1) * 78
+          g.strokeStyle = 'rgb(150,150,150)'; g.lineWidth = 2; g.strokeRect(x - 30, h / 2 - 52, 60, 104)
+          tasteBox(g, x, h / 2 + 2, 20)
+        }
+      },
+    }
+    const offs = [...root.querySelectorAll('canvas')].map((c) => tasteDither(c, pics[c.dataset.pic], { pitch: 2, dot: 1, ink: 'rgba(255,255,255,.8)' }))
+    return () => offs.forEach((f) => f())
+  })
+</script>
+
+<template id="list" data-name="List · numbered rail, rest, hover and current" data-w="560">
+  <style>
+    :host { display: block; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .wrap { padding: 32px 40px; }
+    .eyebrow { margin: 0 0 6px; font: 400 11px/16.5px var(--taste-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--taste-ink-soft); }
+    .eyebrow.live { color: var(--taste-accent); margin-top: 20px; }
+    ul { list-style: none; margin: 0; padding: 0; border-left: 2px solid #1b1b1b; }
+    a { display: flex; align-items: baseline; justify-content: space-between; margin-left: -2px; padding: 16px 8px 16px 18px; border-left: 2px solid transparent; text-decoration: none; cursor: pointer;
+        font: 600 16px/22px var(--taste-sans); letter-spacing: -0.025em; color: #a8a8a8; transition: color 150ms var(--taste-ease), border-color 150ms var(--taste-ease); }
+    a span { font: 400 10px/14px var(--taste-mono); letter-spacing: 0; color: #676767; }
+    a:hover, a.is-hover { color: var(--taste-ink); }
+    a[aria-current], a.is-current { color: var(--taste-ink); border-left-color: var(--taste-accent); }
+    a:focus-visible { outline: 2px solid var(--taste-accent); outline-offset: -2px; }
+    @media (prefers-reduced-motion: reduce) { a { transition: none; } }
+  </style>
+  <div class="wrap">
+    <p class="eyebrow">What you see</p>
+    <ul><li><a href="#" onclick="return false">The replay</a></li></ul>
+    <p class="eyebrow live">Under the surface</p>
+    <ul>
+      <li><a href="#" onclick="return false" aria-current="true">Value estimates per frame <span>01</span></a></li>
+      <li><a href="#" onclick="return false" class="is-hover">Line of sight and utility <span>02</span></a></li>
+      <li><a href="#" onclick="return false">Dreamed branches <span>03</span></a></li>
+      <li><a href="#" onclick="return false">Checkpoints and recovery <span>04</span></a></li>
+    </ul>
+  </div>
+</template>
+
+<template id="sheet" data-name="Sheet · run status, tiles, table, tabs and inputs" data-w="720">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .wrap { padding: 32px; }
+    .head { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
+    .head h3 { margin: 0; font: 600 22px/28px var(--taste-sans); letter-spacing: -0.025em; }
+    .head .state { font: 400 13px/18px var(--taste-sans); color: var(--taste-ink-mid); }
+    .head .sp { flex: 1; }
+    .sub { margin: 0 0 24px; font: 400 13px/18px var(--taste-sans); color: var(--taste-ink-soft); }
+    .sub code { font: 12px/18px var(--taste-mono); color: var(--taste-ink-faint); margin-left: 8px; }
+    button, input { font: 500 13px/18px var(--taste-sans); border-radius: 6px; transition: color 150ms var(--taste-ease), background-color 150ms var(--taste-ease), border-color 150ms var(--taste-ease); }
+    button { height: 32px; padding: 0 14px; cursor: pointer; }
+    .ghost { color: var(--taste-ink-mid); background: transparent; border: 1px solid var(--taste-line); }
+    .ghost:hover { color: #fff; background: var(--taste-raise); }
+    .solid { color: #111; background: #fff; border: 1px solid #fff; }
+    .solid:hover { background: #e5e5e5; border-color: #e5e5e5; }
+    button:focus-visible, input:focus-visible { outline: 2px solid var(--taste-accent); outline-offset: 2px; }
+    .panel { background: var(--taste-panel); border: 1px solid var(--taste-line); border-radius: 8px; overflow: hidden; }
+    .panel + .panel { margin-top: 16px; }
+    .tiles { display: grid; grid-template-columns: repeat(5, 1fr); }
+    .tile { padding: 16px 18px; }
+    .tile + .tile { border-left: 1px solid var(--taste-line); }
+    .k { font: 400 12px/18px var(--taste-sans); color: var(--taste-ink-soft); }
+    .v { margin-top: 6px; font: 400 14px/20px var(--taste-mono); color: var(--taste-ink); }
+    .v i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--taste-accent); margin-right: 8px; vertical-align: 2px; }
+    .ph { display: flex; align-items: baseline; justify-content: space-between; padding: 16px 18px; border-bottom: 1px solid var(--taste-line); }
+    .ph b { font: 600 15px/20px var(--taste-sans); letter-spacing: -0.025em; }
+    .ph span { font: 400 12px/18px var(--taste-sans); color: var(--taste-ink-soft); }
+    table { width: 100%; border-collapse: collapse; }
+    th { text-align: left; padding: 10px 18px; font: 400 12px/18px var(--taste-sans); color: var(--taste-ink-soft); border-bottom: 1px solid var(--taste-line); }
+    td { padding: 12px 18px; font: 400 13px/18px var(--taste-mono); color: var(--taste-ink-mid); border-bottom: 1px solid var(--taste-line); }
+    td:first-child { color: var(--taste-ink); }
+    td i { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--taste-ink-faint); margin-right: 10px; vertical-align: 2px; }
+    tr.live td i { background: var(--taste-accent); }
+    .num { text-align: right; }
+    tbody tr { transition: background-color 150ms var(--taste-ease); }
+    tbody tr:hover, tbody tr.is-hover { background: rgba(255,255,255,.035); }
+    .foot { display: flex; align-items: center; gap: 10px; padding: 12px 18px; font: 400 13px/18px var(--taste-sans); color: var(--taste-ink-soft); }
+    input { width: 56px; height: 28px; padding: 0 10px; color: var(--taste-ink); font: 400 13px/18px var(--taste-mono); background: rgba(255,255,255,.04); border: 1px solid var(--taste-line); }
+    .foot .sp { flex: 1; }
+    .tabs { display: flex; gap: 4px; margin-top: 20px; }
+    .tabs button { height: 30px; padding: 0 12px; color: var(--taste-ink-soft); background: transparent; border: 0; }
+    .tabs button:hover { color: var(--taste-ink); }
+    .tabs button[aria-selected="true"] { color: var(--taste-ink); background: var(--taste-raise); }
+    @media (prefers-reduced-motion: reduce) { button, input, tbody tr { transition: none; } }
+  </style>
+  <div class="wrap">
+    <div class="head"><h3>orchard-eval</h3><span class="state">Active</span><span class="sp"></span><button class="ghost" type="button">Pause</button><button class="solid" type="button">Open console</button></div>
+    <p class="sub">Evaluation box<code>a41c9e02</code></p>
+    <div class="panel tiles">
+      <div class="tile"><div class="k">Status</div><div class="v"><i></i>Active</div></div>
+      <div class="tile"><div class="k">Uptime</div><div class="v">6h 12m</div></div>
+      <div class="tile"><div class="k">Episodes</div><div class="v">412</div></div>
+      <div class="tile"><div class="k">Compute</div><div class="v">38m</div></div>
+      <div class="tile"><div class="k">Last active</div><div class="v">8s ago</div></div>
+    </div>
+    <div class="panel">
+      <div class="ph"><b>Workers</b><span>3 instances</span></div>
+      <table>
+        <thead><tr><th>Instance</th><th>Seed</th><th class="num">Steps</th><th class="num">Return</th></tr></thead>
+        <tbody>
+          <tr class="live"><td><i></i>eval-1</td><td>1337</td><td class="num">1,028</td><td class="num">0.84</td></tr>
+          <tr class="live is-hover"><td><i></i>eval-2</td><td>2024</td><td class="num">964</td><td class="num">0.79</td></tr>
+          <tr><td><i></i>eval-3</td><td>4096</td><td class="num">–</td><td class="num">–</td></tr>
+        </tbody>
+      </table>
+      <div class="foot">Keep warm <input type="text" value="0" aria-label="Keep warm"> Max <input type="text" value="25" aria-label="Max instances"><span class="sp"></span>Updated 8 seconds ago</div>
+    </div>
+    <div class="tabs" role="tablist"><button type="button" role="tab" aria-selected="true">Logs</button><button type="button" role="tab" aria-selected="false">Builds</button><button type="button" role="tab" aria-selected="false">Files</button></div>
+  </div>
+</template>
+
+<template id="meter" data-name="Meter · occupancy grid with counted totals" data-w="520">
+  <style>
+    :host { display: block; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .wrap { padding: 32px; }
+    .frame { background: var(--taste-panel); border: 1px solid var(--taste-line); border-radius: var(--taste-radius); overflow: hidden; }
+    .top { display: flex; justify-content: space-between; padding: 12px 20px; font: 400 12px/18px var(--taste-mono); color: var(--taste-ink-soft); border-bottom: 1px solid var(--taste-line); }
+    .top i { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--taste-accent); margin-right: 9px; vertical-align: 2px; }
+    .grid { display: grid; grid-template-columns: repeat(28, 10px); gap: 5px; padding: 30px 20px; justify-content: center; }
+    .grid b { width: 10px; height: 10px; background: #212121; }
+    .grid b.on { background: var(--taste-accent); }
+    .grid b.me { background: #fff; }
+    .totals { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--taste-line); }
+    .totals div { padding: 18px 20px 20px; }
+    .totals div + div { border-left: 1px solid var(--taste-line); }
+    .n { font: 400 24px/30px var(--taste-sans); letter-spacing: -0.025em; color: var(--taste-ink); }
+    .n.acc { color: var(--taste-accent); }
+    .c { font: 400 14px/20px var(--taste-sans); color: var(--taste-ink-soft); }
+  </style>
+  <div class="wrap"><div class="frame">
+    <div class="top"><span><i></i>One pool</span><span>32 cores · 128 GB</span></div>
+    <div class="grid" role="img" aria-label="A grid of dark squares; a few are blue for runs that are awake and one is white for yours"></div>
+    <div class="totals"><div><div class="n">392</div><div class="c">runs parked on it</div></div><div><div class="n acc">17</div><div class="c">stepping right now</div></div></div>
+  </div></div>
+</template>
+<script>
+  taste.setup('meter', (root) => {
+    const grid = root.querySelector('.grid'), on = new Set([9, 31, 44, 60, 77, 95, 118, 133, 150, 171, 189, 204, 226, 247, 263, 288, 301]), me = 216
+    for (let i = 0; i < 28 * 14; i++) { const b = document.createElement('b'); if (i === me) b.className = 'me'; else if (on.has(i)) b.className = 'on'; grid.appendChild(b) }
+  })
+</script>
+
+<template id="rise" data-name="Motion · cells rise 12px into place" data-w="560" data-h="250">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .row { display: grid; grid-template-columns: repeat(3, 1fr); margin: 40px 32px 0; background: var(--taste-panel); border: 1px solid var(--taste-line); border-radius: var(--taste-radius); }
+    .cell { padding: 22px 20px 24px; }
+    .cell + .cell { border-left: 1px solid var(--taste-line); }
+    .cell > * { opacity: 0; transform: translateY(12px); }
+    .on .cell > * { opacity: 1; transform: none; transition: opacity 900ms var(--taste-ease-rise), transform 900ms var(--taste-ease-rise); }
+    .on .cell:nth-child(2) > * { transition-delay: 80ms; }
+    .on .cell:nth-child(3) > * { transition-delay: 160ms; }
+    .k { font: 400 11px/16.5px var(--taste-mono); color: var(--taste-ink-soft); }
+    .t { margin-top: 8px; font: 600 16px/22px var(--taste-sans); letter-spacing: -0.025em; color: var(--taste-ink); }
+    .pause { position: absolute; right: 28px; bottom: 20px; font: 400 12px/18px var(--taste-mono); background: none; border: 0; padding: 4px; color: var(--taste-ink-soft); cursor: pointer; }
+    .pause:hover { color: var(--taste-ink); }
+    .pause:focus-visible { outline: 2px solid var(--taste-accent); outline-offset: 2px; border-radius: 2px; }
+    @media (prefers-reduced-motion: reduce) { .cell > *, .on .cell > * { opacity: 1; transform: none; transition: none; } }
+  </style>
+  <div class="row">
+    <div class="cell"><div class="k">01</div><div class="t">Boot</div></div>
+    <div class="cell"><div class="k">02</div><div class="t">Step</div></div>
+    <div class="cell"><div class="k">03</div><div class="t">Park</div></div>
+  </div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('rise', (root) => {
+    const row = root.querySelector('.row'), btn = root.querySelector('.pause')
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { row.classList.add('on'); btn.hidden = true; return }
+    let on = false, paused = false
+    const tick = () => { if (paused) return; on = !on; row.classList.toggle('on', on) }
+    tick()
+    const id = setInterval(tick, 2400) // rise, hold, reset, hold
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause' })
+    return () => clearInterval(id)
+  })
+</script>
+
+<template id="application" data-name="Application · a round inspector the source never had" data-w="640">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .wrap { padding: 32px; }
+    h3 { margin: 0 0 24px; font: 400 24px/30px var(--taste-sans); letter-spacing: -0.025em; }
+    h3 span { display: block; color: var(--taste-ink-soft); }
+    .frame { background: var(--taste-panel); border: 1px solid var(--taste-line); border-radius: var(--taste-radius); overflow: hidden; }
+    .top { display: flex; justify-content: space-between; padding: 12px 20px; font: 400 12px/18px var(--taste-mono); color: var(--taste-ink-soft); border-bottom: 1px solid var(--taste-line); }
+    .top i { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--taste-accent); margin-right: 9px; vertical-align: 2px; }
+    .tiles { display: grid; grid-template-columns: repeat(3, 1fr); border-bottom: 1px solid var(--taste-line); }
+    .tiles > div { padding: 18px 20px 20px; }
+    .tiles > div + div { border-left: 1px solid var(--taste-line); }
+    .k { font: 400 12px/18px var(--taste-sans); color: var(--taste-ink-soft); }
+    .n { margin-top: 4px; font: 400 24px/30px var(--taste-sans); letter-spacing: -0.025em; font-variant-numeric: tabular-nums; }
+    .n.acc { color: var(--taste-accent); }
+    .chart { padding: 18px 20px 10px; border-bottom: 1px solid var(--taste-line); }
+    .chart .hd { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; }
+    .chart b { font: 600 15px/20px var(--taste-sans); letter-spacing: -0.025em; }
+    .chart .hd span { font: 400 12px/18px var(--taste-mono); color: var(--taste-ink-soft); }
+    svg.plot { display: block; width: 100%; height: 110px; }
+    .axis { display: flex; justify-content: space-between; margin-top: 6px; font: 400 11px/16.5px var(--taste-mono); color: var(--taste-ink-faint); }
+    .bar { display: flex; align-items: center; gap: 10px; padding: 14px 20px; }
+    button { height: 36px; padding: 0 16px; font: 500 14px/20px var(--taste-sans); border-radius: var(--taste-radius); cursor: pointer;
+             transition: color 150ms var(--taste-ease), background-color 150ms var(--taste-ease), border-color 150ms var(--taste-ease); }
+    .solid { color: #111; background: #fff; border: 1px solid #fff; min-width: 76px; }
+    .solid:hover { background: #e5e5e5; border-color: #e5e5e5; }
+    .ghost { color: var(--taste-ink-mid); background: transparent; border: 1px solid var(--taste-line); font: 400 13px/18px var(--taste-mono); padding: 0 12px; }
+    .ghost:hover { color: #fff; background: var(--taste-raise); border-color: var(--taste-line-strong); }
+    button:focus-visible, input:focus-visible { outline: 2px solid var(--taste-accent); outline-offset: 2px; }
+    input[type=range] { flex: 1; margin: 0 6px; height: 16px; -webkit-appearance: none; appearance: none; background: transparent; cursor: pointer; }
+    input[type=range]::-webkit-slider-runnable-track { height: 1px; background: linear-gradient(90deg, #fff 36%, rgba(255,255,255,.25) 36%); }
+    input[type=range]::-moz-range-track { height: 1px; background: linear-gradient(90deg, #fff 36%, rgba(255,255,255,.25) 36%); }
+    input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 10px; height: 10px; margin-top: -5px; border-radius: 50%; background: #fff; }
+    input[type=range]::-moz-range-thumb { width: 10px; height: 10px; border: 0; border-radius: 50%; background: #fff; }
+    .read { font: 400 12px/18px var(--taste-mono); color: var(--taste-ink-soft); white-space: nowrap; }
+    @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+  </style>
+  <div class="wrap">
+    <h3>Watch what the policy saw.<span>Then scrub back and ask why.</span></h3>
+    <div class="frame">
+      <div class="top"><span><i></i>Round 14 of 24</span><span>ancient · 64.3 s · 16 Hz</span></div>
+      <div class="tiles">
+        <div><div class="k">Win chance</div><div class="n acc">38.1%</div></div>
+        <div><div class="k">Player value</div><div class="n">+0.003</div></div>
+        <div><div class="k">Advantage</div><div class="n">−0.009</div></div>
+      </div>
+      <div class="chart">
+        <div class="hd"><b>Win chance over the round</b><span>step 372 · 23.2 s</span></div>
+        <svg class="plot" viewBox="0 0 560 110" preserveAspectRatio="none" role="img" aria-label="A blue line that holds near the middle, drops, spikes once and ends high">
+          <path d="M0 55.500H560" stroke="rgba(255,255,255,.1)" stroke-dasharray="3 4" fill="none"/>
+          <path d="M0 .500H560M0 109.500H560" stroke="rgba(255,255,255,.1)" fill="none"/>
+          <path d="M0 62 L40 58 L80 50 L104 44 L108 82 L150 88 L196 92 L200 16 L212 18 L216 90 L270 86 L300 78 L304 94 L360 92 L420 90 L424 18 L470 14 L520 16 L560 12" fill="none" stroke="#6b8ff0" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
+          <path d="M201.500 0V110" stroke="#fff" stroke-width="1" vector-effect="non-scaling-stroke"/>
+        </svg>
+        <div class="axis"><span>0:00</span><span>0:20</span><span>0:40</span><span>1:00</span></div>
+      </div>
+      <div class="bar">
+        <button class="solid" type="button">Play</button><button class="ghost" type="button" aria-label="Back one frame">−1</button><button class="ghost" type="button" aria-label="Forward one frame">+1</button>
+        <input type="range" min="0" max="1028" value="372" aria-label="Scrub the round">
+        <span class="read">372 / 1028</span>
+      </div>
+    </div>
+  </div>
+</template>
+</body>
+</html>
