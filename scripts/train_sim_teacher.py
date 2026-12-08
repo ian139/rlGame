@@ -1,0 +1,245 @@
+"""Train a privileged state-based teacher with PPO in the fast simulator.
+
+The policy sees the simulator's "privileged" observation (true state of every player) and
+emits the live action space: 65 mu-law pitch bins, 65 mu-law yaw bins and the 12 buttons
+(only movement, fire and reload are trainable; the rest stay released). Opponents are the
+simulator's scripted bots; rewards are the shared live reward terms.
+
+Provisional: the simulator's combat has not been validated against live CS2 yet (see
+`scripts/validate_fast_sim.py` and `validate_fast_sim_live.py`), so treat anything this
+teacher learns about shooting as unverified.
+
+Usage: python scripts/train_sim_teacher.py --out runs/sim_teacher_v0 --minutes 15
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from cs2rl.sim.env import GF, FastSimConfig, FastSimVecEnv, default_sim_scenarios
+
+TRAINABLE_BUTTONS = (0, 1, 2, 3, 4, 5, 6, 7, 9)  # forward back left right jump duck walk fire reload
+EV_ROUND_END = 3
+
+
+class TeacherPolicy(nn.Module):
+    def __init__(self, obs_dim: int, hidden: int = 256) -> None:
+        super().__init__()
+        self.trunk = nn.Sequential(
+            nn.Linear(obs_dim, hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh()
+        )
+        self.pitch = nn.Linear(hidden, 65)
+        self.yaw = nn.Linear(hidden, 65)
+        self.buttons = nn.Linear(hidden, len(TRAINABLE_BUTTONS))
+        self.value = nn.Linear(hidden, 1)
+        for head in (self.pitch, self.yaw, self.buttons):
+            nn.init.normal_(head.weight, std=0.01)
+            nn.init.zeros_(head.bias)
+
+    def dists(self, obs: torch.Tensor):
+        h = self.trunk(obs)
+        return (
+            torch.distributions.Categorical(logits=self.pitch(h)),
+            torch.distributions.Categorical(logits=self.yaw(h)),
+            torch.distributions.Bernoulli(logits=self.buttons(h)),
+            self.value(h).squeeze(-1),
+        )
+
+    def act(self, obs: torch.Tensor, greedy: bool = False):
+        dp, dy, db, v = self.dists(obs)
+        if greedy:
+            pitch, yaw, btn = dp.logits.argmax(-1), dy.logits.argmax(-1), (db.logits > 0).float()
+        else:
+            pitch, yaw, btn = dp.sample(), dy.sample(), db.sample()
+        logp = dp.log_prob(pitch) + dy.log_prob(yaw) + db.log_prob(btn).sum(-1)
+        return pitch, yaw, btn, logp, v
+
+    def evaluate(self, obs, pitch, yaw, btn):
+        dp, dy, db, v = self.dists(obs)
+        logp = dp.log_prob(pitch) + dy.log_prob(yaw) + db.log_prob(btn).sum(-1)
+        ent = dp.entropy() + dy.entropy() + db.entropy().sum(-1)
+        return logp, ent, v
+
+
+def to_env_action(pitch: torch.Tensor, yaw: torch.Tensor, btn: torch.Tensor) -> dict[str, np.ndarray]:
+    buttons = np.zeros((len(pitch), 12), dtype=np.float32)
+    buttons[:, TRAINABLE_BUTTONS] = btn.cpu().numpy()
+    return {"pitch_bin": pitch.cpu().numpy(), "yaw_bin": yaw.cpu().numpy(), "buttons": buttons}
+
+
+class EpisodeStats:
+    """Episode outcomes from the step outputs (the env auto-resets, so read events, not state)."""
+
+    def __init__(self, n: int) -> None:
+        self.ret = np.zeros(n)
+        self.reset()
+
+    def reset(self) -> None:
+        self.returns: list[float] = []
+        self.wins = self.losses = self.timeouts = 0
+
+    def update(self, env: FastSimVecEnv, ego_team: np.ndarray, reward: np.ndarray, term: np.ndarray, trunc: np.ndarray) -> None:
+        self.ret += reward
+        done = (term | trunc).astype(bool)
+        for b in np.flatnonzero(done):
+            winner = 0
+            for row in env.events[b, : env.n_events[b]]:
+                if int(row[0]) == EV_ROUND_END:
+                    winner = int(row[7])
+            if trunc[b]:
+                self.timeouts += 1
+            elif winner == int(ego_team[b]):
+                self.wins += 1
+            else:
+                self.losses += 1  # ego died or the enemy team won
+            self.returns.append(float(self.ret[b]))
+            self.ret[b] = 0.0
+
+    def summary(self) -> dict[str, float]:
+        n = self.wins + self.losses + self.timeouts
+        if n == 0:
+            raise RuntimeError("no episodes finished in this window")
+        return {
+            "episodes": n,
+            "win_rate": self.wins / n,
+            "loss_rate": self.losses / n,
+            "timeout_rate": self.timeouts / n,
+            "mean_return": float(np.mean(self.returns)),
+        }
+
+
+def evaluate(env: FastSimVecEnv, policy: TeacherPolicy, device: torch.device, steps: int, seed: int) -> dict[str, float]:
+    obs, _ = env.reset(seed)
+    stats = EpisodeStats(env.num_envs)
+    for _ in range(steps):
+        ego_team = env.globals[:, GF["ego_team"]].copy()
+        with torch.no_grad():
+            pitch, yaw, btn, _, _ = policy.act(torch.from_numpy(obs).to(device))
+        obs, reward, term, trunc, _ = env.step(to_env_action(pitch, yaw, btn))
+        stats.update(env, ego_team, reward, term, trunc)
+    return stats.summary()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", type=str, required=True)
+    ap.add_argument("--minutes", type=float, default=15.0)
+    ap.add_argument("--num-envs", type=int, default=4096)
+    ap.add_argument("--rollout", type=int, default=64)
+    ap.add_argument("--kind", choices=["duel", "all"], default="duel")
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--gamma", type=float, default=0.995)
+    ap.add_argument("--lam", type=float, default=0.95)
+    ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--minibatches", type=int, default=8)
+    ap.add_argument("--ent-coef", type=float, default=0.003)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--device", type=str, default="mps" if torch.backends.mps.is_available() else "cpu")
+    args = ap.parse_args()
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(args.seed)
+    device = torch.device(args.device)
+    names = tuple(s.name for s in default_sim_scenarios() if args.kind == "all" or s.kind == "duel")
+    env = FastSimVecEnv(FastSimConfig(num_envs=args.num_envs, scenario_names=names, seed=args.seed, obs_mode="privileged"))
+    policy = TeacherPolicy(env.obs_dim).to(device)
+    opt = torch.optim.Adam(policy.parameters(), lr=args.lr, eps=1e-5)
+    b, t = args.num_envs, args.rollout
+    (out / "config.json").write_text(json.dumps({**vars(args), "scenarios": names, "obs_dim": env.obs_dim, "mesh": env.mesh_source}, indent=1))
+
+    baseline = evaluate(env, policy, device, 400, seed=10_000)
+    print(f"untrained policy: {baseline}", flush=True)
+    log = (out / "metrics.jsonl").open("w")
+    log.write(json.dumps({"update": 0, "env_steps": 0, **baseline}) + "\n")
+
+    obs_np, _ = env.reset(args.seed)
+    stats = EpisodeStats(b)
+    obs_buf = torch.zeros((t, b, env.obs_dim), device=device)
+    pitch_buf = torch.zeros((t, b), dtype=torch.long, device=device)
+    yaw_buf = torch.zeros((t, b), dtype=torch.long, device=device)
+    btn_buf = torch.zeros((t, b, len(TRAINABLE_BUTTONS)), device=device)
+    logp_buf = torch.zeros((t, b), device=device)
+    val_buf = torch.zeros((t, b), device=device)
+    rew_buf = torch.zeros((t, b), device=device)
+    term_buf = torch.zeros((t, b), device=device)
+    trunc_buf = torch.zeros((t, b), device=device)
+
+    start = time.time()
+    update = 0
+    env_steps = 0
+    while time.time() - start < args.minutes * 60:
+        update += 1
+        stats.reset()
+        for i in range(t):
+            obs = torch.from_numpy(obs_np).to(device)
+            ego_team = env.globals[:, GF["ego_team"]].copy()
+            with torch.no_grad():
+                pitch, yaw, btn, logp, val = policy.act(obs)
+            obs_np, reward, term, trunc, _ = env.step(to_env_action(pitch, yaw, btn))
+            stats.update(env, ego_team, reward, term, trunc)
+            obs_buf[i], pitch_buf[i], yaw_buf[i], btn_buf[i], logp_buf[i], val_buf[i] = obs, pitch, yaw, btn, logp, val
+            rew_buf[i] = torch.from_numpy(reward.copy()).to(device)
+            term_buf[i] = torch.from_numpy(term.astype(np.float32)).to(device)
+            trunc_buf[i] = torch.from_numpy(trunc.astype(np.float32)).to(device)
+        env_steps += t * b
+        with torch.no_grad():
+            _, _, _, last_val = policy.dists(torch.from_numpy(obs_np).to(device))
+            adv = torch.zeros((t, b), device=device)
+            gae = torch.zeros(b, device=device)
+            for i in reversed(range(t)):
+                next_val = last_val if i == t - 1 else val_buf[i + 1]
+                # Terminated: no bootstrap. Truncated: the env already shows the next episode,
+                # so bootstrap from this step's own value (the state before the cut).
+                boot = torch.where(trunc_buf[i] > 0, val_buf[i], next_val) * (1.0 - term_buf[i])
+                delta = rew_buf[i] + args.gamma * boot - val_buf[i]
+                cont = (1.0 - term_buf[i]) * (1.0 - trunc_buf[i])
+                gae = delta + args.gamma * args.lam * cont * gae
+                adv[i] = gae
+            ret = adv + val_buf
+
+        flat = lambda x: x.reshape(t * b, *x.shape[2:])  # noqa: E731
+        f_obs, f_pitch, f_yaw, f_btn = flat(obs_buf), flat(pitch_buf), flat(yaw_buf), flat(btn_buf)
+        f_logp, f_adv, f_ret = flat(logp_buf), flat(adv), flat(ret)
+        f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
+        kls = []
+        for _ in range(args.epochs):
+            perm = torch.randperm(t * b, device=device)
+            for mb in perm.chunk(args.minibatches):
+                logp, ent, val = policy.evaluate(f_obs[mb], f_pitch[mb], f_yaw[mb], f_btn[mb])
+                ratio = (logp - f_logp[mb]).exp()
+                pg = -torch.min(ratio * f_adv[mb], ratio.clamp(0.8, 1.2) * f_adv[mb]).mean()
+                vloss = 0.5 * (val - f_ret[mb]).pow(2).mean()
+                loss = pg + 0.5 * vloss - args.ent_coef * ent.mean()
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(policy.parameters(), 0.5)
+                opt.step()
+                kls.append(float((f_logp[mb] - logp).mean()))
+        row = {
+            "update": update, "env_steps": env_steps, "minutes": (time.time() - start) / 60,
+            "steps_per_sec": env_steps / (time.time() - start), "kl": float(np.mean(kls)),
+            "value_loss": float(vloss), **stats.summary(),
+        }  # fmt: skip
+        log.write(json.dumps(row) + "\n")
+        log.flush()
+        if update % 5 == 1:
+            print({k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()}, flush=True)
+            torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update}, out / "latest.pt")
+
+    torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update}, out / "latest.pt")
+    final = evaluate(env, policy, device, 400, seed=10_000)
+    print(f"trained policy ({update} updates, {env_steps:,} env steps): {final}", flush=True)
+    log.write(json.dumps({"update": update, "env_steps": env_steps, "final_eval": final, "baseline_eval": baseline}) + "\n")
+    log.close()
+
+
+if __name__ == "__main__":
+    main()
