@@ -63,14 +63,19 @@ GF = {
 }  # fmt: skip
 
 
-# Movement constants fitted to the 64 Hz human demo train split (`cs2rl.sim.validate.fit_movement`,
-# 2026-12-08); the Rust defaults they replace are tagged GUESS in movement.rs.
+# Constants fitted to recorded traces; the Rust defaults they replace are tagged GUESS.
+# Movement: 64 Hz human demo train split (`cs2rl.sim.validate.fit_movement`, 2026-12-08).
 FITTED_PARAMS: dict[tuple[str, str], float] = {
     ("move", "duck_rate"): 6.0,
     ("move", "unduck_rate"): 5.5,
     ("move", "jump_gravity_ticks"): 0.75,
     ("move", "land_speed_factor"): 0.6,
     ("move", "land_min_air_time"): 0.05,
+    # Observed on the live fleet (worker 9, 2026-12-08, `cs2rl.sim.validate_live`): keys take
+    # effect 2 ticks into the step, and scenario spawns carry no armor or helmet.
+    ("sim", "key_delay_ticks"): 2.0,
+    ("sim", "spawn_armor"): 0.0,
+    ("sim", "spawn_helmet"): 0.0,
 }
 
 
@@ -83,6 +88,8 @@ def default_sim_scenarios() -> tuple[CombatScenario, ...]:
 class FastSimConfig:
     num_envs: int = 1024
     scenario_names: tuple[str, ...] | None = None  # None = all duels and skirmishes
+    # Explicit scenario objects (e.g. recorded spawns); takes precedence over `scenario_names`.
+    scenarios: tuple[CombatScenario, ...] | None = None
     seed: int = 0
     obs_mode: str = "privileged"
     collision_path: str | None = None
@@ -106,7 +113,9 @@ class FastSimVecEnv:
         if self.cfg.obs_mode not in OBS_MODES:
             raise ValueError(f"obs_mode must be one of {OBS_MODES}, got {self.cfg.obs_mode!r}")
         self.scenarios: tuple[CombatScenario, ...] = (
-            resolve_scenarios(list(self.cfg.scenario_names))
+            tuple(self.cfg.scenarios)
+            if self.cfg.scenarios
+            else resolve_scenarios(list(self.cfg.scenario_names))
             if self.cfg.scenario_names
             else default_sim_scenarios()
         )
