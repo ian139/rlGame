@@ -1,0 +1,121 @@
+# Max-efficiency Online Asymmetric PPO on 8 parallel low-GFX headless -insecure CS2 workers (2x RTX 5090)
+# Critic warmup + per-group factorized PPO + unfrozen spatial adapter + VPT KL anchor + live aux grounding
+fleet:
+  num_workers: 8
+  base_bridge_port: 27099
+  base_display: 10
+
+env:
+  server_url: "http://127.0.0.1:27099"
+  step_hz: 16.0
+  # 0.5 keeps game time per step near 62.5 ms at the ~8 wall steps/s per worker the fleet reaches.
+  # A/B on live_dagger_v2/best, 64 episodes each: 56.2 dmg/ep at 0.5 vs 19.7 at 1.5.
+  host_timescale: 0.5
+  max_episode_steps: 320
+  terminate_on_ego_death: true
+  ego_team: "CT"
+  bot_difficulty: 0
+  freezetime: 0
+  round_time_min: 1.5
+  round_restart_delay: 0.25
+  reset_timeout_sec: 15.0
+  mask_dead_players: true
+  pace_realtime: true
+  use_combat_scenarios: true
+  scenario_mode: "round_robin"
+  scenario_names:
+    - "dust2_close_a_long_duel_t"
+    - "dust2_a_long_duel_ct"
+    - "dust2_close_a_short_duel_t"
+    - "dust2_a_short_duel_ct"
+    - "dust2_close_mid_xbox_duel_ct"
+    - "dust2_mid_doors_duel_ct"
+    - "dust2_close_b_site_duel_t"
+    - "dust2_b_tunnels_duel_ct"
+    - "dust2_a_retake_3v3_ct"
+    - "dust2_b_retake_3v3_ct"
+    - "dust2_a_long_skirmish_2v2_t"
+    - "dust2_mid_cat_skirmish_2v2_t"
+  scenario_seed: 42
+  aim_height: "head"
+  # Clean combat rewards: zero through-wall shaping; dense aux grounding handles visual localization.
+  aim_shaping_coef: 0.0
+  approach_shaping_coef: 0.0
+  on_target_fire_bonus: 0.0
+  blind_fire_penalty: 0.0
+  combat_damage_scale: 4.0
+  combat_kill_bonus: 1.5
+  combat_death_scale: 0.2
+  stall_timeout_penalty: -0.25
+
+bridge:
+  display: ":10"
+  window_title_substr: "Counter-Strike 2"
+  target_width: 448
+  target_height: 252
+  sensitivity: 1.0
+  m_yaw: 0.022
+  m_pitch: 0.022
+  use_uinput_mouse: false
+  focus_window_on_reset: true
+
+ppo:
+  policy_checkpoint: "runs/live_dagger_v2/best.pt"
+  kl_anchor_checkpoint: "runs/live_dagger_v2/best.pt"
+  critic_checkpoint: "runs/online_ppo_phaseb_d0_v3/latest.pt"
+  norm_stats_path: "runs/stage1/norm_stats.json"
+  output_dir: "runs/online_ppo_phaseb_d0_ts05_v1"
+  total_updates: 300
+  rollout_steps: 1024
+  context_len: 16
+  chunk_len: 16
+  ppo_epochs: 2
+  minibatch_chunks: 8
+  critic_warmup_updates: 20
+  per_group_ppo_clipping: false
+  combat_action_mask: true
+  kl_mode: "vpt"
+  use_history_critic: true
+  gamma: 0.995
+  gae_lambda: 0.95
+  clip_eps: 0.2
+  kl_coef: 0.08
+  kl_decay: 0.995
+  kl_min_coef: 0.02
+  target_kl: 0.12
+  ent_coef: 0.0
+  vf_coef: 0.5
+  max_grad_norm: 1.0
+  aux_coef: 0.05
+  aux_heatmap_weight: 0.0
+  aux_heatmap_pos_weight: 12.0
+  aux_los_weight: 0.5
+  aux_crosshair_weight: 0.5
+  sil_coef: 0.0
+  sil_max_steps: 1024
+  sil_batch_chunks: 4
+  sil_min_damage: 1.0
+  actor_lr: 6.0e-6
+  backbone_lr_scale: 0.1
+  freeze_backbone: true
+  freeze_spatial_encoder: true
+  cache_backbone_tokens: true
+  compile_backbone: true
+  critic_lr: 2.0e-4
+  weight_decay: 0.01
+  temperature: 1.0
+  precision: "bf16"
+  save_every_updates: 5
+  keep_last_checkpoints: 5
+  keep_milestone_every: 25
+  eval_every_updates: 10
+  eval_repeats: 4
+  eval_aim_deterministic: true
+  eval_fire_threshold: 0.35
+  eval_seed: 12345
+  seed: 42
+  curriculum_enabled: false
+  curriculum_difficulties: [0, 1, 2]
+  curriculum_promote_win_rate: 0.55
+  curriculum_promote_kills_per_ep: 0.55
+  curriculum_promote_streak: 1

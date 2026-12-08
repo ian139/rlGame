@@ -1,0 +1,402 @@
+#!/usr/bin/env bash
+# Launch N parallel headless `-insecure +sv_lan 1` (Xvfb + CS2 server + CS2 Vulkan client) workers.
+set -euo pipefail
+
+NUM_WORKERS="${NUM_WORKERS:-4}"
+CS2_DIR="${CS2_DIR:-/opt/cs2}"
+CS2_BIN="${CS2_DIR}/game/bin/linuxsteamrt64/cs2"
+CSGO_DIR="${CS2_DIR}/game/csgo"
+BASE_SERVER_PORT="${BASE_SERVER_PORT:-27015}"
+BASE_BRIDGE_PORT="${BASE_BRIDGE_PORT:-27099}"
+BASE_DISPLAY="${BASE_DISPLAY:-10}"
+BASE_VCON_PORT="${BASE_VCON_PORT:-29000}"
+BASE_CLIENT_PORT="${BASE_CLIENT_PORT:-27005}"
+MAP_NAME="${CS2_MAP:-de_dust2}"
+CLIENT_W="${CS2_CLIENT_W:-448}"
+CLIENT_H="${CS2_CLIENT_H:-252}"
+STEAM_USER_LINUX="${STEAM_USER_LINUX:-user}"
+FLEET_DIR="${CS2_FLEET_DIR:-/tmp/cs2rl_fleet}"
+
+mkdir -p "${FLEET_DIR}" && chmod 777 "${FLEET_DIR}"
+
+# CPU layout: each dedicated server owns 2 cores; clients share the rest. Unpinned, the clients'
+# spinning job threads starve the single-threaded server loop (measured 4.5x more long frames),
+# and a stalled server overflows the client's netchan queue and drops it to the main menu.
+NUM_CPUS="$(nproc)"
+SERVER_CORE_SPAN=$((2 * NUM_WORKERS))
+if (( NUM_CPUS >= SERVER_CORE_SPAN + 4 * NUM_WORKERS )); then
+  CLIENT_CORES="${SERVER_CORE_SPAN}-$((NUM_CPUS - 1))"
+else
+  CLIENT_CORES=""  # Too few cores to reserve any: leave scheduling to the kernel.
+fi
+server_taskset() {
+  [[ -n "${CLIENT_CORES}" ]] && echo "taskset -c $((2 * $1)),$((2 * $1 + 1))" || true
+}
+client_taskset() {
+  [[ -n "${CLIENT_CORES}" ]] && echo "taskset -c ${CLIENT_CORES}" || true
+}
+
+write_configs() {
+  cat > "${CSGO_DIR}/cfg/cs2rl_server.cfg" <<'EOF'
+sv_lan 1
+sv_cheats 1
+sv_hibernate_when_empty 0
+mp_warmuptime 0
+mp_freezetime 0
+mp_round_restart_delay 0.35
+mp_roundtime 0.45
+mp_roundtime_defuse 0.45
+mp_autoteambalance 0
+mp_limitteams 0
+mp_autokick 0
+mp_maxrounds 9999
+mp_timelimit 0
+mp_halftime 0
+mp_match_end_restart 1
+mp_startmoney 16000
+mp_afterroundmoney 16000
+mp_free_armor 2
+mp_defuser_allocation 2
+mp_ct_default_primary weapon_m4a1
+mp_t_default_primary weapon_ak47
+bot_quota 9
+bot_quota_mode normal
+bot_difficulty 1
+bot_chatter off
+bot_join_after_player 0
+EOF
+  cp -f "${CSGO_DIR}/cfg/cs2rl_server.cfg" "${CSGO_DIR}/cfg/gamemode_competitive_server.cfg"
+
+  cat > "${CSGO_DIR}/cfg/cs2rl_client.cfg" <<'EOF'
+sensitivity 1.0
+m_yaw 0.022
+m_pitch 0.022
+fps_max 64
+fps_max_ui 16
+engine_low_latency_sleep_after_client_tick 1
+cl_showfps 0
+cl_autohelp 0
+gameinstructor_enable 0
+r_drawtracers_firstperson 1
+bind "1" "slot1"
+bind "2" "slot2"
+bind "3" "slot3"
+bind "4" "slot4"
+bind "5" "slot5"
+bind "6" "use weapon_flashbang"
+bind "7" "use weapon_hegrenade"
+bind "8" "use weapon_smokegrenade"
+bind "9" "use weapon_molotov; use weapon_incgrenade"
+bind "0" "use weapon_decoy"
+EOF
+  chown "${STEAM_USER_LINUX}:users" "${CSGO_DIR}/cfg/cs2rl_server.cfg" "${CSGO_DIR}/cfg/gamemode_competitive_server.cfg" "${CSGO_DIR}/cfg/cs2rl_client.cfg" 2>/dev/null || true
+
+  # Force lowest CS2 graphics preset across Steam userdata profiles to minimize per-client RAM/VRAM/CPU.
+  for udir in "/home/${STEAM_USER_LINUX}/.steam/debian-installation/userdata"/* "/home/${STEAM_USER_LINUX}/.local/share/Steam/userdata"/*; do
+    [[ -d "${udir}" ]] || continue
+    mkdir -p "${udir}/730/local/cfg"
+    vcfg="${udir}/730/local/cfg/cs2_video.txt"
+    cat > "${vcfg}" <<EOF
+"video.cfg"
+{
+	"Version"		"17"
+	"VendorID"		"4318"
+	"DeviceID"		"11141"
+	"setting.cpu_level"		"0"
+	"setting.gpu_mem_level"		"0"
+	"setting.gpu_level"		"0"
+	"setting.knowndevice"		"1"
+	"setting.defaultres"		"${CLIENT_W}"
+	"setting.defaultresheight"		"${CLIENT_H}"
+	"setting.refreshrate_numerator"		"0"
+	"setting.refreshrate_denominator"		"0"
+	"setting.fullscreen"		"0"
+	"setting.coop_fullscreen"		"0"
+	"setting.nowindowborder"		"1"
+	"setting.mat_vsync"		"0"
+	"setting.fullscreen_min_on_focus_loss"		"0"
+	"setting.high_dpi"		"0"
+	"Autoconfig"		"2"
+	"setting.shaderquality"		"0"
+	"setting.r_texturefilteringquality"		"0"
+	"setting.msaa_samples"		"0"
+	"setting.r_csgo_cmaa_enable"		"0"
+	"setting.videocfg_shadow_quality"		"0"
+	"setting.videocfg_dynamic_shadows"		"0"
+	"setting.videocfg_texture_detail"		"0"
+	"setting.videocfg_particle_detail"		"0"
+	"setting.videocfg_ao_detail"		"0"
+	"setting.videocfg_parallax_detail"		"0"
+	"setting.videocfg_hdr_detail"		"3"
+	"setting.videocfg_fsr_detail"		"0"
+}
+EOF
+    chown "${STEAM_USER_LINUX}:users" "${vcfg}" 2>/dev/null || true
+  done
+}
+
+stop_fleet() {
+  echo "[fleet] Stopping all CS2 servers, CS2 clients, and fleet Xvfb instances..."
+  for pidfile in "${FLEET_DIR}"/w*/client.pid "${FLEET_DIR}"/w*/server.pid "${FLEET_DIR}"/w*/xvfb.pid; do
+    if [[ -f "${pidfile}" ]]; then
+      kill -9 "$(cat "${pidfile}")" 2>/dev/null || true
+      rm -f "${pidfile}"
+    fi
+  done
+  # client.pid is the `unshare` wrapper; the cs2 client itself is found by this fleet's vcon port.
+  for ((i = 0; i < NUM_WORKERS; i++)); do
+    for pid in $(pgrep -u "${STEAM_USER_LINUX}" -f -- "-vconport $((BASE_VCON_PORT + i)) " || true); do
+      kill -9 "${pid}" 2>/dev/null || true
+    done
+  done
+  rm -rf "${FLEET_DIR}"/w*/priv_tmp 2>/dev/null || true
+  sleep 1
+}
+
+start_worker() {
+  local idx="$1"
+  local wdir="${FLEET_DIR}/w${idx}"
+  local srv_port=$((BASE_SERVER_PORT + idx))
+  local br_port=$((BASE_BRIDGE_PORT + idx))
+  local disp=":$((BASE_DISPLAY + idx))"
+  local vcon_port=$((BASE_VCON_PORT + idx))
+  local cli_port=$((BASE_CLIENT_PORT + idx))
+
+  mkdir -p "${wdir}" "${wdir}/priv_tmp/.X11-unix"
+  chmod 777 "${wdir}"
+  chmod 1777 "${wdir}/priv_tmp"
+
+  # 1. Start dedicated Xvfb display with MIT-SHM + XTEST
+  Xvfb "${disp}" -screen 0 "${CLIENT_W}x${CLIENT_H}x24" -ac +extension MIT-SHM +extension XTEST \
+    > "${wdir}/xvfb.log" 2>&1 < /dev/null &
+  echo $! > "${wdir}/xvfb.pid"
+
+  # 2. Start -insecure +sv_lan 1 CS2 dedicated server with CS2RLBridge on br_port
+  (
+    export CS2RL_BRIDGE_PORT="${br_port}"
+    export LD_LIBRARY_PATH="${CS2_DIR}/game/bin/linuxsteamrt64:${LD_LIBRARY_PATH:-}"
+    # shellcheck disable=SC2046
+    exec $(server_taskset "${idx}") "${CS2_BIN}" \
+      -dedicated \
+      -insecure \
+      +sv_lan 1 \
+      -port "${srv_port}" \
+      -console \
+      -usercon \
+      +game_type 0 \
+      +game_mode 1 \
+      +map "${MAP_NAME}" \
+      +maxplayers 12 \
+      +exec cs2rl_server.cfg
+  ) > "${wdir}/server.log" 2>&1 < /dev/null &
+  echo $! > "${wdir}/server.pid"
+
+  echo "[fleet] Worker ${idx}: Xvfb=${disp}, server=127.0.0.1:${srv_port}, bridge=127.0.0.1:${br_port}"
+}
+
+start_client_for_worker() {
+  local idx="$1"
+  local wdir="${FLEET_DIR}/w${idx}"
+  local srv_port=$((BASE_SERVER_PORT + idx))
+  local disp=":$((BASE_DISPLAY + idx))"
+  local vcon_port=$((BASE_VCON_PORT + idx))
+  local cli_port=$((BASE_CLIENT_PORT + idx))
+
+  # Detect NVIDIA GPUs and shard CS2 Vulkan clients evenly across them inside unshare -m.
+  local gpu_devs=()
+  for d in /dev/nvidia[0-9]*; do
+    [[ -c "${d}" ]] && gpu_devs+=("${d}")
+  done
+  local num_gpus="${#gpu_devs[@]}"
+  local assigned_gpu="0"
+  local gpu_hide_cmds=""
+  if (( num_gpus > 1 )); then
+    assigned_gpu=$((idx % num_gpus))
+    for g_i in "${!gpu_devs[@]}"; do
+      if (( g_i != assigned_gpu )); then
+        gpu_hide_cmds+="mount --bind /dev/null '${gpu_devs[$g_i]}'; "
+      fi
+    done
+  fi
+  local vk_icd="/etc/vulkan/icd.d/nvidia_icd.json"
+  [[ -f "${vk_icd}" ]] || vk_icd="/usr/share/vulkan/icd.d/nvidia_icd.json"
+
+  unshare -m bash -c "
+    mount --make-rprivate /
+    ${gpu_hide_cmds}
+    mount --bind /tmp/.X11-unix '${wdir}/priv_tmp/.X11-unix'
+    mount --bind '${wdir}/priv_tmp' /tmp
+    su - '${STEAM_USER_LINUX}' -c \"
+      export DISPLAY='${disp}'
+      unset XAUTHORITY
+      export SDL_AUDIODRIVER=dummy
+      export CS2RL_BRIDGE_DISABLE=1
+      export SteamAppId=730
+      export SteamGameId=730
+      export VK_ICD_FILENAMES='${vk_icd}'
+      export LD_LIBRARY_PATH='${CS2_DIR}/game/bin/linuxsteamrt64':\\\${LD_LIBRARY_PATH:-}
+      cd '${CS2_DIR}/game'
+      exec $(client_taskset) '${CS2_BIN}' \
+        -insecure +sv_lan 1 -vulkan -windowed -noborder \
+        -w '${CLIENT_W}' -h '${CLIENT_H}' \
+        -nosound -novid -nojoy -noreflex \
+        -vconport '${vcon_port}' +clientport '${cli_port}' \
+        +exec cs2rl_client.cfg +connect 127.0.0.1:'${srv_port}'
+    \"
+  " > "${wdir}/client.log" 2>&1 < /dev/null &
+  echo $! > "${wdir}/client.pid"
+  echo "[fleet] Worker ${idx}: launched CS2 Vulkan client (${CLIENT_W}x${CLIENT_H}, GPU ${assigned_gpu}/${num_gpus}) -> 127.0.0.1:${srv_port}"
+}
+
+vcon_send() {
+  local vcon_port="$1"
+  local cmd="$2"
+  python3 - "$vcon_port" "$cmd" <<'PY' >/dev/null 2>&1 || true
+import socket, struct, sys, time
+port = int(sys.argv[1])
+cmd = sys.argv[2]
+s = socket.create_connection(("127.0.0.1", port), timeout=1.5)
+payload = cmd.encode("utf-8") + b"\x00"
+pkt = struct.pack(">4sIHH", b"CMND", 0x00D40000, 12 + len(payload), 0) + payload
+s.sendall(pkt)
+# Keep reading the client's console stream: closing with unread data resets the socket and drops the command.
+s.settimeout(0.2)
+end = time.time() + 1.0
+while time.time() < end:
+    try:
+        if not s.recv(65536):
+            break
+    except OSError:
+        pass
+s.close()
+PY
+}
+
+focus_xvfb_window() {
+  local disp="$1"
+  DISPLAY="${disp}" xdotool search --onlyvisible --class ".*" windowactivate --sync >/dev/null 2>&1 || true
+}
+
+start_fleet() {
+  stop_fleet
+  write_configs
+  echo "730" > "${CS2_DIR}/game/bin/linuxsteamrt64/steam_appid.txt"
+  chown "${STEAM_USER_LINUX}:users" "${CS2_DIR}/game/bin/linuxsteamrt64/steam_appid.txt" 2>/dev/null || true
+
+  for ((i = 0; i < NUM_WORKERS; i++)); do
+    start_worker "${i}"
+  done
+
+  echo "[fleet] Waiting for ${NUM_WORKERS} dedicated servers to report /health..."
+  for ((i = 0; i < NUM_WORKERS; i++)); do
+    local br_port=$((BASE_BRIDGE_PORT + i))
+    for _t in $(seq 1 40); do
+      if curl -sf "http://127.0.0.1:${br_port}/health" | grep -q '"map_name":"de_dust2"'; then
+        break
+      fi
+      sleep 1
+    done
+    # Ensure bot_quota leaves room for human + 9 bots = 10 players.
+    curl -sf -X POST "http://127.0.0.1:${br_port}/cmd" \
+      -H "Content-Type: application/json" \
+      -d '{"command":"bot_quota_mode normal; bot_quota 9; mp_freezetime 0"}' >/dev/null || true
+  done
+
+  # Stagger client launches slightly to avoid simultaneous disk/shader contention.
+  for ((i = 0; i < NUM_WORKERS; i++)); do
+    start_client_for_worker "${i}"
+    sleep 4
+  done
+
+  echo "[fleet] Waiting for all ${NUM_WORKERS} clients to join their dedicated servers..."
+  for _t in $(seq 1 60); do
+    local joined=0
+    for ((i = 0; i < NUM_WORKERS; i++)); do
+      local br_port=$((BASE_BRIDGE_PORT + i))
+      local srv_port=$((BASE_SERVER_PORT + i))
+      local vcon_port=$((BASE_VCON_PORT + i))
+      local disp=":$((BASE_DISPLAY + i))"
+      local h
+      h="$(curl -sf "http://127.0.0.1:${br_port}/health" || true)"
+      if echo "${h}" | grep -q '"human_players":1'; then
+        joined=$((joined + 1))
+      else
+        focus_xvfb_window "${disp}"
+        if (( _t % 6 == 3 )); then
+          vcon_send "${vcon_port}" "connect 127.0.0.1:${srv_port}"
+        fi
+        vcon_send "${vcon_port}" "jointeam 3"
+      fi
+    done
+    if [[ "${joined}" -ge "${NUM_WORKERS}" ]]; then
+      echo "[fleet] All ${NUM_WORKERS}/${NUM_WORKERS} workers connected and live!"
+      break
+    fi
+    sleep 2
+  done
+
+  # Ensure every Xvfb client window holds X11 input focus for XTest.
+  for ((i = 0; i < NUM_WORKERS; i++)); do
+    focus_xvfb_window ":$((BASE_DISPLAY + i))"
+  done
+
+  status_fleet
+}
+
+rejoin_fleet() {
+  # Bring back workers whose client dropped, without touching healthy workers or other cs2 processes.
+  for ((i = 0; i < NUM_WORKERS; i++)); do
+    local br_port=$((BASE_BRIDGE_PORT + i))
+    local wdir="${FLEET_DIR}/w${i}"
+    if curl -sf "http://127.0.0.1:${br_port}/health" | grep -q '"human_players":1'; then
+      continue
+    fi
+    if ! pgrep -u "${STEAM_USER_LINUX}" -f -- "-vconport $((BASE_VCON_PORT + i)) " >/dev/null; then
+      echo "[fleet] w${i}: client process is gone, relaunching"
+      start_client_for_worker "${i}"
+      sleep 4
+    fi
+  done
+  for _t in $(seq 1 60); do
+    local joined=0
+    for ((i = 0; i < NUM_WORKERS; i++)); do
+      local br_port=$((BASE_BRIDGE_PORT + i))
+      if curl -sf "http://127.0.0.1:${br_port}/health" | grep -q '"human_players":1'; then
+        joined=$((joined + 1))
+      else
+        focus_xvfb_window ":$((BASE_DISPLAY + i))"
+        if (( _t % 6 == 1 )); then
+          vcon_send "$((BASE_VCON_PORT + i))" "connect 127.0.0.1:$((BASE_SERVER_PORT + i))"
+        fi
+        vcon_send "$((BASE_VCON_PORT + i))" "jointeam 3"
+      fi
+    done
+    [[ "${joined}" -ge "${NUM_WORKERS}" ]] && break
+    sleep 2
+  done
+  status_fleet
+}
+
+status_fleet() {
+  echo "=== FLEET STATUS (${NUM_WORKERS} workers) ==="
+  for ((i = 0; i < NUM_WORKERS; i++)); do
+    local br_port=$((BASE_BRIDGE_PORT + i))
+    local h
+    h="$(curl -sf "http://127.0.0.1:${br_port}/health" || echo '{"ok":false}')"
+    echo "  w${i} (:${BASE_DISPLAY}+${i}, bridge:${br_port}): ${h}"
+  done
+  nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
+  nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv
+  free -h
+}
+
+case "${1:-start}" in
+  start) start_fleet ;;
+  stop) stop_fleet ;;
+  status) status_fleet ;;
+  rejoin) rejoin_fleet ;;
+  *)
+    echo "Usage: NUM_WORKERS=4 $0 {start|stop|status|rejoin}"
+    exit 1
+    ;;
+esac

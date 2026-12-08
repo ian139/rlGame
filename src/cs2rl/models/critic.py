@@ -53,6 +53,7 @@ class SetIQLCriticConfig:
     team_return_loss_weight: float = 1.0
     v_ego_loss_weight: float = 2.0
     ood_action_reg: float = 0.25
+    history_dim: int = 0
 
 
 def _clean_float_tensor(x: torch.Tensor) -> torch.Tensor:
@@ -476,12 +477,26 @@ _ValueNet = _TeamValueNet
 
 
 class _EgoValueNet(nn.Module):
-    """Ego-conditioned state-value network V_ego(s, ego)."""
+    """Ego-conditioned state-value network V_ego(s, ego[, h_t])."""
 
     def __init__(self, config: SetIQLCriticConfig) -> None:
         super().__init__()
         self.state_encoder = _StateEncoder(config)
         self.ego_norm = nn.LayerNorm(config.hidden_dim)
+        self.history_dim = int(config.history_dim)
+        if self.history_dim > 0:
+            self.history_norm: nn.Module | None = nn.LayerNorm(self.history_dim)
+            h_out = nn.Linear(config.hidden_dim, 2 * config.hidden_dim)
+            nn.init.zeros_(h_out.weight)
+            nn.init.zeros_(h_out.bias)
+            self.history_proj: nn.Module | None = nn.Sequential(
+                nn.Linear(self.history_dim, config.hidden_dim),
+                nn.SiLU(),
+                h_out,
+            )
+        else:
+            self.history_norm = None
+            self.history_proj = None
         drop = nn.Dropout(config.mlp_dropout) if config.mlp_dropout > 0.0 else nn.Identity()
         self.v_head = nn.Sequential(
             nn.Linear(2 * config.hidden_dim, config.hidden_dim),
@@ -501,6 +516,7 @@ class _EgoValueNet(nn.Module):
         opp_mask: torch.Tensor,
         global_state: torch.Tensor,
         ego_slot_idx_or_feat: torch.Tensor,
+        history_feat: torch.Tensor | None = None,
     ) -> torch.Tensor:
         state_repr, own_tokens = self.state_encoder(
             own_team, own_mask, opp_team, opp_mask, global_state
@@ -509,6 +525,13 @@ class _EgoValueNet(nn.Module):
             self.state_encoder, own_team, own_mask, own_tokens, ego_slot_idx_or_feat
         )
         ctx = torch.cat([state_repr, self.ego_norm(ego_token)], dim=-1)
+        if (
+            self.history_proj is not None
+            and self.history_norm is not None
+            and history_feat is not None
+        ):
+            h_clean = _clean_float_tensor(history_feat).to(dtype=ctx.dtype)
+            ctx = ctx + self.history_proj(self.history_norm(h_clean))
         return self.v_head(ctx).squeeze(-1)
 
 
@@ -702,9 +725,16 @@ class SetIQLCritic(nn.Module):
         opp_mask: torch.Tensor,
         global_state: torch.Tensor,
         ego_slot_idx_or_feat: torch.Tensor,
+        history_feat: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.v_ego_net(
-            own_team, own_mask, opp_team, opp_mask, global_state, ego_slot_idx_or_feat
+            own_team,
+            own_mask,
+            opp_team,
+            opp_mask,
+            global_state,
+            ego_slot_idx_or_feat,
+            history_feat=history_feat,
         )
 
     def q_values(

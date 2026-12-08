@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -87,8 +88,12 @@ class VisualActionPolicyConfig:
     spatial_pool_w: int = 32
     dropout: float = 0.1
     prev_action_dropout: float = 0.0
+    disable_prev_action: bool = False
+    prev_action_scale: float = 1.0
+    use_prev_action_norm: bool = False
     freeze_backbone: bool = False
     use_aux_heads: bool = True
+    use_spatial_aim_readout: bool = True
     action_space: ActionSpaceConfig = field(default_factory=ActionSpaceConfig)
     num_vital_targets: int = 9
 
@@ -136,6 +141,10 @@ class VisualActionPolicyConfig:
         if not (0.0 <= self.prev_action_dropout <= 1.0):
             raise ValueError(
                 f"prev_action_dropout must be in [0, 1], got {self.prev_action_dropout}"
+            )
+        if not math.isfinite(self.prev_action_scale) or self.prev_action_scale < 0.0:
+            raise ValueError(
+                f"prev_action_scale must be finite and >= 0.0, got {self.prev_action_scale}"
             )
         if self.mlp_ratio <= 0.0:
             raise ValueError(f"mlp_ratio must be positive, got {self.mlp_ratio}")
@@ -301,6 +310,7 @@ class VisualActionPolicy(nn.Module):
         backbone_dim = int(
             getattr(self.backbone, "num_features", getattr(self.backbone, "embed_dim", 384))
         )
+        self.backbone_dim = backbone_dim
 
         patch_embed = getattr(self.backbone, "patch_embed", None)
         if patch_embed is not None and hasattr(patch_embed, "grid_size"):
@@ -342,7 +352,14 @@ class VisualActionPolicy(nn.Module):
             self.backbone.eval()
 
         d_model = self.cfg.d_model
-        n_tokens = self.cfg.spatial_pool_h * self.cfg.spatial_pool_w
+        gh_buf = self.cfg.spatial_pool_h
+        gw_buf = self.cfg.spatial_pool_w
+        n_tokens = gh_buf * gw_buf
+        grid_x = ((torch.arange(gw_buf, dtype=torch.float32) + 0.5) / float(gw_buf) - 0.5) * 2.0
+        grid_y = ((torch.arange(gh_buf, dtype=torch.float32) + 0.5) / float(gh_buf) - 0.5) * 2.0
+        yy, xx = torch.meshgrid(grid_y, grid_x, indexing="ij")
+        self.register_buffer("spatial_grid_dx", xx.reshape(1, n_tokens), persistent=False)
+        self.register_buffer("spatial_grid_dy", yy.reshape(1, n_tokens), persistent=False)
 
         # Dense spatial token projection + 2D positional embedding + residual 3x3 conv.
         self.spatial_proj = nn.Sequential(
@@ -375,6 +392,9 @@ class VisualActionPolicy(nn.Module):
         self.prev_yaw_emb = nn.Embedding(as_cfg.yaw_bins, d_model)
         self.prev_weapon_emb = nn.Embedding(as_cfg.num_weapon_classes, d_model)
         self.null_prev_action_emb = nn.Parameter(torch.randn(d_model) * 0.02)
+        self.prev_action_norm: nn.LayerNorm | None = (
+            nn.LayerNorm(d_model) if self.cfg.use_prev_action_norm else None
+        )
 
         self.fuse_proj = nn.Linear(2 * d_model, d_model)
         self.fuse_norm = nn.LayerNorm(d_model)
@@ -407,6 +427,10 @@ class VisualActionPolicy(nn.Module):
                 nn.GELU(),
                 nn.Conv2d(aux_hidden, 1, kernel_size=1),
             )
+            if self.cfg.use_spatial_aim_readout:
+                self.spatial_aim_proj = nn.Linear(d_model + 3, d_model)
+                nn.init.zeros_(self.spatial_aim_proj.weight)
+                nn.init.zeros_(self.spatial_aim_proj.bias)
             self.aux_enemy_los_head = nn.Sequential(
                 nn.Linear(d_model, aux_hidden),
                 nn.GELU(),
@@ -444,8 +468,13 @@ class VisualActionPolicy(nn.Module):
     ) -> torch.Tensor:
         d_model = self.cfg.d_model
         null_emb = self.null_prev_action_emb.view(1, 1, d_model).expand(b_eff, seq_len, d_model)
-        if prev_action is None:
-            return null_emb
+        if self.cfg.disable_prev_action or prev_action is None:
+            out = null_emb
+            if self.prev_action_norm is not None:
+                out = self.prev_action_norm(out)
+            if self.cfg.prev_action_scale != 1.0:
+                out = out * float(self.cfg.prev_action_scale)
+            return out
 
         as_cfg = self.cfg.action_space
 
@@ -539,7 +568,12 @@ class VisualActionPolicy(nn.Module):
             + self.prev_yaw_emb(ybin)
             + self.prev_weapon_emb(wpn)
         )
-        return torch.where(prev_valid.unsqueeze(-1), encoded, null_emb)
+        out = torch.where(prev_valid.unsqueeze(-1), encoded, null_emb)
+        if self.prev_action_norm is not None:
+            out = self.prev_action_norm(out)
+        if self.cfg.prev_action_scale != 1.0:
+            out = out * float(self.cfg.prev_action_scale)
+        return out
 
     def forward(
         self,
@@ -548,6 +582,8 @@ class VisualActionPolicy(nn.Module):
         *,
         valid_frames: torch.Tensor | None = None,
         return_aux: bool = False,
+        return_hidden: bool = False,
+        attn_window: int | None = None,
     ) -> dict[str, torch.Tensor]:
         if rgb.ndim == 5:
             bsz, seq_len, channels, height, width = rgb.shape
@@ -570,60 +606,31 @@ class VisualActionPolicy(nn.Module):
                 f"got {(channels, height, width)}"
             )
 
-        frame_visual, spatial_map = self.encode_frames(
+        frame_visual, spatial_map, hm_logits = self._encode_frames_with_hm(
             rgb.reshape(b_eff * seq_len, channels, height, width)
         )
-        h = self._temporal(
-            frame_visual.reshape(b_eff, seq_len, self.cfg.d_model),
-            prev_action,
+        return self.forward_from_frame_features(
+            frame_visual.reshape(*leading_shape, self.cfg.d_model),
+            prev_action=prev_action,
             valid_frames=valid_frames,
-            leading_shape=leading_shape,
+            return_aux=return_aux,
+            return_hidden=return_hidden,
+            attn_window=attn_window,
+            spatial_map=spatial_map,
+            heatmap_logits=hm_logits,
         )
-        outputs = self._action_heads(h, leading_shape)
 
-        if return_aux and self.cfg.use_aux_heads:
-            gh = self.cfg.spatial_pool_h
-            gw = self.cfg.spatial_pool_w
-            heatmap_logits = (
-                self.aux_heatmap_head(spatial_map)
-                .squeeze(1)
-                .float()
-                .reshape(*leading_shape, gh, gw)
-            )
-            outputs["aux_enemy_heatmap_logits"] = heatmap_logits
-            outputs["aux_enemy_los_logits"] = (
-                self.aux_enemy_los_head(h).squeeze(-1).float().reshape(*leading_shape)
-            )
-            outputs["aux_crosshair_enemy_logits"] = (
-                self.aux_crosshair_enemy_head(h).squeeze(-1).float().reshape(*leading_shape)
-            )
-            outputs["aux_vital_preds"] = (
-                self.aux_vital_head(h).float().reshape(*leading_shape, self.cfg.num_vital_targets)
-            )
-            outputs["aux_weapon_logits"] = (
-                self.aux_weapon_head(h)
-                .float()
-                .reshape(*leading_shape, self.cfg.action_space.num_weapon_classes)
-            )
-
-        return outputs
-
-    def encode_frames(self, rgb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Per-frame visual encoding of `(N, 3, H, W)` RGB (uint8, or float in [0, 1]).
-
-        Returns `frame_visual (N, d_model)` and `spatial_map (N, d_model, gh, gw)`. Frames are encoded
-        independently, so a stream can be encoded once and its features reused by overlapping
-        temporal windows (`forward_from_frame_features`).
-        """
+    def extract_backbone_tokens(self, rgb: torch.Tensor) -> torch.Tensor:
+        """Run only the vision backbone on `(N, 3, H, W)` RGB and return `(N, gh*gw, backbone_dim)`."""
         if not rgb.is_floating_point():
             x_rgb = rgb.to(dtype=torch.float32) / 255.0
         else:
             # Avoid float64 everywhere (including MPS) while preserving float32 inputs.
             x_rgb = rgb.to(dtype=torch.float32)
         rgb_norm = (x_rgb - self.rgb_mean) / self.rgb_std
-        n_frames = rgb_norm.shape[0]
 
-        feats = self.backbone.forward_features(rgb_norm)
+        with torch.set_grad_enabled(not self.cfg.freeze_backbone and torch.is_grad_enabled()):
+            feats = self.backbone.forward_features(rgb_norm)
         spatial_tokens = feats[:, self.num_prefix_tokens :, :]
         gh = self.cfg.spatial_pool_h
         gw = self.cfg.spatial_pool_w
@@ -632,6 +639,39 @@ class VisualActionPolicy(nn.Module):
                 f"Expected {gh * gw} spatial tokens after stripping {self.num_prefix_tokens} prefix tokens, "
                 f"got {spatial_tokens.shape[1]}"
             )
+        return spatial_tokens
+
+    def _compute_spatial_aim_residual(
+        self, spatial_map: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute differentiable 2D soft-argmax aim readout residual and heatmap logits."""
+        n_frames = spatial_map.shape[0]
+        hm_logits = self.aux_heatmap_head(spatial_map).squeeze(1)
+        hm_flat = hm_logits.float().reshape(n_frames, -1)
+        probs = F.softmax(hm_flat, dim=-1)
+        dx = (probs * self.spatial_grid_dx.float()).sum(dim=-1, keepdim=True)
+        dy = (probs * self.spatial_grid_dy.float()).sum(dim=-1, keepdim=True)
+        peak_conf = hm_flat.amax(dim=-1, keepdim=True).sigmoid()
+        spatial_flat = spatial_map.flatten(2).transpose(1, 2)
+        soft_feat = torch.bmm(probs.to(dtype=spatial_map.dtype).unsqueeze(1), spatial_flat).squeeze(1)
+        aim_vec = torch.cat(
+            [
+                soft_feat,
+                dx.to(dtype=spatial_map.dtype),
+                dy.to(dtype=spatial_map.dtype),
+                peak_conf.to(dtype=spatial_map.dtype),
+            ],
+            dim=-1,
+        )
+        return self.spatial_aim_proj(aim_vec), hm_logits
+
+    def _encode_from_backbone_tokens_with_hm(
+        self, spatial_tokens: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Run trainable spatial adapter + pooling + optional spatial aim readout."""
+        n_frames = spatial_tokens.shape[0]
+        gh = self.cfg.spatial_pool_h
+        gw = self.cfg.spatial_pool_w
 
         spatial_proj = self.spatial_proj(spatial_tokens) + self.spatial_pos_embed
         spatial_2d = spatial_proj.transpose(1, 2).reshape(n_frames, self.cfg.d_model, gh, gw)
@@ -648,7 +688,71 @@ class VisualActionPolicy(nn.Module):
         frame_visual = self.frame_pool_proj(
             torch.cat([mean_pool, crosshair_pool, attn_pool], dim=-1)
         )
+        hm_logits: torch.Tensor | None = None
+        if self.cfg.use_aux_heads and self.cfg.use_spatial_aim_readout:
+            aim_res, hm_logits = self._compute_spatial_aim_residual(spatial_map)
+            frame_visual = frame_visual + aim_res
+        return frame_visual, spatial_map, hm_logits
+
+    def encode_from_backbone_tokens(
+        self, spatial_tokens: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run trainable spatial adapter + pooling over `(N, gh*gw, backbone_dim)` backbone tokens."""
+        frame_visual, spatial_map, _ = self._encode_from_backbone_tokens_with_hm(spatial_tokens)
         return frame_visual, spatial_map
+
+    def _encode_frames_with_hm(
+        self, rgb: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        spatial_tokens = self.extract_backbone_tokens(rgb)
+        return self._encode_from_backbone_tokens_with_hm(spatial_tokens)
+
+    def encode_frames(self, rgb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-frame visual encoding of `(N, 3, H, W)` RGB (uint8, or float in [0, 1]).
+
+        Returns `frame_visual (N, d_model)` and `spatial_map (N, d_model, gh, gw)`. Frames are encoded
+        independently, so a stream can be encoded once and its features reused by overlapping
+        temporal windows (`forward_from_frame_features`).
+        """
+        spatial_tokens = self.extract_backbone_tokens(rgb)
+        return self.encode_from_backbone_tokens(spatial_tokens)
+
+    def forward_from_backbone_tokens(
+        self,
+        backbone_tokens: torch.Tensor,
+        prev_action: dict[str, torch.Tensor] | None = None,
+        *,
+        valid_frames: torch.Tensor | None = None,
+        return_aux: bool = False,
+        return_hidden: bool = False,
+        attn_window: int | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Action logits from cached `(B, T, gh*gw, backbone_dim)` or `(B, V, T, gh*gw, backbone_dim)` tokens."""
+        if backbone_tokens.ndim == 4:
+            bsz, seq_len, n_tok, d_in = backbone_tokens.shape
+            leading_shape: tuple[int, ...] = (bsz, seq_len)
+            b_eff = bsz
+        elif backbone_tokens.ndim == 5:
+            bsz, views, seq_len, n_tok, d_in = backbone_tokens.shape
+            leading_shape = (bsz, views, seq_len)
+            b_eff = bsz * views
+        else:
+            raise ValueError(
+                f"Expected backbone_tokens shape (B, T, P, D) or (B, V, T, P, D), got {tuple(backbone_tokens.shape)}"
+            )
+        frame_visual, spatial_map, hm_logits = self._encode_from_backbone_tokens_with_hm(
+            backbone_tokens.reshape(b_eff * seq_len, n_tok, d_in)
+        )
+        return self.forward_from_frame_features(
+            frame_visual.reshape(*leading_shape, self.cfg.d_model),
+            prev_action=prev_action,
+            valid_frames=valid_frames,
+            return_aux=return_aux,
+            return_hidden=return_hidden,
+            attn_window=attn_window,
+            spatial_map=spatial_map,
+            heatmap_logits=hm_logits,
+        )
 
     def forward_from_frame_features(
         self,
@@ -656,6 +760,11 @@ class VisualActionPolicy(nn.Module):
         prev_action: dict[str, torch.Tensor] | None = None,
         *,
         valid_frames: torch.Tensor | None = None,
+        return_aux: bool = False,
+        return_hidden: bool = False,
+        attn_window: int | None = None,
+        spatial_map: torch.Tensor | None = None,
+        heatmap_logits: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Action logits from precomputed `encode_frames` features shaped `(B, T, D)` or `(B, V, T, D)`."""
         if frame_visual.ndim not in (3, 4) or frame_visual.shape[-1] != self.cfg.d_model:
@@ -670,8 +779,95 @@ class VisualActionPolicy(nn.Module):
             prev_action,
             valid_frames=valid_frames,
             leading_shape=leading_shape,
+            attn_window=attn_window,
         )
-        return self._action_heads(h, leading_shape)
+        outputs = self._action_heads(h, leading_shape)
+        if return_hidden:
+            outputs["actor_hidden"] = h.reshape(*leading_shape, self.cfg.d_model)
+        if return_aux and self.cfg.use_aux_heads:
+            outputs.update(
+                self._aux_heads(
+                    h,
+                    leading_shape,
+                    spatial_map=spatial_map,
+                    heatmap_logits=heatmap_logits,
+                )
+            )
+        return outputs
+
+    def forward_windows(
+        self,
+        visual: torch.Tensor,
+        prev_action: dict[str, torch.Tensor] | None = None,
+        *,
+        visual_kind: str,
+        window: int,
+        valid_frames: torch.Tensor | None = None,
+        return_aux: bool = False,
+        return_hidden: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Logits for the last `L - window + 1` frames, each from its own hard `window`-frame context.
+
+        `visual` is `(B, L, ...)` of `visual_kind` in `frame_features | backbone_tokens | rgb`. Frames
+        are encoded once, then every target frame gets a separate temporal pass over exactly the
+        `window` frames ending at it. This is what a streaming actor that keeps a `window`-frame
+        history computes; a single banded-mask pass over `L` frames is not, because stacked layers
+        widen its receptive field past `window`. Outputs are shaped `(B, L - window + 1, ...)`.
+        """
+        bsz, seq_len = int(visual.shape[0]), int(visual.shape[1])
+        window = int(window)
+        n_tgt = seq_len - window + 1
+        if n_tgt < 1:
+            raise ValueError(f"Need at least window={window} frames, got {seq_len}")
+
+        spatial_map: torch.Tensor | None = None
+        hm_logits: torch.Tensor | None = None
+        if visual_kind == "frame_features":
+            frame_visual = visual
+        elif visual_kind == "backbone_tokens":
+            frame_visual, spatial_map, hm_logits = self._encode_from_backbone_tokens_with_hm(
+                visual.reshape(bsz * seq_len, *visual.shape[2:])
+            )
+        elif visual_kind == "rgb":
+            frame_visual, spatial_map, hm_logits = self._encode_frames_with_hm(
+                visual.reshape(bsz * seq_len, *visual.shape[2:])
+            )
+        else:
+            raise ValueError(f"Unsupported visual_kind: {visual_kind!r}")
+        frame_visual = frame_visual.reshape(bsz, seq_len, self.cfg.d_model)
+
+        def _windows(x: torch.Tensor) -> torch.Tensor:
+            # (B, L, *rest) -> (B * n_tgt, window, *rest)
+            return x.unfold(1, window, 1).movedim(-1, 2).reshape(bsz * n_tgt, window, *x.shape[2:])
+
+        def _targets(x: torch.Tensor) -> torch.Tensor:
+            # (B * L, *rest) -> (B * n_tgt, *rest), keeping only target frames
+            return x.reshape(bsz, seq_len, *x.shape[1:])[:, window - 1 :].reshape(
+                bsz * n_tgt, *x.shape[1:]
+            )
+
+        win_leading = (bsz * n_tgt, window)
+        h = self._temporal(
+            _windows(frame_visual),
+            {k: _windows(v) for k, v in prev_action.items()} if prev_action is not None else None,
+            valid_frames=_windows(valid_frames) if valid_frames is not None else None,
+            leading_shape=win_leading,
+        )[:, -1]
+
+        leading_shape = (bsz, n_tgt)
+        outputs = self._action_heads(h, leading_shape)
+        if return_hidden:
+            outputs["actor_hidden"] = h.reshape(*leading_shape, self.cfg.d_model)
+        if return_aux and self.cfg.use_aux_heads:
+            outputs.update(
+                self._aux_heads(
+                    h,
+                    leading_shape,
+                    spatial_map=_targets(spatial_map) if spatial_map is not None else None,
+                    heatmap_logits=_targets(hm_logits) if hm_logits is not None else None,
+                )
+            )
+        return outputs
 
     def _temporal(
         self,
@@ -680,6 +876,7 @@ class VisualActionPolicy(nn.Module):
         *,
         valid_frames: torch.Tensor | None,
         leading_shape: tuple[int, ...],
+        attn_window: int | None = None,
     ) -> torch.Tensor:
         """Fuse `(b_eff, T, D)` frame features with previous actions and run the causal temporal blocks."""
         b_eff, seq_len, _ = frame_visual.shape
@@ -705,7 +902,13 @@ class VisualActionPolicy(nn.Module):
             valid_flat = valid_frames.to(device=device, dtype=torch.bool).reshape(b_eff, seq_len)
 
         # Diagonal eye guarantees every row has >= 1 unmasked key so all-dead sequences stay finite on CPU/MPS.
-        causal = torch.tril(torch.ones((seq_len, seq_len), device=device, dtype=torch.bool))
+        if attn_window is not None and int(attn_window) > 0:
+            idx = torch.arange(seq_len, device=device)
+            causal = (idx[:, None] >= idx[None, :]) & (
+                (idx[:, None] - idx[None, :]) < int(attn_window)
+            )
+        else:
+            causal = torch.tril(torch.ones((seq_len, seq_len), device=device, dtype=torch.bool))
         diag = torch.eye(seq_len, device=device, dtype=torch.bool)
         key_valid = valid_flat.unsqueeze(1) | diag.unsqueeze(0)
         causal_mask = (causal.unsqueeze(0) & key_valid).unsqueeze(1)
@@ -733,9 +936,49 @@ class VisualActionPolicy(nn.Module):
             .reshape(*leading_shape, as_cfg.num_weapon_classes),
         }
 
+    def _aux_heads(
+        self,
+        h: torch.Tensor,
+        leading_shape: tuple[int, ...],
+        *,
+        spatial_map: torch.Tensor | None = None,
+        heatmap_logits: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        out: dict[str, torch.Tensor] = {}
+        gh = self.cfg.spatial_pool_h
+        gw = self.cfg.spatial_pool_w
+        if heatmap_logits is not None:
+            out["aux_enemy_heatmap_logits"] = (
+                heatmap_logits.float().reshape(*leading_shape, gh, gw)
+            )
+        elif spatial_map is not None:
+            out["aux_enemy_heatmap_logits"] = (
+                self.aux_heatmap_head(spatial_map)
+                .squeeze(1)
+                .float()
+                .reshape(*leading_shape, gh, gw)
+            )
+        out["aux_enemy_los_logits"] = (
+            self.aux_enemy_los_head(h).squeeze(-1).float().reshape(*leading_shape)
+        )
+        out["aux_crosshair_enemy_logits"] = (
+            self.aux_crosshair_enemy_head(h).squeeze(-1).float().reshape(*leading_shape)
+        )
+        out["aux_vital_preds"] = (
+            self.aux_vital_head(h).float().reshape(*leading_shape, self.cfg.num_vital_targets)
+        )
+        out["aux_weapon_logits"] = (
+            self.aux_weapon_head(h)
+            .float()
+            .reshape(*leading_shape, self.cfg.action_space.num_weapon_classes)
+        )
+        return out
+
 
 def build_policy_from_config(
     cfg: dict[str, Any] | str | Path,
+    *,
+    model_overrides: Mapping[str, Any] | None = None,
 ) -> tuple[VisualActionPolicy, VisualActionPolicyConfig]:
     """Build `VisualActionPolicy` and `VisualActionPolicyConfig` from a YAML path or config dict."""
     if isinstance(cfg, (str, Path)):
@@ -749,6 +992,8 @@ def build_policy_from_config(
     model_section = (
         dict(raw["model"]) if "model" in raw and isinstance(raw["model"], dict) else dict(raw)
     )
+    if model_overrides:
+        model_section.update(dict(model_overrides))
     as_section = (
         dict(raw.get("action_space", {})) if isinstance(raw.get("action_space"), dict) else {}
     )
