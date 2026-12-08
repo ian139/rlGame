@@ -67,8 +67,12 @@ pub struct WeaponDef {
     /// Starting reserve in ROUNDS (game data counts clips; pre-multiplied here).
     pub reserve_ammo: i32,
     /// Seconds from reload start until attacks are allowed again
-    /// (m_flDisallowAttackAfterReloadStartDuration); ammo is credited at this time too.
+    /// (m_flDisallowAttackAfterReloadStartDuration).
     pub reload_time: f32,
+    /// Seconds from reload start until the clip is refilled; earlier than `reload_time`.
+    /// FIT: ticks from `is_reloading` rising to the clip refill in the human demo train
+    /// split (AK 70, M4s 87, Glock 60, USP-S 58 ticks at 64 Hz).
+    pub reload_clip_time: f32,
     /// Seconds after deploy before the weapon can fire.
     pub deploy_time: f32,
     /// Player max ground speed while holding this weapon (units/s).
@@ -130,6 +134,7 @@ pub static WEAPONS: [WeaponDef; 7] = [
         clip_size: 30,
         reserve_ammo: 90, // 3 clips
         reload_time: 2.466667,
+        reload_clip_time: 70.0 / 64.0,
         deploy_time: 1.0,
         max_speed: 215.0,
         spread: 0.0006,
@@ -172,6 +177,7 @@ pub static WEAPONS: [WeaponDef; 7] = [
         clip_size: 30,
         reserve_ammo: 120, // 4 clips
         reload_time: 3.066667,
+        reload_clip_time: 87.0 / 64.0,
         deploy_time: 1.133333,
         max_speed: 225.0,
         spread: 0.0006,
@@ -213,6 +219,7 @@ pub static WEAPONS: [WeaponDef; 7] = [
         clip_size: 20,
         reserve_ammo: 60, // 3 clips
         reload_time: 3.066667,
+        reload_clip_time: 87.0 / 64.0,
         deploy_time: 1.133333,
         max_speed: 225.0,
         spread: 0.0005, // mode 1 (silencer on); mode 0 is 0.0006
@@ -254,6 +261,7 @@ pub static WEAPONS: [WeaponDef; 7] = [
         clip_size: 20,
         reserve_ammo: 60, // 3 clips
         reload_time: 2.266667,
+        reload_clip_time: 60.0 / 64.0,
         deploy_time: 1.0,
         max_speed: 240.0,
         spread: 0.002,
@@ -295,6 +303,7 @@ pub static WEAPONS: [WeaponDef; 7] = [
         clip_size: 12,
         reserve_ammo: 24, // 2 clips
         reload_time: 2.2,
+        reload_clip_time: 58.0 / 64.0,
         deploy_time: 1.0,
         max_speed: 240.0,
         spread: 0.0015, // mode 1 (silencer on); mode 0 is 0.0025
@@ -341,6 +350,7 @@ const KNIFE_CT: WeaponDef = WeaponDef {
     clip_size: 0,
     reserve_ammo: 0,
     reload_time: 5.0,
+    reload_clip_time: 5.0,
     deploy_time: 1.0,
     max_speed: 250.0,
     spread: 0.0,
@@ -628,8 +638,10 @@ pub struct WeaponState {
     pub shots_fired: i32,
     /// Earliest time the next shot may fire.
     pub next_attack_time: f32,
-    /// Valid while `reloading`: ammo is credited and firing unlocks at this time.
+    /// Valid while `reloading`: firing unlocks at this time.
     pub reload_end_time: f32,
+    /// The current reload has already refilled the clip.
+    pub reload_credited: bool,
     /// Cannot fire before this time.
     pub deploy_end_time: f32,
     /// Fire input on the previous tick (semi-auto edge detection).
@@ -659,6 +671,7 @@ impl WeaponState {
             shots_fired: 0,
             next_attack_time: 0.0,
             reload_end_time: 0.0,
+            reload_credited: false,
             deploy_end_time: 0.0,
             fire_held: false,
             carry_anchor_time: 0.0,
@@ -897,15 +910,22 @@ pub fn weapon_tick(
     }
 
     // 1. Reload.
-    if st.reloading && now + eps >= st.reload_end_time {
-        let take = (def.clip_size - st.clip).min(st.reserve).max(0);
-        st.clip += take;
-        st.reserve -= take;
-        st.reloading = false;
+    if st.reloading {
+        let credit_time = st.reload_end_time - def.reload_time + def.reload_clip_time.min(def.reload_time);
+        if !st.reload_credited && now + eps >= credit_time {
+            let take = (def.clip_size - st.clip).min(st.reserve).max(0);
+            st.clip += take;
+            st.reserve -= take;
+            st.reload_credited = true;
+        }
+        if now + eps >= st.reload_end_time {
+            st.reloading = false;
+        }
     }
     let idle = !def.melee && !st.reloading && now + eps >= st.deploy_end_time && now + eps >= st.next_attack_time;
     if idle && st.reserve > 0 && (st.clip <= 0 || (ctx.want_reload && st.clip < def.clip_size)) {
         st.reloading = true;
+        st.reload_credited = false;
         st.reload_end_time = now + def.reload_time;
     }
 
@@ -1668,9 +1688,12 @@ mod tests {
         assert_eq!(count_shots(def, &mut st, 192..193, |_| true), 0);
         assert!(st.reloading);
         // Lockout 2.466667 s: ends at 5.466667 s = tick 349.87 -> tick 350.
-        assert_eq!(count_shots(def, &mut st, 193..350, |_| true), 0);
+        // The clip refills 70 ticks into the reload (tick 262) while the lockout continues.
+        assert_eq!(count_shots(def, &mut st, 193..262, |_| true), 0);
         assert_eq!((st.clip, st.reserve, st.reloading), (0, 90, true));
-        // Ammo is credited on tick 350 and the held trigger fires on the same tick.
+        assert_eq!(count_shots(def, &mut st, 262..350, |_| true), 0);
+        assert_eq!((st.clip, st.reserve, st.reloading), (30, 60, true));
+        // The lockout ends on tick 350 and the held trigger fires on the same tick.
         assert_eq!(count_shots(def, &mut st, 350..351, |_| true), 1);
         assert_eq!((st.clip, st.reserve, st.reloading), (29, 60, false));
     }
@@ -1693,8 +1716,10 @@ mod tests {
         assert!(st.reloading);
         let end_tick = ((40.0 * DT + def.reload_time) * 64.0).ceil() as i32; // 198
         assert_eq!(end_tick, 198);
-        assert_eq!(count_shots(def, &mut st, 41..end_tick, |_| true), 0);
+        assert_eq!(count_shots(def, &mut st, 41..110, |_| true), 0);
         assert_eq!((st.clip, st.reserve), (25, 90));
+        assert_eq!(count_shots(def, &mut st, 110..end_tick, |_| true), 0);
+        assert_eq!((st.clip, st.reserve, st.reloading), (30, 85, true));
         assert_eq!(count_shots(def, &mut st, end_tick..end_tick + 1, |_| false), 0);
         assert_eq!((st.clip, st.reserve, st.reloading), (30, 85, false));
         // Empty reserve: no reload, the partial clip stays.

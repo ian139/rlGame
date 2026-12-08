@@ -118,7 +118,7 @@ _STATE_COLUMNS = (
     "tick", "player_id", "round_idx", "pitch", "yaw", "pos_x", "pos_y", "pos_z",
     "vel_x", "vel_y", "vel_z", "grounded", "duck_amount", "active_weapon_id", "is_reloading",
     "ammo_clip", "player_alive", "health", "armor_value", "has_helmet", "flash_duration",
-    "is_scoped", "zoom_level",
+    "is_scoped", "zoom_level", "team_num",
 )  # fmt: skip
 _ACTION_COLUMNS = ("tick", "player_id", "delta_pitch", "delta_yaw", *BUTTON_NAMES)
 _EVENT_COLUMNS = (
@@ -150,6 +150,7 @@ class PlayerTrack:
     health: np.ndarray  # [N] int16
     armor: np.ndarray  # [N] int16
     has_helmet: np.ndarray  # [N] bool
+    team: np.ndarray  # [N] uint8, 2 = T, 3 = CT
     ammo_clip: np.ndarray  # [N] int16, -1 where null
     is_reloading: np.ndarray  # [N] bool
     flash_duration: np.ndarray  # [N] float32 seconds
@@ -231,6 +232,7 @@ class MatchTrace:
             health=col(s, "health", np.int16, 0),
             armor=col(s, "armor_value", np.int16, 0),
             has_helmet=col(s, "has_helmet", bool, False),
+            team=col(s, "team_num", np.uint8, 0),
             ammo_clip=col(s, "ammo_clip", np.int16, -1),
             is_reloading=col(s, "is_reloading", bool, False),
             flash_duration=col(s, "flash_duration", np.float32, 0.0),
@@ -614,6 +616,7 @@ def build_damage_table(match: MatchTrace) -> tuple[dict[str, np.ndarray], dict[s
         "attacker_speed", "attacker_grounded", "attacker_duck_amount", "victim_duck_amount", "headshot",
         "penetrated", "killed", "victim_health_after", "victim_armor_after", "same_tick_hits",
         "attacker_pos_prev", "victim_pos_prev", "attacker_duck_amount_prev", "victim_duck_amount_prev",
+        "attacker_team", "victim_team",
     )  # fmt: skip
     hits_in_tick: dict[tuple[int, int], int] = {}
     for t, v in zip(hurt["tick"], hurt["player_id"]):
@@ -652,6 +655,8 @@ def build_damage_table(match: MatchTrace) -> tuple[dict[str, np.ndarray], dict[s
         rows["victim_health_before"].append(int(vt.health[vi - 1]) - health_taken)
         rows["victim_armor_before"].append(int(vt.armor[vi - 1]) - armor_taken)
         rows["victim_has_helmet_before"].append(bool(vt.has_helmet[vi - 1]))
+        rows["attacker_team"].append(int(at.team[ai]))
+        rows["victim_team"].append(int(vt.team[vi]))
         rows["same_tick_hit_index"].append(hit_index)
         rows["attacker_pos"].append(at.pos[ai])
         rows["victim_pos"].append(vt.pos[vi])
@@ -679,6 +684,7 @@ def build_damage_table(match: MatchTrace) -> tuple[dict[str, np.ndarray], dict[s
         victim_duck_amount=np.float32, headshot=np.int8, penetrated=np.int8, killed=bool,
         victim_health_after=np.int32, victim_armor_after=np.int32, same_tick_hits=np.int32,
         attacker_duck_amount_prev=np.float32, victim_duck_amount_prev=np.float32,
+        attacker_team=np.uint8, victim_team=np.uint8,
     )  # fmt: skip
     table = {k: np.asarray(rows[k], dtype=dtypes[k]) for k in dtypes}
     for k in ("attacker_pos", "victim_pos", "attacker_pos_prev", "victim_pos_prev"):

@@ -63,6 +63,17 @@ GF = {
 }  # fmt: skip
 
 
+# Movement constants fitted to the 64 Hz human demo train split (`cs2rl.sim.validate.fit_movement`,
+# 2026-12-08); the Rust defaults they replace are tagged GUESS in movement.rs.
+FITTED_PARAMS: dict[tuple[str, str], float] = {
+    ("move", "duck_rate"): 6.0,
+    ("move", "unduck_rate"): 5.5,
+    ("move", "jump_gravity_ticks"): 0.75,
+    ("move", "land_speed_factor"): 0.6,
+    ("move", "land_min_air_time"): 0.05,
+}
+
+
 def default_sim_scenarios() -> tuple[CombatScenario, ...]:
     """Live scenarios this milestone supports: duels and skirmishes (retakes need the bomb)."""
     return tuple(s for s in DUST2_TRAIN_SCENARIOS if s.kind in ("duel", "skirmish"))
@@ -81,6 +92,8 @@ class FastSimConfig:
     ego_teamkill: float = -1.0
     terminate_on_ego_death: bool = True
     auto_reset: bool = True
+    # Apply FITTED_PARAMS on top of the core defaults (off only to measure the unfitted core).
+    use_fitted: bool = True
     # Extra core parameters as {(group, name): value}, groups move/sim/reward/bot/combat.
     params: Mapping[tuple[str, str], float] = field(default_factory=dict)
 
@@ -131,7 +144,8 @@ class FastSimVecEnv:
         self.core.set_param("sim", "obs_mode", float(OBS_MODES.index(self.cfg.obs_mode)))
         self.core.set_param("sim", "terminate_on_ego_death", float(self.cfg.terminate_on_ego_death))
         self.core.set_param("sim", "auto_reset", float(self.cfg.auto_reset))
-        for (group, name), value in self.cfg.params.items():
+        fitted = FITTED_PARAMS if self.cfg.use_fitted else {}
+        for (group, name), value in {**fitted, **self.cfg.params}.items():
             self.core.set_param(group, name, float(value))
 
         b, p = self.num_envs, self.max_players

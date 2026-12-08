@@ -51,6 +51,7 @@ def player_frame(player_id: int, n: int, x0: float = 0.0, speed: float = 2.0) ->
             flash_duration=np.float32(0),
             is_scoped=False,
             zoom_level=np.uint8(0),
+            team_num=np.uint8(2 + player_id % 2),
         )
     )
     actions = pd.DataFrame(dict(tick=tick, player_id=np.uint16(player_id), delta_pitch=np.float32(0), delta_yaw=np.float32(0)))
