@@ -125,6 +125,12 @@ class LiveCS2EnvConfig:
     shaping_gamma: float = 0.995
 
 
+    def __post_init__(self) -> None:
+        # YAML configs give `rewards` as a plain mapping of `RewardConfig` overrides.
+        if isinstance(self.rewards, Mapping):
+            object.__setattr__(self, "rewards", RewardConfig(**self.rewards))
+
+
 class LiveCS2Env:
     """Gym-style 16 Hz live CS2 environment pairing X11 MIT-SHM visuals with server privileged state."""
 
@@ -572,8 +578,9 @@ class LiveCS2Env:
                 elif ang_err >= 25.0:
                     shaping_delta += self.cfg.blind_fire_penalty
 
-            # Discourage stalling out the episode with zero damage dealt.
-            if truncated and self._ep_damage <= 0.0 and self.cfg.stall_timeout_penalty != 0.0:
+            # Running out the episode clock is never a win. Sized just past `round_loss`, it
+            # keeps hiding until truncation from beating a lost fight.
+            if truncated and not client_dropped and self.cfg.stall_timeout_penalty != 0.0:
                 shaping_delta += self.cfg.stall_timeout_penalty
 
             reward += shaping_delta

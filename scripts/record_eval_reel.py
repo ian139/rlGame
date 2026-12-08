@@ -2,9 +2,9 @@
 """Record a side-by-side CS2 AI highlight reel MP4 (Live POV | AI Vision POV).
 
 Runs a pure-student (`beta=0`) evaluation across Dust2 combat scenarios on a single
-live CS2 worker, captures 448x252 RGB frames alongside `return_aux=True` policy outputs
-(`enemy_heatmap`, `enemy_los`, `crosshair_enemy`, `fire_p`, `E[yaw]`, `E[pitch]`,
-WASD/crouch/fire actions), renders a 1600x540 esports HUD composite, and writes a
+live CS2 worker, captures 448x252 RGB frames alongside policy outputs (`enemy_heatmap`,
+`fire_p`, `E[yaw]`, `E[pitch]`, WASD/crouch/fire actions) and game-truth `enemy_los` /
+`crosshair_on_enemy` from the server's visibility targets, renders a 1600x540 esports HUD composite, and writes a
 universally playable H.264 `yuv420p` (`+faststart`) MP4 plus a companion JSON summary.
 """
 
@@ -32,6 +32,12 @@ import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from cs2rl.live.live_env import LiveCS2Env, LiveCS2EnvConfig
+from cs2rl.live.ppo import (
+    EVAL_AIM_TEMPERATURE,
+    EVAL_FIRE_THRESHOLD,
+    decode_eval_action,
+    sample_factorized_action,
+)
 from cs2rl.live.protocol import LivePlayerState, select_ego_player
 from cs2rl.live.scenarios import resolve_scenarios
 from cs2rl.live.x11_bridge import X11BridgeConfig, X11ClientBridge
@@ -61,9 +67,6 @@ _BTN_LEFT = BUTTON_NAMES.index("left")
 _BTN_RIGHT = BUTTON_NAMES.index("right")
 _BTN_DUCK = BUTTON_NAMES.index("duck")
 _BTN_FIRE = BUTTON_NAMES.index("fire")
-_BTN_RIGHTCLICK = BUTTON_NAMES.index("rightclick")
-_BTN_INSPECT = BUTTON_NAMES.index("inspect")
-_BTN_USE = BUTTON_NAMES.index("use")
 
 # Weapon ID -> short esports HUD label
 _WEAPON_LABELS: dict[int, str] = {
@@ -344,8 +347,8 @@ class CapturedFrame:
     e_yaw: float
     e_pitch: float
     fire_p: float
-    enemy_los_p: float
-    on_target: bool  # game truth: crosshair inside a visible enemy's box
+    enemy_los: bool  # game truth: a spotted enemy is inside the view frustum
+    on_target: bool  # game truth: crosshair inside a spotted enemy's box
     buttons: np.ndarray
     running_dmg_per_ep: float
     running_kills_total: int
@@ -440,9 +443,9 @@ def build_hq_render_frames(
 ) -> list[CapturedFrame]:
     """Synchronize high-FPS gameplay frames with 16 Hz policy ticks onto a uniform HQ timeline.
 
-    Continuous AI Brain overlays (`heatmap`, `e_yaw`, `e_pitch`, `fire_p`, `enemy_los_p`,
-    `hm_peak`) are linearly interpolated between bracketing policy ticks, while discrete
-    HUD states (`buttons`, `weapon_id`, `on_target`) use zero-order hold
+    Continuous AI Brain overlays (`heatmap`, `e_yaw`, `e_pitch`, `fire_p`, `hm_peak`) are
+    linearly interpolated between bracketing policy ticks, while discrete HUD states
+    (`buttons`, `weapon_id`, `enemy_los`, `on_target`) use zero-order hold
     and combat events fire exactly once.
     """
     if not duel_ticks:
@@ -496,7 +499,6 @@ def build_hq_render_frames(
         e_yaw = (1.0 - alpha) * fa.e_yaw + alpha * fb.e_yaw
         e_pitch = (1.0 - alpha) * fa.e_pitch + alpha * fb.e_pitch
         fire_p = (1.0 - alpha) * fa.fire_p + alpha * fb.fire_p
-        enemy_los_p = (1.0 - alpha) * fa.enemy_los_p + alpha * fb.enemy_los_p
         hm_peak = (1.0 - alpha) * fa.hm_peak + alpha * fb.hm_peak
         if fa.heatmap is not None and fb.heatmap is not None:
             hm_interp: np.ndarray | None = ((1.0 - alpha) * fa.heatmap + alpha * fb.heatmap).astype(
@@ -535,7 +537,7 @@ def build_hq_render_frames(
                 e_yaw=e_yaw,
                 e_pitch=e_pitch,
                 fire_p=fire_p,
-                enemy_los_p=enemy_los_p,
+                enemy_los=fa.enemy_los,
                 on_target=fa.on_target,
                 buttons=fa.buttons,
                 running_dmg_per_ep=fa.running_dmg_per_ep,
@@ -809,7 +811,7 @@ class HighlightReelRenderer:
         e_yaw: float,
         e_pitch: float,
         fire_p: float,
-        enemy_los_p: float,
+        enemy_los: bool,
         on_target: bool,
         buttons: np.ndarray,
         running_dmg_per_ep: float,
@@ -836,7 +838,6 @@ class HighlightReelRenderer:
         d = ImageDraw.Draw(ov)
 
         is_firing = bool(buttons[_BTN_FIRE] >= 0.5)
-        enemy_los = enemy_los_p >= 0.5
 
         self._draw_header(d, duel_idx, duel_total, scenario_name, ep_time_s, ep_max_s)
         self._draw_left_fx(d)
@@ -1321,66 +1322,37 @@ def _build_prev_action_single(
     }
 
 
-def decode_eval_action(
-    last_out: Mapping[str, torch.Tensor],
-    *,
-    deterministic: bool = False,
-    deterministic_aim: bool = False,
-    aim_temperature: float = 0.25,
-    fire_threshold: float = 0.35,
-    button_threshold: float = 0.50,
-    stochastic_buttons: bool = False,
-    temperature: float = 1.0,
-    mask_combat_only: bool = True,
+def decode_reel_action(
+    last_out: Mapping[str, torch.Tensor], args: argparse.Namespace
 ) -> dict[str, Any]:
-    """Hybrid combat-eval decoder: low-T/greedy aim, calibrated fire threshold, combat masking."""
-    pitch_logits = last_out["pitch_logits"][0].float()
-    yaw_logits = last_out["yaw_logits"][0].float()
-    btn_logits = last_out["button_logits"][0].float()
-    weapon_logits = last_out["weapon_logits"][0].float()
+    """Decode one action with the same functions as PPO/DAgger gate evals (`cs2rl.live.ppo`).
 
-    # 1. Pitch & yaw: greedy argmax or low-temperature categorical sampling
-    if deterministic or deterministic_aim or aim_temperature <= 0.0:
-        pitch_bin = int(torch.argmax(pitch_logits).item())
-        yaw_bin = int(torch.argmax(yaw_logits).item())
-    else:
-        t_aim = max(1e-3, float(aim_temperature))
-        pitch_bin = int(
-            torch.distributions.Categorical(logits=pitch_logits / t_aim).sample().item()
+    Default path is `decode_eval_action` (greedy or sampled aim, buttons at 0.5, fire at
+    `--fire-threshold`, combat heads masked). `--stochastic-buttons` or `--no-mask-combat-only`
+    fall back to `sample_factorized_action`, so the masked-button set always comes from ppo.py.
+    """
+    if not args.stochastic_buttons and args.mask_combat_only:
+        act = decode_eval_action(
+            last_out,
+            aim_deterministic=bool(args.deterministic_aim),
+            aim_temperature=float(args.aim_temperature),
+            fire_threshold=float(args.fire_threshold),
         )
-        yaw_bin = int(torch.distributions.Categorical(logits=yaw_logits / t_aim).sample().item())
-
-    # 2. Buttons: deterministic thresholded WASD/crouch + calibrated fire threshold by default
-    btn_probs = torch.sigmoid(btn_logits)
-    if stochastic_buttons and not deterministic:
-        t_btn = max(1e-3, float(temperature))
-        buttons_t = torch.bernoulli(torch.sigmoid(btn_logits / t_btn))
     else:
-        buttons_t = (btn_probs >= float(button_threshold)).to(dtype=torch.float32)
-        buttons_t[_BTN_FIRE] = (
-            1.0 if float(btn_probs[_BTN_FIRE].item()) >= float(fire_threshold) else 0.0
+        act, _ = sample_factorized_action(
+            last_out,
+            temperature=float(args.temperature),
+            deterministic=not args.stochastic_buttons,
+            combat_action_mask=bool(args.mask_combat_only),
+            aim_deterministic=bool(args.deterministic_aim),
+            aim_temperature=float(args.aim_temperature),
+            fire_threshold=float(args.fire_threshold),
         )
-    buttons_np = buttons_t.cpu().numpy().astype(np.float32)
-
-    # 3. Weapon & non-combat masking (prevent mid-fight weapon swaps or silencer detachment)
-    if mask_combat_only:
-        weapon_class = 0
-        buttons_np[_BTN_RIGHTCLICK] = 0.0
-        buttons_np[_BTN_INSPECT] = 0.0
-        buttons_np[_BTN_USE] = 0.0
-    elif deterministic or not stochastic_buttons:
-        weapon_class = int(torch.argmax(weapon_logits).item())
-    else:
-        t_w = max(1e-3, float(temperature))
-        weapon_class = int(
-            torch.distributions.Categorical(logits=weapon_logits / t_w).sample().item()
-        )
-
     return {
-        "pitch_bin": pitch_bin,
-        "yaw_bin": yaw_bin,
-        "buttons": buttons_np,
-        "weapon_class": weapon_class,
+        "pitch_bin": int(act["pitch_bin"][0].item()),
+        "yaw_bin": int(act["yaw_bin"][0].item()),
+        "buttons": act["buttons"][0].float().cpu().numpy().astype(np.float32),
+        "weapon_class": int(act["weapon_class"][0].item()),
     }
 
 
@@ -1402,6 +1374,11 @@ def _is_duel_1v1(scenario_name: str) -> bool:
 def _on_target(info: Mapping[str, Any]) -> bool:
     vis = info.get("live_vis_targets")
     return bool(vis.crosshair_on_enemy) if vis is not None else False
+
+
+def _enemy_los(info: Mapping[str, Any]) -> bool:
+    vis = info.get("live_vis_targets")
+    return bool(vis.enemy_los) if vis is not None else False
 
 
 def _require_human_ego(info: Mapping[str, Any], *, display: str, server_url: str) -> None:
@@ -1508,12 +1485,12 @@ def record_eval_reel(args: argparse.Namespace) -> Path:
 
     if hq_enabled and hq_video_fps is not None:
         mode_label = f"HQ {hq_video_fps}FPS"
-    elif args.deterministic:
-        mode_label = "STUDENT · DET"
     elif args.stochastic_buttons:
         mode_label = "STUDENT · STOCH"
+    elif args.deterministic_aim:
+        mode_label = "STUDENT · DET"
     else:
-        mode_label = "STUDENT · HYBRID"
+        mode_label = f"STUDENT · AIM T{args.aim_temperature:g}"
 
     torch.manual_seed(int(args.seed))
     if device.type == "cuda":
@@ -1605,17 +1582,7 @@ def record_eval_reel(args: argparse.Namespace) -> Path:
                     )
 
                 last_out = {k: v[:, -1] for k, v in out.items()}
-                action = decode_eval_action(
-                    last_out,
-                    deterministic=bool(args.deterministic),
-                    deterministic_aim=bool(args.deterministic_aim),
-                    aim_temperature=float(args.aim_temperature),
-                    fire_threshold=float(args.fire_threshold),
-                    button_threshold=float(args.button_threshold),
-                    stochastic_buttons=bool(args.stochastic_buttons),
-                    temperature=float(args.temperature),
-                    mask_combat_only=bool(args.mask_combat_only),
-                )
+                action = decode_reel_action(last_out, args)
                 buttons_np = action["buttons"]
 
                 # Policy telemetry
@@ -1625,12 +1592,6 @@ def record_eval_reel(args: argparse.Namespace) -> Path:
                 e_pitch = float((pitch_probs * pitch_centers_t).sum().item())
                 fire_p = float(
                     torch.sigmoid(last_out["button_logits"][0, _BTN_FIRE].float()).item()
-                )
-
-                enemy_los_p = (
-                    float(torch.sigmoid(last_out["aux_enemy_los_logits"][0].float()).item())
-                    if "aux_enemy_los_logits" in last_out
-                    else 0.0
                 )
 
                 hm_np: np.ndarray | None = None
@@ -1645,6 +1606,7 @@ def record_eval_reel(args: argparse.Namespace) -> Path:
 
                 # Step environment
                 frame_on_target = _on_target(info)
+                frame_enemy_los = _enemy_los(info)
                 next_obs, _rew, terminated, truncated, step_info = env.step(action)
                 ep_steps += 1
                 last_action = action
@@ -1694,7 +1656,7 @@ def record_eval_reel(args: argparse.Namespace) -> Path:
                     e_yaw=e_yaw,
                     e_pitch=e_pitch,
                     fire_p=fire_p,
-                    enemy_los_p=enemy_los_p,
+                    enemy_los=frame_enemy_los,
                     on_target=frame_on_target,
                     buttons=buttons_np.copy(),
                     running_dmg_per_ep=cur_dmg_per_ep,
@@ -1770,7 +1732,7 @@ def record_eval_reel(args: argparse.Namespace) -> Path:
                             e_yaw=last_cap.e_yaw,
                             e_pitch=last_cap.e_pitch,
                             fire_p=last_cap.fire_p,
-                            enemy_los_p=last_cap.enemy_los_p,
+                            enemy_los=_enemy_los(step_info),
                             on_target=_on_target(step_info),
                             buttons=last_cap.buttons,
                             running_dmg_per_ep=running_damage_sum / len(ep_results),
@@ -1879,7 +1841,7 @@ def record_eval_reel(args: argparse.Namespace) -> Path:
                     e_yaw=cap.e_yaw,
                     e_pitch=cap.e_pitch,
                     fire_p=cap.fire_p,
-                    enemy_los_p=cap.enemy_los_p,
+                    enemy_los=cap.enemy_los,
                     on_target=cap.on_target,
                     buttons=cap.buttons,
                     running_dmg_per_ep=cap.running_dmg_per_ep,
@@ -1928,11 +1890,12 @@ def record_eval_reel(args: argparse.Namespace) -> Path:
         "size_mb": round(size_mb, 2),
         "record_elapsed_s": round(time.monotonic() - t_start, 2),
         "timestamp": time.time(),
-        "deterministic": bool(args.deterministic),
-        "deterministic_aim": bool(args.deterministic_aim or args.deterministic),
+        "decoder": "cs2rl.live.ppo.decode_eval_action"
+        if (not args.stochastic_buttons and args.mask_combat_only)
+        else "cs2rl.live.ppo.sample_factorized_action",
+        "deterministic_aim": bool(args.deterministic_aim),
         "aim_temperature": float(args.aim_temperature),
         "fire_threshold": float(args.fire_threshold),
-        "button_threshold": float(args.button_threshold),
         "stochastic_buttons": bool(args.stochastic_buttons),
         "mask_combat_only": bool(args.mask_combat_only),
         "temperature": float(args.temperature),
@@ -2007,31 +1970,22 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--bot-difficulty", type=int, default=1, help="CS2 bot difficulty.")
     parser.add_argument(
-        "--deterministic", action="store_true", help="Greedy argmax across all heads."
-    )
-    parser.add_argument(
         "--deterministic-aim",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Use greedy argmax for pitch/yaw bins (overrides --aim-temperature).",
+        default=True,
+        help="Greedy argmax pitch/yaw (default). --no-deterministic-aim samples at --aim-temperature.",
     )
     parser.add_argument(
         "--aim-temperature",
         type=float,
-        default=0.25,
-        help="Sampling temperature for quantized pitch/yaw bins (default: 0.25; <=0 uses argmax).",
+        default=EVAL_AIM_TEMPERATURE,
+        help="Aim sampling temperature with --no-deterministic-aim (default: ppo eval value).",
     )
     parser.add_argument(
         "--fire-threshold",
         type=float,
-        default=0.35,
-        help="Calibrated probability threshold for firing in hybrid mode (default: 0.35).",
-    )
-    parser.add_argument(
-        "--button-threshold",
-        type=float,
-        default=0.50,
-        help="Probability threshold for WASD/crouch/other buttons in hybrid mode (default: 0.50).",
+        default=EVAL_FIRE_THRESHOLD,
+        help="Fire probability threshold (default: ppo eval value, 0.35).",
     )
     parser.add_argument(
         "--stochastic-buttons",

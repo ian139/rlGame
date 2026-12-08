@@ -906,11 +906,9 @@ class LiveDAggerTrainer:
             dtype=ac_dtype,
             enabled=ac_dtype is not None,
         ):
-            if return_cache_mode == "backbone_tokens":
-                spatial_tokens = self._extract_backbone_tokens(rgb_t)[:bsz].clone()
-                frame_feats, _ = self.policy.encode_from_backbone_tokens(spatial_tokens)
-            else:
-                frame_feats, _ = self.policy.encode_frames(rgb_t[:bsz])
+            # Compiled fixed-batch backbone when available, for rollouts and eval alike.
+            spatial_tokens = self._extract_backbone_tokens(rgb_t)[:bsz].clone()
+            frame_feats, _ = self.policy.encode_from_backbone_tokens(spatial_tokens)
 
             for bi, w_idx in enumerate(worker_indices):
                 self._feat_windows[w_idx].append(frame_feats[bi])

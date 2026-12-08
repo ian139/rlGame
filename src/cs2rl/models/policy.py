@@ -276,8 +276,14 @@ class _CausalTemporalBlock(nn.Module):
         h = self.norm1(x)
         qkv = self.qkv_proj(h).view(bsz, seq_len, 3, self.n_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
-        q = self.q_norm(q).transpose(1, 2)
-        k = self.k_norm(k).transpose(1, 2)
+        # Cast the norm weights to the activation dtype: under bf16 autocast a float32 weight
+        # makes `rms_norm` fall back to a slow unfused kernel on every layer.
+        q = F.rms_norm(
+            q, (self.head_dim,), self.q_norm.weight.to(dtype=q.dtype), self.q_norm.eps
+        ).transpose(1, 2)
+        k = F.rms_norm(
+            k, (self.head_dim,), self.k_norm.weight.to(dtype=k.dtype), self.k_norm.eps
+        ).transpose(1, 2)
         v = v.transpose(1, 2)
 
         q = _apply_rope(q, cos, sin)

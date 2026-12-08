@@ -1,16 +1,15 @@
 # Max-efficiency Online Asymmetric PPO on 8 parallel low-GFX headless -insecure CS2 workers (2x RTX 5090)
 # Critic warmup + per-group factorized PPO + unfrozen spatial adapter + VPT KL anchor + live aux grounding
 fleet:
-  num_workers: 8
+  num_workers: 20
   base_bridge_port: 27099
   base_display: 10
 
 env:
   server_url: "http://127.0.0.1:27099"
   step_hz: 16.0
-  # 0.5 keeps game time per step near 62.5 ms at the ~8 wall steps/s per worker the fleet reaches.
-  # A/B on live_dagger_v2/best, 64 episodes each: 56.2 dmg/ep at 0.5 vs 19.7 at 1.5.
-  host_timescale: 0.5
+  # True 62.5 ms/step timing on 92-vCPU EPYC 9J14 + RTX PRO 6000 Blackwell WS (96 GB).
+  host_timescale: 1.0
   max_episode_steps: 320
   terminate_on_ego_death: true
   ego_team: "CT"
@@ -46,7 +45,14 @@ env:
   combat_damage_scale: 4.0
   combat_kill_bonus: 1.5
   combat_death_scale: 0.2
-  stall_timeout_penalty: -0.25
+  # Any non-winning truncation; just past round_loss (-1.5) so hiding never beats fighting.
+  stall_timeout_penalty: -1.60
+  # Off-screen bot-vs-bot fights are unobservable to the ego; keep them out of its returns.
+  rewards:
+    team_damage: 0.0
+    team_damage_taken: 0.0
+    team_kill: 0.0
+    team_death: 0.0
 
 bridge:
   display: ":10"
@@ -62,16 +68,18 @@ bridge:
 ppo:
   policy_checkpoint: "runs/live_dagger_v2/best.pt"
   kl_anchor_checkpoint: "runs/live_dagger_v2/best.pt"
-  critic_checkpoint: "runs/online_ppo_phaseb_d0_v3/latest.pt"
+  critic_checkpoint: "runs/stage1/best_critic.pt"
   norm_stats_path: "runs/stage1/norm_stats.json"
-  output_dir: "runs/online_ppo_phaseb_d0_ts05_v1"
+  model_overrides:
+    disable_prev_action: true
+  output_dir: "runs/online_ppo_phaseb_d0_v4"
   total_updates: 300
-  rollout_steps: 1024
+  rollout_steps: 4096
   context_len: 16
   chunk_len: 16
-  ppo_epochs: 2
-  minibatch_chunks: 8
-  critic_warmup_updates: 20
+  ppo_epochs: 1
+  minibatch_chunks: 16
+  critic_warmup_updates: 12
   per_group_ppo_clipping: false
   combat_action_mask: true
   kl_mode: "vpt"
@@ -108,8 +116,8 @@ ppo:
   save_every_updates: 5
   keep_last_checkpoints: 5
   keep_milestone_every: 25
-  eval_every_updates: 10
-  eval_repeats: 4
+  eval_every_updates: 15
+  eval_repeats: 8
   eval_aim_deterministic: true
   eval_fire_threshold: 0.35
   eval_seed: 12345

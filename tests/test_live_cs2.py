@@ -2748,6 +2748,9 @@ def test_win_rate_counts_ego_death_before_round_end_as_loss(tmp_path) -> None:
     assert ev["win_rate"] == 0.0  # was NaN: these losses were dropped from the denominator
     assert ev["team_damage_per_ep"] == 0.0 and ev["teamkills_per_ep"] == 0.0
     assert "fire_p_teammate_only" in ev and ev["teammate_only_frames"] >= 0
+    for key in ("fire_p_vis", "fire_p_novis", "hm_loc_err_patches", "damage_se"):
+        assert key in ev
+    assert ev["damage_se"] == 0.0  # both episodes deal no damage
     assert math.isnan(ev["duel_1v1_win_rate"])
 
     roll = trainer.collect_rollout()
@@ -2970,3 +2973,140 @@ def test_project_teammates_in_view() -> None:
     assert all(
         p.team_num != level_ego.team_num for p in players if p.slot == enemies.target_slot
     )
+
+
+def test_non_winning_truncation_penalty_and_zeroed_team_rewards() -> None:
+    # YAML-style mapping overrides become a RewardConfig.
+    cfg = LiveCS2EnvConfig(
+        step_hz=16.0,
+        pace_realtime=False,
+        max_episode_steps=3,
+        stall_timeout_penalty=-1.6,
+        ego_team_damage=-0.005,
+        rewards={  # type: ignore[arg-type]
+            "team_damage": 0.0,
+            "team_damage_taken": 0.0,
+            "team_kill": 0.0,
+            "team_death": 0.0,
+        },
+    )
+    assert isinstance(cfg.rewards, RewardConfig) and cfg.rewards.team_kill == 0.0
+    assert cfg.rewards.ego_damage == RewardConfig().ego_damage
+
+    def _hurt(victim: int, attacker: int, v_team: int, a_team: int, dmg: int) -> dict[str, Any]:
+        return {
+            "event": "player_hurt",
+            "player_slot": victim,
+            "attacker_slot": attacker,
+            "victim_team": v_team,
+            "attacker_team": a_team,
+            "dmg_health": dmg,
+        }
+
+    def _death(victim: int, attacker: int, v_team: int, a_team: int) -> dict[str, Any]:
+        return {
+            "event": "player_death",
+            "player_slot": victim,
+            "attacker_slot": attacker,
+            "assister_slot": -1,
+            "victim_team": v_team,
+            "attacker_team": a_team,
+        }
+
+    # Bot-vs-bot events on both teams contribute nothing; ego friendly fire still costs.
+    bot_fight = [_hurt(6, 2, 2, 3, 40), _death(6, 2, 2, 3), _hurt(3, 7, 3, 2, 55), _death(3, 7, 3, 2)]
+    total, _ = compute_live_step_reward(
+        bot_fight, ego_slot=0, ego_is_ct=True, rewards_cfg=cfg.rewards
+    )
+    assert total == 0.0
+    total_default, _ = compute_live_step_reward(bot_fight, ego_slot=0, ego_is_ct=True)
+    assert total_default != 0.0
+    total_ff, _ = compute_live_step_reward(
+        [_hurt(1, 0, 3, 3, 20)],
+        ego_slot=0,
+        ego_is_ct=True,
+        rewards_cfg=cfg.rewards,
+        ego_team_damage=cfg.ego_team_damage,
+    )
+    assert total_ff == pytest.approx(-0.1)
+
+    # Hitting the step limit without winning pays the penalty even after dealing damage
+    # (the old rule only fired on zero-damage stalls).
+    env = LiveCS2Env(
+        cfg,
+        server_client=_FakeServerBridge(steps_per_round=50),  # type: ignore[arg-type]
+        client_bridge=MockClientBridge(height=252, width=448),
+    )
+    env.reset()
+    action = {
+        "pitch_bin": 0,
+        "yaw_bin": 0,
+        "buttons": np.zeros((12,), dtype=np.float32),
+        "weapon_class": 0,
+    }
+    rewards: list[float] = []
+    terminated = truncated = False
+    info: dict[str, Any] = {}
+    for _ in range(3):
+        _, rew, terminated, truncated, info = env.step(action)
+        rewards.append(float(rew))
+    assert truncated and not terminated
+    assert info["episode_damage"] == 40.0  # the fake server lands one 40-damage hit
+    assert rewards[-1] == pytest.approx(-1.6, abs=1e-6)
+
+    # Eval (shaping off) is unaffected.
+    env.shaping_enabled = False
+    env.reset()
+    rew = 0.0
+    for _ in range(3):
+        _, rew, _, truncated, _ = env.step(action)
+    assert truncated and float(rew) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_qk_rmsnorm_cast_matches_module_and_bf16_dtype() -> None:
+    policy = _tiny_policy(n_layers=2)
+    block = policy.temporal_blocks[0]
+    with torch.no_grad():
+        block.q_norm.weight.uniform_(0.5, 1.5)
+        block.k_norm.weight.uniform_(0.5, 1.5)
+    torch.manual_seed(3)
+    q = torch.randn(2, 5, 4, block.head_dim)
+    ref = block.q_norm(q)
+    got = torch.nn.functional.rms_norm(
+        q, (block.head_dim,), block.q_norm.weight.to(dtype=q.dtype), block.q_norm.eps
+    )
+    assert torch.allclose(got, ref, atol=1e-6)
+    # State-dict keys are unchanged, so existing checkpoints still load.
+    assert {"q_norm.weight", "k_norm.weight"} <= set(block.state_dict().keys())
+
+    # The block forward equals the module-based computation in fp32 and stays close under bf16.
+    feats = torch.randn(1, 6, 64)
+    with torch.no_grad():
+        out32 = policy.forward_from_frame_features(feats)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            out16 = policy.forward_from_frame_features(feats)
+    assert torch.isfinite(out16["yaw_logits"]).all()
+    assert (out16["yaw_logits"] - out32["yaw_logits"]).abs().max() < 0.15
+
+
+def test_combat_mask_blocks_reload_and_jump_but_kl_still_covers_them() -> None:
+    from cs2rl.live.ppo import _COMBAT_MASKED_BTN_INDICES
+    from cs2rl.models.action_space import BUTTON_NAMES
+
+    masked = {BUTTON_NAMES[i] for i in _COMBAT_MASKED_BTN_INDICES}
+    assert masked == {"reload", "jump", "rightclick", "inspect", "use"}
+    outputs = {
+        "pitch_logits": torch.zeros(4, 9),
+        "yaw_logits": torch.zeros(4, 9),
+        "button_logits": torch.full((4, 12), 8.0),  # every button wants to be pressed
+        "weapon_logits": torch.zeros(4, 6),
+    }
+    act, _ = sample_factorized_action(outputs, combat_action_mask=True)
+    for name in masked:
+        assert float(act["buttons"][:, BUTTON_NAMES.index(name)].max()) == 0.0
+    ref = {k: v.clone() for k, v in outputs.items()}
+    ref["button_logits"][:, BUTTON_NAMES.index("reload")] = -8.0
+    _, _, kl = evaluate_factorized_action_groups(
+        outputs, act, ref_outputs=ref, combat_action_mask=True, kl_mode="vpt"
+    )
+    assert float(kl.min()) > 1.0

@@ -11,8 +11,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import torch
-import yaml
+# The trainer drives GPUs; default OpenMP would spawn one CPU thread per core and fight the fleet.
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
+
+import torch  # noqa: E402
+import yaml  # noqa: E402
 
 from cs2rl.live.dagger import LiveDAggerConfig, LiveDAggerTrainer
 from cs2rl.live.live_env import LiveCS2Env, LiveCS2EnvConfig
@@ -168,6 +172,7 @@ def main() -> None:
     bridge_cfg = X11BridgeConfig(**bridge_sec)
     dagger_cfg = LiveDAggerConfig(**dagger_sec)
 
+    torch.set_num_threads(2)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info(
         "Starting live DAgger on device=%s workers=%d freeze_backbone=%s beta=(%.2f->%.2f) output=%s",

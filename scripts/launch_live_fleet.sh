@@ -10,7 +10,7 @@ BASE_SERVER_PORT="${BASE_SERVER_PORT:-27015}"
 BASE_BRIDGE_PORT="${BASE_BRIDGE_PORT:-27099}"
 BASE_DISPLAY="${BASE_DISPLAY:-10}"
 BASE_VCON_PORT="${BASE_VCON_PORT:-29000}"
-BASE_CLIENT_PORT="${BASE_CLIENT_PORT:-27005}"
+BASE_CLIENT_PORT="${BASE_CLIENT_PORT:-27200}"
 MAP_NAME="${CS2_MAP:-de_dust2}"
 CLIENT_W="${CS2_CLIENT_W:-448}"
 CLIENT_H="${CS2_CLIENT_H:-252}"
@@ -19,22 +19,64 @@ FLEET_DIR="${CS2_FLEET_DIR:-/tmp/cs2rl_fleet}"
 
 mkdir -p "${FLEET_DIR}" && chmod 777 "${FLEET_DIR}"
 
-# CPU layout: each dedicated server owns 2 cores; clients share the rest. Unpinned, the clients'
-# spinning job threads starve the single-threaded server loop (measured 4.5x more long frames),
-# and a stalled server overflows the client's netchan queue and drops it to the main menu.
+# CPU layout, zero overlap: the first TRAINER_CORES cores are left free for the Python trainer
+# (run it under `taskset -c 0-$((TRAINER_CORES - 1))`), then SERVER_CORES_PER_WORKER cores per
+# dedicated server, then CLIENT_CORES_PER_WORKER disjoint cores per client. Unpinned, each
+# client's ~195 threads starve the single-threaded server loop and the trainer; a stalled server
+# overflows the client's netchan queue and drops it.
+#   large box  (NUM_CPUS >= 13 + 6 * NUM_WORKERS, e.g. 61 cores / 8 workers): 13 trainer, 2 + 4
+#   small box  (NUM_CPUS >=  3 + 4 * NUM_WORKERS, e.g. 23 cores / 5 workers):  3 trainer, 1 + 3
+#   dense box  (NUM_CPUS >=  3 + 2 * NUM_WORKERS, e.g. 23 cores / 10 workers): 3 trainer, 4 server pool + rest client pool
 NUM_CPUS="$(nproc)"
-SERVER_CORE_SPAN=$((2 * NUM_WORKERS))
-if (( NUM_CPUS >= SERVER_CORE_SPAN + 4 * NUM_WORKERS )); then
-  CLIENT_CORES="${SERVER_CORE_SPAN}-$((NUM_CPUS - 1))"
+DENSE_POOL=0
+if (( NUM_CPUS >= 13 + 6 * NUM_WORKERS )); then
+  PIN_CORES=1; TRAINER_CORES="${TRAINER_CORES:-13}"
+  SERVER_CORES_PER_WORKER=2; SERVER_THREADS=3
+  CLIENT_CORES_PER_WORKER=4; CLIENT_THREADS=4
+elif (( NUM_CPUS >= 3 + 4 * NUM_WORKERS )); then
+  PIN_CORES=1; TRAINER_CORES="${TRAINER_CORES:-$((NUM_CPUS - 4 * NUM_WORKERS))}"
+  SERVER_CORES_PER_WORKER=1; SERVER_THREADS=2
+  CLIENT_CORES_PER_WORKER=3; CLIENT_THREADS=3
+elif (( NUM_CPUS >= 3 + 2 * NUM_WORKERS )); then
+  PIN_CORES=1; DENSE_POOL=1; TRAINER_CORES="${TRAINER_CORES:-3}"
+  SERVER_POOL_CORES=$(( (NUM_WORKERS + 1) / 2 ))
+  (( SERVER_POOL_CORES > 8 )) && SERVER_POOL_CORES=8
+  SERVER_THREADS=2
+  CLIENT_THREADS=2
 else
-  CLIENT_CORES=""  # Too few cores to reserve any: leave scheduling to the kernel.
+  # Too few cores for a clean partition: leave scheduling to the kernel.
+  PIN_CORES=0; TRAINER_CORES="${TRAINER_CORES:-0}"
+  SERVER_CORES_PER_WORKER=1; SERVER_THREADS=2
+  CLIENT_CORES_PER_WORKER=3; CLIENT_THREADS=3
 fi
+SERVER_CORE_BASE="${TRAINER_CORES}"
+if (( DENSE_POOL )); then
+  SERVER_POOL_HI=$((SERVER_CORE_BASE + SERVER_POOL_CORES - 1))
+  CLIENT_CORE_BASE=$((SERVER_POOL_HI + 1))
+  CLIENT_POOL_HI=$((NUM_CPUS - 1))
+else
+  CLIENT_CORE_BASE=$((SERVER_CORE_BASE + SERVER_CORES_PER_WORKER * NUM_WORKERS))
+fi
+core_range() {  # core_range <base> <cores_per_worker> <worker_idx> -> "lo-hi"
+  local lo=$(($1 + $2 * $3))
+  echo "${lo}-$((lo + $2 - 1))"
+}
 server_taskset() {
-  [[ -n "${CLIENT_CORES}" ]] && echo "taskset -c $((2 * $1)),$((2 * $1 + 1))" || true
+  if (( DENSE_POOL )); then
+    echo "taskset -c ${SERVER_CORE_BASE}-${SERVER_POOL_HI}"
+  elif (( PIN_CORES )); then
+    echo "taskset -c $(core_range "${SERVER_CORE_BASE}" "${SERVER_CORES_PER_WORKER}" "$1")"
+  fi
 }
 client_taskset() {
-  [[ -n "${CLIENT_CORES}" ]] && echo "taskset -c ${CLIENT_CORES}" || true
+  if (( DENSE_POOL )); then
+    echo "taskset -c ${CLIENT_CORE_BASE}-${CLIENT_POOL_HI}"
+  elif (( PIN_CORES )); then
+    echo "taskset -c $(core_range "${CLIENT_CORE_BASE}" "${CLIENT_CORES_PER_WORKER}" "$1")"
+  fi
 }
+# The trainer's GPU (GPU 0) hosts only this many clients; the rest go to the other GPUs.
+GPU0_CLIENTS="${GPU0_CLIENTS:-2}"
 
 write_configs() {
   cat > "${CSGO_DIR}/cfg/cs2rl_server.cfg" <<'EOF'
@@ -71,7 +113,7 @@ EOF
 sensitivity 1.0
 m_yaw 0.022
 m_pitch 0.022
-fps_max 64
+fps_max 28
 fps_max_ui 16
 engine_low_latency_sleep_after_client_tick 1
 cl_showfps 0
@@ -187,6 +229,7 @@ start_worker() {
       +game_mode 1 \
       +map "${MAP_NAME}" \
       +maxplayers 12 \
+      -threads "${SERVER_THREADS}" \
       +exec cs2rl_server.cfg
   ) > "${wdir}/server.log" 2>&1 < /dev/null &
   echo $! > "${wdir}/server.pid"
@@ -211,7 +254,11 @@ start_client_for_worker() {
   local assigned_gpu="0"
   local gpu_hide_cmds=""
   if (( num_gpus > 1 )); then
-    assigned_gpu=$((idx % num_gpus))
+    if (( idx < GPU0_CLIENTS )); then
+      assigned_gpu=0
+    else
+      assigned_gpu=$((1 + (idx - GPU0_CLIENTS) % (num_gpus - 1)))
+    fi
     for g_i in "${!gpu_devs[@]}"; do
       if (( g_i != assigned_gpu )); then
         gpu_hide_cmds+="mount --bind /dev/null '${gpu_devs[$g_i]}'; "
@@ -236,10 +283,10 @@ start_client_for_worker() {
       export VK_ICD_FILENAMES='${vk_icd}'
       export LD_LIBRARY_PATH='${CS2_DIR}/game/bin/linuxsteamrt64':\\\${LD_LIBRARY_PATH:-}
       cd '${CS2_DIR}/game'
-      exec $(client_taskset) '${CS2_BIN}' \
+      exec $(client_taskset ${idx}) '${CS2_BIN}' \
         -insecure +sv_lan 1 -vulkan -windowed -noborder \
         -w '${CLIENT_W}' -h '${CLIENT_H}' \
-        -nosound -novid -nojoy -noreflex \
+        -nosound -novid -nojoy -noreflex -threads '${CLIENT_THREADS}' \
         -vconport '${vcon_port}' +clientport '${cli_port}' \
         +exec cs2rl_client.cfg +connect 127.0.0.1:'${srv_port}'
     \"
@@ -303,13 +350,15 @@ start_fleet() {
   done
 
   # Stagger client launches slightly to avoid simultaneous disk/shader contention.
+  local stagger_sec=4
+  (( NUM_WORKERS >= 10 )) && stagger_sec=2
   for ((i = 0; i < NUM_WORKERS; i++)); do
     start_client_for_worker "${i}"
-    sleep 4
+    sleep "${stagger_sec}"
   done
 
   echo "[fleet] Waiting for all ${NUM_WORKERS} clients to join their dedicated servers..."
-  for _t in $(seq 1 60); do
+  for _t in $(seq 1 120); do
     local joined=0
     for ((i = 0; i < NUM_WORKERS; i++)); do
       local br_port=$((BASE_BRIDGE_PORT + i))
@@ -317,17 +366,20 @@ start_fleet() {
       local vcon_port=$((BASE_VCON_PORT + i))
       local disp=":$((BASE_DISPLAY + i))"
       local h
-      h="$(curl -sf "http://127.0.0.1:${br_port}/health" || true)"
+      h="$(curl -sf --max-time 1 "http://127.0.0.1:${br_port}/health" || true)"
       if echo "${h}" | grep -q '"human_players":1'; then
         joined=$((joined + 1))
       else
-        focus_xvfb_window "${disp}"
-        if (( _t % 6 == 3 )); then
-          vcon_send "${vcon_port}" "connect 127.0.0.1:${srv_port}"
-        fi
-        vcon_send "${vcon_port}" "jointeam 3"
+        (
+          focus_xvfb_window "${disp}"
+          if (( _t % 6 == 3 )); then
+            vcon_send "${vcon_port}" "connect 127.0.0.1:${srv_port}"
+          fi
+          vcon_send "${vcon_port}" "jointeam 3"
+        ) &
       fi
     done
+    wait
     if [[ "${joined}" -ge "${NUM_WORKERS}" ]]; then
       echo "[fleet] All ${NUM_WORKERS}/${NUM_WORKERS} workers connected and live!"
       break
@@ -357,20 +409,23 @@ rejoin_fleet() {
       sleep 4
     fi
   done
-  for _t in $(seq 1 60); do
+  for _t in $(seq 1 90); do
     local joined=0
     for ((i = 0; i < NUM_WORKERS; i++)); do
       local br_port=$((BASE_BRIDGE_PORT + i))
-      if curl -sf "http://127.0.0.1:${br_port}/health" | grep -q '"human_players":1'; then
+      if curl -sf --max-time 1 "http://127.0.0.1:${br_port}/health" | grep -q '"human_players":1'; then
         joined=$((joined + 1))
       else
-        focus_xvfb_window ":$((BASE_DISPLAY + i))"
-        if (( _t % 6 == 1 )); then
-          vcon_send "$((BASE_VCON_PORT + i))" "connect 127.0.0.1:$((BASE_SERVER_PORT + i))"
-        fi
-        vcon_send "$((BASE_VCON_PORT + i))" "jointeam 3"
+        (
+          focus_xvfb_window ":$((BASE_DISPLAY + i))"
+          if (( _t % 6 == 1 )); then
+            vcon_send "$((BASE_VCON_PORT + i))" "connect 127.0.0.1:$((BASE_SERVER_PORT + i))"
+          fi
+          vcon_send "$((BASE_VCON_PORT + i))" "jointeam 3"
+        ) &
       fi
     done
+    wait
     [[ "${joined}" -ge "${NUM_WORKERS}" ]] && break
     sleep 2
   done

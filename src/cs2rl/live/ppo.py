@@ -55,8 +55,11 @@ _MOVEMENT_BTN_INDICES: tuple[int, ...] = tuple(
 _OTHER_BTN_INDICES: tuple[int, ...] = tuple(
     BUTTON_NAMES.index(n) for n in ("rightclick", "reload", "inspect", "use")
 )
+# Rifle micro-combat mask. `reload` and `jump` are included because a sampled reload locks out
+# firing for ~2.5 s mid-peek and a sampled jump ruins rifle accuracy (an empty clip still
+# reloads by itself). Masked heads stay in the KL anchor so they do not drift.
 _COMBAT_MASKED_BTN_INDICES: tuple[int, ...] = tuple(
-    BUTTON_NAMES.index(n) for n in ("rightclick", "inspect", "use")
+    BUTTON_NAMES.index(n) for n in ("rightclick", "inspect", "use", "reload", "jump")
 )
 _COMBAT_ACTIVE_BTN_INDICES: tuple[int, ...] = tuple(
     i for i in range(len(BUTTON_NAMES)) if i not in _COMBAT_MASKED_BTN_INDICES
@@ -83,7 +86,7 @@ class OnlinePPOConfig:
     minibatch_chunks: int = 8
     critic_warmup_updates: int = 0  # Freeze actor for first N updates to calibrate critic
     per_group_ppo_clipping: bool = True  # Separate clipped surrogate per factorized action group
-    combat_action_mask: bool = False  # Hard-mask weapon_class=0 and rightclick/inspect/use=0
+    combat_action_mask: bool = False  # Hard-mask weapon_class=0 and non-combat/reload/jump buttons
     kl_mode: str = "forward"  # "forward": KL(pi_theta || pi_ref); "vpt": KL(pi_ref || pi_theta)
     use_history_critic: bool = False  # Condition critic V(h_t.detach(), s_priv) on actor hidden
 
@@ -1434,14 +1437,18 @@ class OnlinePPOTrainer:
             dtype=ac_dtype,
             enabled=ac_dtype is not None,
         ):
-            if return_cache_mode == "backbone_tokens":
-                spatial_tokens = self._extract_backbone_tokens(rgb_t)[:bsz].clone()
-                frame_feats, _ = self.policy.encode_from_backbone_tokens(spatial_tokens)
-            elif self._compiled_encode_frames is not None:
+            hm_logits: torch.Tensor | None = None
+            if self._compiled_encode_frames is not None:
                 frame_feats_all, _ = self._compiled_encode_frames(rgb_t)
                 frame_feats = frame_feats_all[:bsz].clone()
             else:
-                frame_feats, _ = self.policy.encode_frames(rgb_t[:bsz])
+                # `_extract_backbone_tokens` is the compiled fixed-batch backbone when available,
+                # for rollouts and eval alike (`rgb_t` is already padded to `enc_bsz`).
+                spatial_tokens = self._extract_backbone_tokens(rgb_t)[:bsz].clone()
+                frame_feats, _, hm_logits = self.policy._encode_from_backbone_tokens_with_hm(
+                    spatial_tokens
+                )
+            self._last_hm_logits = hm_logits
             for bi, w_idx in enumerate(worker_indices):
                 self._feat_windows[w_idx].append(frame_feats[bi])
                 self._prev_action_windows[w_idx].append(self._last_actions[w_idx])
@@ -2581,6 +2588,9 @@ class OnlinePPOTrainer:
             # come from the step that produced each observation, so reset frames are not counted.
             view_flags: dict[int, tuple[bool, bool]] = {}
             teammate_only_fire_p: list[float] = []
+            fire_p_vis: list[float] = []
+            fire_p_novis: list[float] = []
+            hm_loc_errs: list[float] = []
             t0 = time.perf_counter()
 
             while obs_map or pending_eval_resets:
@@ -2600,10 +2610,29 @@ class OnlinePPOTrainer:
                 active_ws = sorted(obs_map.keys())
                 obs_batch = [obs_map[w] for w in active_ws]
                 actions, _, _, _ = self._act_batched(active_ws, obs_batch, eval_mode=True)
+                hm_pred = (
+                    self._last_hm_logits.float().cpu().numpy()
+                    if self._last_hm_logits is not None
+                    else None
+                )
                 for bi, w in enumerate(active_ws):
                     enemy_in_view, teammate_in_view = view_flags.get(w, (False, False))
                     if teammate_in_view and not enemy_in_view:
                         teammate_only_fire_p.append(float(self._last_fire_prob[bi]))
+                    # `_last_vis_targets` describes the observation being acted on right now.
+                    vis_t = getattr(self.vec_env.envs[w], "_last_vis_targets", None)
+                    if vis_t is None:
+                        continue
+                    (fire_p_vis if vis_t.enemy_los else fire_p_novis).append(
+                        float(self._last_fire_prob[bi])
+                    )
+                    if hm_pred is not None and vis_t.enemy_los and float(vis_t.heatmap.max()) > 0.5:
+                        pr, pc = np.unravel_index(int(hm_pred[bi].argmax()), hm_pred[bi].shape)
+                        gt_rows, gt_cols = np.nonzero(vis_t.heatmap > 0.5)
+                        # Distance to the nearest labelled cell (0 when the peak is on an enemy).
+                        hm_loc_errs.append(
+                            float(np.sqrt((gt_rows - pr) ** 2 + (gt_cols - pc) ** 2).min())
+                        )
 
                 t_step = time.perf_counter()
                 apply_futs = [
@@ -2708,6 +2737,16 @@ class OnlinePPOTrainer:
                     float(np.mean(teammate_only_fire_p)) if teammate_only_fire_p else float("nan")
                 ),
                 "teammate_only_frames": len(teammate_only_fire_p),
+                "fire_p_vis": float(np.mean(fire_p_vis)) if fire_p_vis else float("nan"),
+                "fire_p_novis": float(np.mean(fire_p_novis)) if fire_p_novis else float("nan"),
+                "hm_loc_err_patches": (
+                    float(np.mean(hm_loc_errs)) if hm_loc_errs else float("nan")
+                ),
+                "damage_se": (
+                    float(np.std([e["damage"] for e in episodes], ddof=1) / math.sqrt(len(episodes)))
+                    if len(episodes) > 1
+                    else float("nan")
+                ),
                 "deaths_per_ep": float(np.mean([e["deaths"] for e in episodes])) if episodes else 0.0,
                 "win_rate": float(np.mean(wins)) if wins else float("nan"),
                 "duel_1v1_win_rate": float(np.mean(duel_wins)) if duel_wins else float("nan"),
@@ -2857,6 +2896,10 @@ class OnlinePPOTrainer:
                     "eval_team_damage_per_ep": ev["team_damage_per_ep"],
                     "eval_teamkills_per_ep": ev["teamkills_per_ep"],
                     "eval_fire_p_teammate_only": ev["fire_p_teammate_only"],
+                    "eval_fire_p_vis": ev["fire_p_vis"],
+                    "eval_fire_p_novis": ev["fire_p_novis"],
+                    "eval_hm_loc_err_patches": ev["hm_loc_err_patches"],
+                    "eval_damage_se": ev["damage_se"],
                     "eval_mean_steps": ev["mean_steps"],
                 }
                 promoted = self._maybe_promote_bot_difficulty(eval_stats)

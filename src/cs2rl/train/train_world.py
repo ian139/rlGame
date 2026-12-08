@@ -72,8 +72,7 @@ class _DistributedBatchSamplerWrapper(Sampler[list[int]]):
     def __iter__(self) -> Iterator[list[int]]:
         batches = list(self.base_sampler)
         usable = (len(batches) // self.world_size) * self.world_size
-        for batch in batches[self.rank : usable : self.world_size]:
-            yield batch
+        yield from batches[self.rank : usable : self.world_size]
 
 
 def resolve_device(device_str: str = "cpu", *, allow_mps: bool = False) -> torch.device:

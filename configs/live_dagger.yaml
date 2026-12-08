@@ -1,13 +1,13 @@
 # Phase A: Live Privileged-Teacher DAgger + Dense Auxiliary Grounding on 8 parallel CS2 workers (2x RTX 5090)
 fleet:
-  num_workers: 8
+  num_workers: 20
   base_bridge_port: 27099
   base_display: 10
 
 env:
   server_url: "http://127.0.0.1:27099"
   step_hz: 16.0
-  host_timescale: 1.5
+  host_timescale: 1.0
   max_episode_steps: 320
   terminate_on_ego_death: true
   ego_team: "CT"
