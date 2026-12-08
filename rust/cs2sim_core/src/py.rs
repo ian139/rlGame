@@ -1,0 +1,323 @@
+//! PyO3 bindings: one `SimCore` class that owns the batched env and writes into
+//! caller-owned contiguous NumPy buffers in place (zero copy; wrap them with
+//! `torch.from_numpy` on the Python side). The GIL is released while stepping.
+
+use std::sync::Arc;
+
+use numpy::{PyReadonlyArrayDyn, PyReadwriteArrayDyn};
+use pyo3::exceptions::{PyKeyError, PyValueError};
+use pyo3::prelude::*;
+
+use crate::combat;
+use crate::env::{self, Actions, BatchEnv, Scenario, Spawn, StepOut};
+use crate::math::v3;
+use crate::world::World;
+
+fn want(name: &str, got: usize, expect: usize) -> PyResult<()> {
+    if got != expect {
+        return Err(PyValueError::new_err(format!("{name}: expected {expect} elements, got {got}")));
+    }
+    Ok(())
+}
+
+#[pyclass]
+struct SimCore {
+    env: BatchEnv,
+}
+
+type RoF<'py> = PyReadonlyArrayDyn<'py, f32>;
+type RoU8<'py> = PyReadonlyArrayDyn<'py, u8>;
+type RwF<'py> = PyReadwriteArrayDyn<'py, f32>;
+type RwU8<'py> = PyReadwriteArrayDyn<'py, u8>;
+type RwI32<'py> = PyReadwriteArrayDyn<'py, i32>;
+
+#[pymethods]
+impl SimCore {
+    /// `tris`: float32 `[N,3,3]` triangles; `flags`: uint8 `[N]` (bit0 blocks players,
+    /// bit1 bullets, bit2 vision). `scen_meta`: int32 `[S,3]` = (ego_team, max_steps,
+    /// n_spawns). `spawns`: float32 `[S,P,8]` = (team, x, y, z, yaw, pitch, weapon item
+    /// id, health).
+    #[new]
+    fn new(
+        tris: RoF<'_>,
+        flags: RoU8<'_>,
+        scen_meta: PyReadonlyArrayDyn<'_, i32>,
+        spawns: RoF<'_>,
+        num_envs: usize,
+        max_players: usize,
+        seed: u64,
+    ) -> PyResult<SimCore> {
+        let tris = tris.as_slice()?;
+        let flags = flags.as_slice()?;
+        want("tris", tris.len(), flags.len() * 9)?;
+        let meta = scen_meta.as_slice()?;
+        let sp = spawns.as_slice()?;
+        if meta.len() % 3 != 0 {
+            return Err(PyValueError::new_err("scen_meta must be [S,3]"));
+        }
+        let s = meta.len() / 3;
+        want("spawns", sp.len(), s * max_players * 8)?;
+        let mut scenarios = Vec::with_capacity(s);
+        for i in 0..s {
+            let n = meta[i * 3 + 2] as usize;
+            if n > max_players {
+                return Err(PyValueError::new_err(format!("scenario {i} has {n} spawns > max_players")));
+            }
+            let mut list = Vec::with_capacity(n);
+            for k in 0..n {
+                let r = &sp[(i * max_players + k) * 8..(i * max_players + k + 1) * 8];
+                list.push(Spawn {
+                    team: r[0] as u8,
+                    pos: v3(r[1], r[2], r[3]),
+                    yaw: r[4],
+                    pitch: r[5],
+                    weapon_id: r[6] as u16,
+                    health: r[7],
+                });
+            }
+            scenarios.push(Scenario { ego_team: meta[i * 3] as u8, max_steps: meta[i * 3 + 1] as u32, spawns: list });
+        }
+        let world = Arc::new(World::new(tris, flags));
+        let env = BatchEnv::new(world, scenarios, num_envs, max_players, seed).map_err(PyValueError::new_err)?;
+        Ok(SimCore { env })
+    }
+
+    #[getter]
+    fn num_envs(&self) -> usize {
+        self.env.num_envs()
+    }
+    #[getter]
+    fn max_players(&self) -> usize {
+        self.env.pmax
+    }
+    #[getter]
+    fn obs_dim(&self) -> usize {
+        self.env.obs_dim()
+    }
+    #[getter]
+    fn num_triangles(&self) -> usize {
+        self.env.world.num_tris()
+    }
+
+    fn set_allowed_scenarios(&mut self, ids: Vec<usize>) -> PyResult<()> {
+        if ids.is_empty() || ids.iter().any(|&i| i >= self.env.num_scenarios()) {
+            return Err(PyValueError::new_err("scenario ids must be a non-empty list of valid indices"));
+        }
+        self.env.allowed = ids;
+        Ok(())
+    }
+
+    /// Groups: "move", "sim", "reward", "bot", "combat".
+    fn set_param(&mut self, group: &str, name: &str, value: f64) -> PyResult<()> {
+        let ok = match group {
+            "move" => env::set_move_param(&mut self.env.mp, name, value),
+            "sim" => env::set_sim_param(&mut self.env.sp, name, value),
+            "reward" => env::set_reward_param(&mut self.env.rc, name, value),
+            "bot" => env::set_bot_param(&mut self.env.bp, name, value),
+            "combat" => env::set_combat_param(&mut self.env.cp, name, value),
+            _ => return Err(PyKeyError::new_err(format!("unknown parameter group {group:?}"))),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(PyKeyError::new_err(format!("unknown parameter {group}.{name}")))
+        }
+    }
+
+    fn get_param(&self, group: &str, name: &str) -> PyResult<f64> {
+        let v = match group {
+            "move" => env::get_move_param(&self.env.mp, name),
+            "sim" => env::get_sim_param(&self.env.sp, name),
+            "reward" => env::get_reward_param(&self.env.rc, name),
+            "bot" => env::get_bot_param(&self.env.bp, name),
+            "combat" => env::get_combat_param(&self.env.cp, name),
+            _ => return Err(PyKeyError::new_err(format!("unknown parameter group {group:?}"))),
+        };
+        v.ok_or_else(|| PyKeyError::new_err(format!("unknown parameter {group}.{name}")))
+    }
+
+    #[staticmethod]
+    fn param_names(group: &str) -> PyResult<Vec<&'static str>> {
+        Ok(match group {
+            "move" => env::move_param_names(),
+            "sim" => env::sim_param_names(),
+            "reward" => env::reward_param_names(),
+            "bot" => env::bot_param_names(),
+            "combat" => env::combat_param_names(),
+            _ => return Err(PyKeyError::new_err(format!("unknown parameter group {group:?}"))),
+        }
+        .to_vec())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reset(
+        &mut self,
+        py: Python<'_>,
+        seed: u64,
+        mut players: RwF<'_>,
+        mut globals: RwF<'_>,
+        mut events: RwF<'_>,
+        mut n_events: RwI32<'_>,
+        mut reward: RwF<'_>,
+        mut terminated: RwU8<'_>,
+        mut truncated: RwU8<'_>,
+        mut obs: RwF<'_>,
+    ) -> PyResult<()> {
+        let mut out = StepOut {
+            players: players.as_slice_mut()?,
+            globals: globals.as_slice_mut()?,
+            events: events.as_slice_mut()?,
+            n_events: n_events.as_slice_mut()?,
+            reward: reward.as_slice_mut()?,
+            terminated: terminated.as_slice_mut()?,
+            truncated: truncated.as_slice_mut()?,
+            obs: obs.as_slice_mut()?,
+        };
+        self.check_out(&out)?;
+        let env = &mut self.env;
+        py.detach(|| env.reset_all(seed, &mut out));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        py: Python<'_>,
+        d_pitch: RoF<'_>,
+        d_yaw: RoF<'_>,
+        buttons: RoU8<'_>,
+        controlled: RoU8<'_>,
+        mut players: RwF<'_>,
+        mut globals: RwF<'_>,
+        mut events: RwF<'_>,
+        mut n_events: RwI32<'_>,
+        mut reward: RwF<'_>,
+        mut terminated: RwU8<'_>,
+        mut truncated: RwU8<'_>,
+        mut obs: RwF<'_>,
+    ) -> PyResult<()> {
+        let (b, p) = (self.env.num_envs(), self.env.pmax);
+        let act = Actions {
+            d_pitch: d_pitch.as_slice()?,
+            d_yaw: d_yaw.as_slice()?,
+            buttons: buttons.as_slice()?,
+            controlled: controlled.as_slice()?,
+        };
+        want("d_pitch", act.d_pitch.len(), b * p)?;
+        want("d_yaw", act.d_yaw.len(), b * p)?;
+        want("buttons", act.buttons.len(), b * p * env::NUM_BUTTONS)?;
+        want("controlled", act.controlled.len(), b * p)?;
+        let mut out = StepOut {
+            players: players.as_slice_mut()?,
+            globals: globals.as_slice_mut()?,
+            events: events.as_slice_mut()?,
+            n_events: n_events.as_slice_mut()?,
+            reward: reward.as_slice_mut()?,
+            terminated: terminated.as_slice_mut()?,
+            truncated: truncated.as_slice_mut()?,
+            obs: obs.as_slice_mut()?,
+        };
+        self.check_out(&out)?;
+        let env = &mut self.env;
+        py.detach(|| env.step(&act, &mut out));
+        Ok(())
+    }
+
+    /// Open-loop movement replay of recorded inputs; see `env::replay_movement`.
+    #[allow(clippy::too_many_arguments)]
+    fn replay_movement(
+        &self,
+        py: Python<'_>,
+        ticks: usize,
+        pos0: RoF<'_>,
+        vel0: RoF<'_>,
+        duck0: RoF<'_>,
+        grounded0: RoU8<'_>,
+        jump_held0: RoU8<'_>,
+        max_speed: RoF<'_>,
+        yaw: RoF<'_>,
+        buttons: RoU8<'_>,
+        mut out_pos: RwF<'_>,
+        mut out_vel: RwF<'_>,
+        mut out_grounded: RwU8<'_>,
+        mut out_duck: RwF<'_>,
+    ) -> PyResult<()> {
+        let (pos0, vel0, duck0) = (pos0.as_slice()?, vel0.as_slice()?, duck0.as_slice()?);
+        let (grounded0, jump_held0, max_speed) = (grounded0.as_slice()?, jump_held0.as_slice()?, max_speed.as_slice()?);
+        let (yaw, buttons) = (yaw.as_slice()?, buttons.as_slice()?);
+        let s = duck0.len();
+        want("pos0", pos0.len(), s * 3)?;
+        want("vel0", vel0.len(), s * 3)?;
+        want("grounded0", grounded0.len(), s)?;
+        want("jump_held0", jump_held0.len(), s)?;
+        want("max_speed", max_speed.len(), s)?;
+        want("yaw", yaw.len(), s * ticks)?;
+        want("buttons", buttons.len(), s * ticks * env::NUM_BUTTONS)?;
+        let (op, ov) = (out_pos.as_slice_mut()?, out_vel.as_slice_mut()?);
+        let (og, od) = (out_grounded.as_slice_mut()?, out_duck.as_slice_mut()?);
+        want("out_pos", op.len(), s * ticks * 3)?;
+        want("out_vel", ov.len(), s * ticks * 3)?;
+        want("out_grounded", og.len(), s * ticks)?;
+        want("out_duck", od.len(), s * ticks)?;
+        let (world, mp, dt) = (&*self.env.world, &self.env.mp, self.env.sp.tick_dt);
+        py.detach(|| {
+            env::replay_movement(
+                world, mp, dt, ticks, pos0, vel0, duck0, grounded0, jump_held0, max_speed, yaw, buttons, op, ov, og, od,
+            )
+        });
+        Ok(())
+    }
+
+    /// For each segment a[i] -> b[i] (`[N,3]` each): 1 if blocked by a triangle with
+    /// `flags & mask != 0`.
+    fn occluded(&self, a: RoF<'_>, b: RoF<'_>, mask: u8, mut out: RwU8<'_>) -> PyResult<()> {
+        let (a, b, o) = (a.as_slice()?, b.as_slice()?, out.as_slice_mut()?);
+        want("b", b.len(), a.len())?;
+        want("out", o.len() * 3, a.len())?;
+        for (i, r) in o.iter_mut().enumerate() {
+            let pa = v3(a[i * 3], a[i * 3 + 1], a[i * 3 + 2]);
+            let pb = v3(b[i * 3], b[i * 3 + 1], b[i * 3 + 2]);
+            *r = self.env.world.occluded(pa, pb, mask) as u8;
+        }
+        Ok(())
+    }
+
+    /// (health damage, armor lost) for one bullet hit.
+    fn damage(&self, weapon_id: u16, distance: f32, hitgroup: u8, armor: i32, helmet: bool) -> PyResult<(i32, i32)> {
+        let def = combat::weapon_def(weapon_id)
+            .ok_or_else(|| PyKeyError::new_err(format!("no weapon definition for item id {weapon_id}")))?;
+        Ok(combat::compute_damage(def, &self.env.cp, distance, hitgroup, armor, helmet))
+    }
+}
+
+impl SimCore {
+    fn check_out(&self, out: &StepOut) -> PyResult<()> {
+        let (b, p) = (self.env.num_envs(), self.env.pmax);
+        want("players", out.players.len(), b * p * env::PLAYER_FEATS)?;
+        want("globals", out.globals.len(), b * env::GLOBAL_FEATS)?;
+        want("events", out.events.len(), b * env::MAX_EVENTS * env::EVENT_FIELDS)?;
+        want("n_events", out.n_events.len(), b)?;
+        want("reward", out.reward.len(), b * p)?;
+        want("terminated", out.terminated.len(), b)?;
+        want("truncated", out.truncated.len(), b)?;
+        want("obs", out.obs.len(), b * p * self.env.obs_dim())
+    }
+}
+
+#[pymodule]
+fn cs2rl_sim_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<SimCore>()?;
+    m.add("PLAYER_FEATS", env::PLAYER_FEATS)?;
+    m.add("GLOBAL_FEATS", env::GLOBAL_FEATS)?;
+    m.add("EVENT_FIELDS", env::EVENT_FIELDS)?;
+    m.add("MAX_EVENTS", env::MAX_EVENTS)?;
+    m.add("NUM_BUTTONS", env::NUM_BUTTONS)?;
+    m.add("MAX_PLAYERS", env::MAXP)?;
+    m.add("OBS_SELF", env::OBS_SELF)?;
+    m.add("OBS_OTHER", env::OBS_OTHER)?;
+    m.add("OBS_SOUND", env::OBS_SOUND)?;
+    m.add("BLOCK_PLAYER", crate::world::BLOCK_PLAYER)?;
+    m.add("BLOCK_BULLET", crate::world::BLOCK_BULLET)?;
+    m.add("BLOCK_VISION", crate::world::BLOCK_VISION)?;
+    Ok(())
+}
