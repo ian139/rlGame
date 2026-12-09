@@ -102,7 +102,7 @@ Make training measurably work. Produce a pixel policy that beats `live_dagger_v6
 
 - Main → Sim: none open.
 - Sim → Main: the visibility gate bug (main steps 7–8). Share the frame-check result back with the sim thread.
-- Sim → Main: for main step 9 on the Vast box, the build is `cd rust/cs2sim_core && maturin develop --release` (needs rustup's cargo and `maturin` in the venv; untested on Linux), and the collision mesh is gitignored, so copy `data/cs2_extract/de_dust2_collision_v2.npz` and its `.json` sidecar (about 9 MB) from the fast-sim worktree or set `CS2RL_SIM_COLLISION`. Tell the sim thread if the Linux build fails.
+- Sim → Main: for main step 9 on the Vast box, the build is `cd rust/cs2sim_core && maturin develop --release` (needs rustup's cargo and `maturin` in the venv; untested on Linux), and the collision mesh is gitignored, so copy `data/cs2_extract/de_dust2_collision_v2.npz` and its `.json` sidecar (about 3 MB) from the fast-sim worktree or set `CS2RL_SIM_COLLISION`. Tell the sim thread if the Linux build fails.
 - Sim → Main: live scenario spawns showed armor 0 and no helmet on worker 9 although the launch script sets `mp_free_armor 2`; the sim now copies that. Confirm it is intended.
 
 ## Decisions log (why things are the way they are)
