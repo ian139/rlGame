@@ -77,7 +77,7 @@ def main() -> None:
     paths = sorted(f for g in args.live for f in glob.glob(g))
     if not paths:
         raise SystemExit("no live episodes matched")
-    ckpt = torch.load(args.ckpt, map_location="cpu")
+    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     bridge = LiveObsBridge(1, 2, obs_mode="legal")
     if bridge.obs_dim != ckpt["obs_dim"]:
         raise SystemExit(f"checkpoint expects obs_dim {ckpt['obs_dim']}, the 2-player bridge gives {bridge.obs_dim}")
