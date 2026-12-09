@@ -341,14 +341,14 @@ def main() -> None:
         # Share of envs the scripted teacher drives this rollout (DAgger mixing), 1 -> 0 over the warm start.
         beta = max(0.0, 1.0 - (update - 1) / max(1, args.warmstart_updates)) if warm else 0.0
         # Envs handed to a perturbed actor for this whole rollout (none while imitating).
-        pert_env = (torch.rand(b, device=device) < args.perturb_frac) if not warm else torch.zeros(b, dtype=torch.bool, device=device)
+        pert_env = torch.rand(b, device=device) < args.perturb_frac
         for i in range(t):
             obs = torch.from_numpy(obs_np).to(device)
             ego_team = env.globals[:, GF["ego_team"]].copy()
             cs = torch.from_numpy(critic_state(env)).to(device) if critic_dim else None
             with torch.no_grad():
                 pitch, yaw, btn, logp, val = policy.act(obs, cs)
-            pert_buf[i] = pert_env.float()
+            pert_buf[i] = 0.0 if warm else pert_env.float()  # while imitating, every step is a label step already
             if not warm and bool(pert_env.any()):
                 lab = scripted_labels(env, space, teacher_cfg)
                 t_pitch = torch.from_numpy(lab["pitch_bin"]).to(device)
@@ -373,7 +373,16 @@ def main() -> None:
                 lead = torch.rand(b, device=device) < beta
                 # Execute the teacher's action where it leads, the student's elsewhere; always
                 # store the teacher's action as the label.
-                step_action = to_env_action(torch.where(lead, t_pitch, pitch), torch.where(lead, t_yaw, yaw), torch.where(lead[:, None], t_btn, btn))
+                e_pitch, e_yaw, e_btn = torch.where(lead, t_pitch, pitch), torch.where(lead, t_yaw, yaw), torch.where(lead[:, None], t_btn, btn)
+                if bool(pert_env.any()):
+                    # Perturbed envs: the scripted action with a large aim error and random keys.
+                    n_pitch = (t_pitch + torch.randint(-6, 7, (b,), device=device)).clamp(0, 64)
+                    n_yaw = (t_yaw + torch.randint(-14, 15, (b,), device=device)).clamp(0, 64)
+                    n_btn = torch.where(torch.rand_like(t_btn) < 0.15, 1.0 - t_btn, t_btn)
+                    e_pitch = torch.where(pert_env, n_pitch, e_pitch)
+                    e_yaw = torch.where(pert_env, n_yaw, e_yaw)
+                    e_btn = torch.where(pert_env[:, None], n_btn, e_btn)
+                step_action = to_env_action(e_pitch, e_yaw, e_btn)
                 pitch, yaw, btn = t_pitch, t_yaw, t_btn
             else:
                 step_action = to_env_action(pitch, yaw, btn)
