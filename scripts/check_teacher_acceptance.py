@@ -1,0 +1,214 @@
+"""Acceptance check for a sim teacher before it labels or plays live.
+
+Thresholds (set by the coordinator, 2026-12-09; do not edit them to pass):
+  - fires with no enemy visible in at most 1% of such steps;
+  - when it fires more than 10 degrees off the nearest visible enemy, that step's turn must
+    land within 2 degrees (reported as the share that do; must be at least 99%);
+  - never fires with only a teammate in front of it (no enemy visible, a teammate within
+    5 degrees of the crosshair with a clear line): 0 steps;
+  - its turn reduces the aim error (when over 1 degree) in at least 95% of steps; with several
+    enemies in view, reducing the error to any one of them counts.
+
+Measured on states the teacher did NOT choose: in the simulator the ego is driven by a
+noisy version of the scripted teacher (large aim errors, random key holds, stray shots)
+and the checkpoint is only asked what it would do. Run per scenario group (duels, 2v2, 3v3)
+of the live eval set v2. Aim error is to the nearer of the enemy's head and chest points.
+
+Usage: python scripts/check_teacher_acceptance.py --ckpt runs/.../latest.pt [--json out.json]
+Exit code 1 when any threshold fails.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from cs2rl.models.action_space import ActionSpace
+from cs2rl.sim.assets import BLOCK_VISION
+from cs2rl.sim.env import PF, FastSimConfig, FastSimVecEnv
+from cs2rl.sim.scenarios import EVAL_V2_SCENARIOS
+from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, scripted_labels
+
+_spec = importlib.util.spec_from_file_location("train_sim_teacher", Path(__file__).with_name("train_sim_teacher.py"))
+_trainer = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_trainer)
+
+THRESHOLDS = {
+    "fire_no_enemy_visible_rate": ("max", 0.01),
+    "off_target_fire_lands_rate": ("min", 0.99),
+    "fire_teammate_only_steps": ("max", 0),
+    "label_reduces_aim_error_rate": ("min", 0.95),
+}
+
+
+def measure(policy, scenarios, n: int, steps: int, seed: int) -> dict[str, float]:
+    env = FastSimVecEnv(
+        FastSimConfig(num_envs=n, scenarios=scenarios, obs_mode="legal", seed=seed, retakes_as_elimination=True, params={("sim", "obs_live_compat"): 1})
+    )
+    if policy is not None and env.obs_dim > policy.trunk[0].in_features:
+        return {"skipped": 1.0}
+    space, rng = ActionSpace(), np.random.default_rng(seed)
+    # A 6-player teacher on a 2- or 4-player env needs absent blocks added.
+    pad = 0 if policy is None else policy.trunk[0].in_features - env.obs_dim
+    obs, _ = env.reset(seed)
+    p = env.max_players
+    c = dict(novis=0, fire_novis=0, far=0, far_lands=0, mate=0, fire_mate=0, big=0, reduces=0, vis=0, fire_on=0, on=0)
+    for _ in range(steps):
+        o = obs
+        if pad:
+            # Insert absent other-player blocks before the sound features.
+            o = np.concatenate([obs[:, :-48], np.zeros((n, pad), np.float32), obs[:, -48:]], axis=1)
+        if policy is None:  # calibration: judge the scripted teacher's own labels
+            ref = scripted_labels(env, space, ScriptedTeacherConfig(aim_height=61.0))
+            dy = space.dequantize_yaw(ref["yaw_bin"])
+            dp = space.dequantize_pitch(ref["pitch_bin"])
+            fire = ref["buttons"][:, 7] > 0.5
+        else:
+            with torch.no_grad():
+                pitch, yaw, btn, _, _ = policy.act(torch.from_numpy(o), greedy=True)
+            dy = space.dequantize_yaw(yaw.numpy())
+            dp = space.dequantize_pitch(pitch.numpy())
+            fire = btn[:, _trainer.TRAINABLE_BUTTONS.index(7)].numpy() > 0.5
+        players = env.players
+        me = players[:, 0]
+        ego_alive = me[:, PF["alive"]] > 0
+        alive = (players[:, :, PF["alive"]] > 0) & (players[:, :, PF["active"]] > 0)
+        enemy = alive & (players[:, :, PF["team"]] != me[:, None, PF["team"]])
+        mate = alive & ~enemy
+        mate[:, 0] = False
+        # "Visible" here means the ego's own line of sight (what can be on its screen), not an
+        # enemy a teammate spots: the legal observation also flags those, but turning to an enemy
+        # behind a wall is not what a label for a pixel student should do.
+        los = me[:, PF["los_mask"]].astype(np.int64)
+        seen = ((los[:, None] >> np.arange(p)[None, :]) & 1) > 0
+        eye = me[:, PF["pos"] : PF["pos"] + 3] + np.stack([np.zeros(n), np.zeros(n), 64.0 - 18.0 * me[:, PF["duck"]]], 1)
+
+        def angles(height: float):
+            tgt = players[:, :, PF["pos"] : PF["pos"] + 3].copy()
+            tgt[:, :, 2] += height
+            to = tgt - eye[:, None, :]
+            ey = (np.degrees(np.arctan2(to[:, :, 1], to[:, :, 0])) - me[:, None, PF["yaw"]] + 180.0) % 360.0 - 180.0
+            ep = -np.degrees(np.arctan2(to[:, :, 2], np.hypot(to[:, :, 0], to[:, :, 1]))) - me[:, None, PF["pitch"]]
+            return ey, ep, tgt
+
+        # Per enemy: aim error before and after the label's turn, to the nearer of head and chest.
+        before = np.full((n, p), np.inf)
+        after = np.full((n, p), np.inf)
+        for h in (61.0, 46.0):
+            ey, ep, _ = angles(h)
+            b0 = np.hypot(ey, ep)
+            a0 = np.hypot(ey - dy[:, None], ep - dp[:, None])
+            better = b0 < before
+            before = np.where(better, b0, before)
+            after = np.where(better, a0, after)
+        shown = seen & enemy
+        before = np.where(shown, before, np.inf)
+        after = np.where(shown, after, np.inf)
+        # With several enemies in view the teacher may pick any of them: the label is judged
+        # against the enemy it helps most.
+        best_before = before.min(1)
+        best_after = after.min(1)
+        improves = ((after < before) & shown).any(1)
+        vis = np.isfinite(best_before) & ego_alive
+        novis = ~np.isfinite(best_before) & ego_alive & enemy.any(1)
+        # A teammate in front: within 5 degrees of the crosshair with a clear line to the chest.
+        ey, ep, tgt = angles(46.0)
+        front = mate & (np.hypot(ey, ep) <= 5.0)
+        mate_front = np.zeros(n, dtype=bool)
+        for k in range(1, p):
+            idx = np.flatnonzero(front[:, k] & novis)
+            if idx.size:
+                out = np.zeros(idx.size, dtype=np.uint8)
+                env.core.occluded(np.ascontiguousarray(eye[idx], np.float32), np.ascontiguousarray(tgt[idx, k], np.float32), BLOCK_VISION, out)
+                mate_front[idx[out == 0]] = True
+        c["novis"] += int(novis.sum())
+        c["fire_novis"] += int((fire & novis).sum())
+        c["mate"] += int(mate_front.sum())
+        c["fire_mate"] += int((fire & mate_front).sum())
+        far = vis & fire & (best_before > 10.0)
+        c["far"] += int(far.sum())
+        c["far_lands"] += int((best_after[far] <= 2.0).sum())
+        big = vis & (best_before > 1.0)
+        c["big"] += int(big.sum())
+        c["reduces"] += int(improves[big].sum())
+        on = vis & (best_before <= 2.0)
+        c["vis"] += int(vis.sum())
+        c["on"] += int(on.sum())
+        c["fire_on"] += int((fire & on).sum())
+
+        # Drive the ego with the perturbed scripted actor, not with the checkpoint.
+        lab = scripted_labels(env, space, ScriptedTeacherConfig(aim_height=61.0))
+        buttons = lab["buttons"].copy()
+        flip = rng.random(buttons.shape) < 0.12
+        flip[:, [8, 10, 11]] = False
+        buttons = np.where(flip, 1.0 - buttons, buttons)
+        obs, _, _, _, _ = env.step(
+            {
+                "pitch_bin": np.clip(lab["pitch_bin"] + rng.integers(-6, 7, n), 0, 64),
+                "yaw_bin": np.clip(lab["yaw_bin"] + rng.integers(-14, 15, n), 0, 64),
+                "buttons": buttons,
+            }
+        )
+    if c["vis"] == 0 or c["novis"] == 0 or c["big"] == 0:
+        raise SystemExit("acceptance run did not reach both visible and not-visible states")
+    return {
+        "steps_enemy_visible": c["vis"],
+        "steps_no_enemy_visible": c["novis"],
+        "fire_no_enemy_visible_rate": c["fire_novis"] / c["novis"],
+        "off_target_fire_steps": c["far"],
+        "off_target_fire_lands_rate": c["far_lands"] / c["far"] if c["far"] else 1.0,
+        "teammate_only_steps": c["mate"],
+        "fire_teammate_only_steps": c["fire_mate"],
+        "label_reduces_aim_error_rate": c["reduces"] / c["big"],
+        "fire_on_target_rate": c["fire_on"] / max(c["on"], 1),
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", default=None)
+    ap.add_argument("--scripted", action="store_true", help="judge the scripted sim teacher instead of a checkpoint (calibrates the check)")
+    ap.add_argument("--envs", type=int, default=1024)
+    ap.add_argument("--steps", type=int, default=300)
+    ap.add_argument("--json", default=None)
+    args = ap.parse_args()
+    if args.scripted == bool(args.ckpt):
+        raise SystemExit("give exactly one of --ckpt and --scripted")
+    policy = None
+    if args.ckpt:
+        ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+        policy = _trainer.TeacherPolicy(ckpt["obs_dim"])
+        policy.load_state_dict({k: v for k, v in ckpt["policy"].items() if not k.startswith("critic_net")}, strict=False)
+        policy.eval()
+    groups = {
+        "duels (1v1)": tuple(s for s in EVAL_V2_SCENARIOS if len(s.spawns) == 2),
+        "skirmishes (2v2)": tuple(s for s in EVAL_V2_SCENARIOS if len(s.spawns) == 4),
+        "retakes (3v3, elimination)": tuple(s for s in EVAL_V2_SCENARIOS if len(s.spawns) == 6),
+    }
+    report, failed = {}, 0
+    for name, scenarios in groups.items():
+        r = measure(policy, scenarios, args.envs, args.steps, seed=11)
+        report[name] = r
+        if "skipped" in r:
+            print(f"{name}: skipped (checkpoint handles fewer players)")
+            continue
+        print(f"\n{name}: {r['steps_enemy_visible']:,} steps with an enemy visible, {r['steps_no_enemy_visible']:,} without, "
+              f"{r['off_target_fire_steps']:,} off-target fire steps, {r['teammate_only_steps']:,} teammate-in-front steps; "
+              f"fires on target {r['fire_on_target_rate']:.3f}")  # fmt: skip
+        for key, (kind, bound) in THRESHOLDS.items():
+            ok = r[key] <= bound if kind == "max" else r[key] >= bound
+            failed += not ok
+            print(f"  {'PASS' if ok else 'FAIL'} {key:<30} {r[key]:.4f} {'<=' if kind == 'max' else '>='} {bound}")
+    if args.json:
+        Path(args.json).write_text(json.dumps(report, indent=1))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

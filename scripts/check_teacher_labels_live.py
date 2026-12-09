@@ -56,7 +56,8 @@ def label_episode(policy, bridge: LiveObsBridge, space: ActionSpace, d: dict) ->
             "label_move": bool(btn[0, :4].sum() > 0),
             "rec_dyaw": float(d["steps"][i]["delta_yaw"]),
             "rec_fire": "fire" in d["steps"][i]["keys"],
-            "visible": bool(obs[0, 24 + 3] > 0.5),
+            # Any enemy block flagged visible (other blocks are 20 wide: [1] is_enemy, [3] visible).
+            "visible": bool(((obs[0, 24:-48].reshape(-1, 20)[:, 1] > 0.5) & (obs[0, 24:-48].reshape(-1, 20)[:, 3] > 0.5)).any()),
             "step": i,
         }
         if foe is not None:
@@ -78,9 +79,10 @@ def main() -> None:
     if not paths:
         raise SystemExit("no live episodes matched")
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    bridge = LiveObsBridge(1, 2, obs_mode="legal")
+    players = (int(ckpt["obs_dim"]) - 24 - 48) // 20 + 1  # 24 own + 20 per other player + 48 sound
+    bridge = LiveObsBridge(1, players, obs_mode="legal")
     if bridge.obs_dim != ckpt["obs_dim"]:
-        raise SystemExit(f"checkpoint expects obs_dim {ckpt['obs_dim']}, the 2-player bridge gives {bridge.obs_dim}")
+        raise SystemExit(f"checkpoint expects obs_dim {ckpt['obs_dim']}, a {players}-player bridge gives {bridge.obs_dim}")
     policy = _trainer.TeacherPolicy(ckpt["obs_dim"])
     policy.load_state_dict({k: v for k, v in ckpt["policy"].items() if not k.startswith("critic_net")}, strict=False)
     policy.eval()
