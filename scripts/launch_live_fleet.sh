@@ -16,6 +16,7 @@ CLIENT_W="${CS2_CLIENT_W:-448}"
 CLIENT_H="${CS2_CLIENT_H:-252}"
 STEAM_USER_LINUX="${STEAM_USER_LINUX:-user}"
 FLEET_DIR="${CS2_FLEET_DIR:-/tmp/cs2rl_fleet}"
+HUD_OFF="${CS2_HUD_OFF:-1}"
 
 mkdir -p "${FLEET_DIR}" && chmod 777 "${FLEET_DIR}"
 
@@ -109,7 +110,7 @@ bot_join_after_player 0
 EOF
   cp -f "${CSGO_DIR}/cfg/cs2rl_server.cfg" "${CSGO_DIR}/cfg/gamemode_competitive_server.cfg"
 
-  cat > "${CSGO_DIR}/cfg/cs2rl_client.cfg" <<'EOF'
+  cat > "${CSGO_DIR}/cfg/cs2rl_client.cfg" <<EOF
 sensitivity 1.0
 m_yaw 0.022
 m_pitch 0.022
@@ -120,6 +121,20 @@ cl_showfps 0
 cl_autohelp 0
 gameinstructor_enable 0
 r_drawtracers_firstperson 1
+r_drawviewmodel 1
+fov_cs_debug 0
+$(if [[ "${HUD_OFF}" == "1" ]]; then
+cat <<'HUDCFG'
+cl_drawhud 0
+crosshair 0
+r_fullscreen_gamma 2.0
+HUDCFG
+else
+cat <<'HUDCFG'
+cl_drawhud 1
+crosshair 1
+HUDCFG
+fi)
 bind "1" "slot1"
 bind "2" "slot2"
 bind "3" "slot3"
@@ -134,6 +149,13 @@ EOF
   chown "${STEAM_USER_LINUX}:users" "${CSGO_DIR}/cfg/cs2rl_server.cfg" "${CSGO_DIR}/cfg/gamemode_competitive_server.cfg" "${CSGO_DIR}/cfg/cs2rl_client.cfg" 2>/dev/null || true
 
   # Force lowest CS2 graphics preset across Steam userdata profiles to minimize per-client RAM/VRAM/CPU.
+  # When HUD_OFF=1, enable CMAA and HDR detail=1 to better match CounterStrike-10K dataset renders.
+  CMAA_VAL="0"
+  HDR_VAL="3"
+  if [[ "${HUD_OFF}" == "1" ]]; then
+    CMAA_VAL="1"
+    HDR_VAL="1"
+  fi
   for udir in "/home/${STEAM_USER_LINUX}/.steam/debian-installation/userdata"/* "/home/${STEAM_USER_LINUX}/.local/share/Steam/userdata"/*; do
     [[ -d "${udir}" ]] || continue
     mkdir -p "${udir}/730/local/cfg"
@@ -162,14 +184,14 @@ EOF
 	"setting.shaderquality"		"0"
 	"setting.r_texturefilteringquality"		"0"
 	"setting.msaa_samples"		"0"
-	"setting.r_csgo_cmaa_enable"		"0"
+	"setting.r_csgo_cmaa_enable"		"${CMAA_VAL}"
 	"setting.videocfg_shadow_quality"		"0"
 	"setting.videocfg_dynamic_shadows"		"0"
 	"setting.videocfg_texture_detail"		"0"
 	"setting.videocfg_particle_detail"		"0"
 	"setting.videocfg_ao_detail"		"0"
 	"setting.videocfg_parallax_detail"		"0"
-	"setting.videocfg_hdr_detail"		"3"
+	"setting.videocfg_hdr_detail"		"${HDR_VAL}"
 	"setting.videocfg_fsr_detail"		"0"
 }
 EOF
