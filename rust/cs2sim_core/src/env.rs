@@ -1,0 +1,1476 @@
+//! Batched environment: scenario reset, 64 Hz ticks inside each env step, hitscan combat,
+//! round rules, scripted opponents, rewards, events and observations.
+//!
+//! Each `Env` is independent, so `BatchEnv::step` runs them in parallel with rayon and the
+//! result never depends on thread count or batch size (all randomness is counter-based,
+//! keyed by the env id).
+//!
+//! Conventions match the live bridge (`cs2rl.live.protocol`): teams 2 = T, 3 = CT; slot =
+//! index of the spawn in the scenario, so slot 0 is the ego; positions are feet origins;
+//! yaw counter-clockwise from +X, positive pitch looks down; view deltas are degrees with
+//! positive yaw turning left and positive pitch looking down.
+
+use rayon::prelude::*;
+use std::sync::{Arc, OnceLock};
+
+use crate::combat::{self, CombatParams, Hitboxes, RecoilTable, ShooterCtx, WeaponDef, WeaponState};
+use crate::math::{angle_vectors, v3, wrap_deg, V3};
+use crate::movement::{self, MoveCmd, MoveParams, MoveState};
+use crate::nav::Nav;
+use crate::rng;
+use crate::world::{World, BLOCK_BULLET, BLOCK_VISION};
+
+pub const MAXP: usize = 10;
+pub const NUM_BUTTONS: usize = 12;
+// Button order = cs2rl.data.schema.BUTTON_NAMES.
+pub const BTN_FORWARD: usize = 0;
+pub const BTN_BACK: usize = 1;
+pub const BTN_LEFT: usize = 2;
+pub const BTN_RIGHT: usize = 3;
+pub const BTN_JUMP: usize = 4;
+pub const BTN_DUCK: usize = 5;
+pub const BTN_WALK: usize = 6;
+pub const BTN_FIRE: usize = 7;
+pub const BTN_RELOAD: usize = 9;
+
+pub const TEAM_T: u8 = 2;
+pub const TEAM_CT: u8 = 3;
+
+/// Per-player state row written to the `players` buffer (`[B, P, PLAYER_FEATS]`).
+pub const PLAYER_FEATS: usize = 32;
+pub const PF_ACTIVE: usize = 0;
+pub const PF_TEAM: usize = 1;
+pub const PF_ALIVE: usize = 2;
+pub const PF_HEALTH: usize = 3;
+pub const PF_ARMOR: usize = 4;
+pub const PF_HELMET: usize = 5;
+pub const PF_POS: usize = 6; // 6,7,8
+pub const PF_VEL: usize = 9; // 9,10,11
+pub const PF_PITCH: usize = 12;
+pub const PF_YAW: usize = 13;
+pub const PF_GROUNDED: usize = 14;
+pub const PF_DUCK: usize = 15;
+pub const PF_WEAPON: usize = 16;
+pub const PF_CLIP: usize = 17;
+pub const PF_RESERVE: usize = 18;
+pub const PF_RELOADING: usize = 19;
+pub const PF_SPOTTED_MASK: usize = 20; // bit i set: slot i spots this player
+pub const PF_PUNCH_PITCH: usize = 21;
+pub const PF_PUNCH_YAW: usize = 22;
+pub const PF_INACCURACY: usize = 23;
+pub const PF_VEL_MODIFIER: usize = 24;
+pub const PF_KILLS: usize = 25;
+pub const PF_IS_BOT: usize = 26;
+pub const PF_LOS_MASK: usize = 27; // bit j set: this player has line of sight to slot j
+pub const PF_SHOTS_FIRED: usize = 28; // shots fired this step
+pub const PF_FLINCH: usize = 29;
+
+/// Per-env row written to the `globals` buffer (`[B, GLOBAL_FEATS]`).
+pub const GLOBAL_FEATS: usize = 12;
+pub const GF_SCENARIO: usize = 0;
+pub const GF_STEP: usize = 1;
+pub const GF_TICK: usize = 2;
+pub const GF_ROUND_OVER: usize = 3;
+pub const GF_WINNER: usize = 4; // 0 none, 2 T, 3 CT
+pub const GF_EGO_TEAM: usize = 5;
+pub const GF_MAX_STEPS: usize = 6;
+pub const GF_NUM_PLAYERS: usize = 7;
+pub const GF_EPISODE: usize = 8;
+pub const GF_TIME: usize = 9; // seconds since episode start
+pub const GF_EVENTS_DROPPED: usize = 10;
+
+/// Event rows (`[B, MAX_EVENTS, EVENT_FIELDS]`): type, tick, victim slot, attacker slot,
+/// dmg_health, hitgroup, weapon item id, aux (headshot for deaths, winner team for
+/// round_end), assister slot (deaths, -1 if none).
+pub const EVENT_FIELDS: usize = 9;
+pub const MAX_EVENTS: usize = 32;
+pub const EV_HURT: f32 = 1.0;
+pub const EV_DEATH: f32 = 2.0;
+pub const EV_ROUND_END: f32 = 3.0;
+
+pub const OBS_SELF: usize = 24;
+pub const OBS_OTHER: usize = 16;
+pub const SOUND_SECTORS: usize = 8;
+pub const SOUND_RANGES: usize = 3;
+pub const OBS_SOUND: usize = SOUND_SECTORS * SOUND_RANGES * 2;
+
+pub fn obs_dim(pmax: usize) -> usize {
+    OBS_SELF + (pmax - 1) * OBS_OTHER + OBS_SOUND
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Spawn {
+    pub team: u8,
+    pub pos: V3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub weapon_id: u16,
+    pub health: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Scenario {
+    pub ego_team: u8,
+    pub max_steps: u32,
+    pub spawns: Vec<Spawn>,
+}
+
+/// Simulator-level constants (timing, bridge semantics, round rules, observation).
+#[derive(Clone, Copy, Debug)]
+pub struct SimParams {
+    /// Server ticks per env step: 4 = 16 Hz steps over 64 Hz ticks (roadmap invariant).
+    pub ticks_per_step: u32,
+    /// Seconds per tick. CVAR/EXTRACT: 1/64.
+    pub tick_dt: f32,
+    /// Degrees per mouse count: sensitivity 1.0 * m_yaw 0.022 (live x11_bridge.py).
+    pub mouse_count_deg: f32,
+    /// Tick within the step at which the step's mouse delta lands. GUESS 0; fit to traces.
+    pub mouse_delay_ticks: u32,
+    /// Tick within the step from which the step's keys apply. GUESS 0; fit to traces.
+    pub key_delay_ticks: u32,
+    /// Armor given at spawn (mp_free_armor 2 = kevlar + helmet on the fleet).
+    pub spawn_armor: i32,
+    pub spawn_helmet: bool,
+    /// Damage scale for bullets hitting teammates. CVAR ff_damage_reduction_bullets is
+    /// 0.33 in casual configs; the fleet value is unverified. GUESS.
+    pub ff_damage_scale: f32,
+    /// Half angle of the cone inside which line of sight counts as "spotted". GUESS.
+    pub spot_fov_half_deg: f32,
+    /// Max distance for spotting, u (project_visible_enemies uses 5000).
+    pub spot_max_dist: f32,
+    pub terminate_on_ego_death: bool,
+    /// Uniform spawn jitter (off by default so scenarios match live exactly).
+    pub spawn_jitter_pos: f32,
+    pub spawn_jitter_yaw: f32,
+    /// 0 = privileged (true state of everyone), 1 = legal (human-observable only).
+    pub obs_mode: u32,
+    /// Audible radii, u. GUESS (community figures: footsteps ~1100, rifle fire far).
+    pub hear_step_radius: f32,
+    pub hear_shot_radius: f32,
+    /// Damage needed for an assist. SDK/CS rule: more than 40.
+    pub assist_damage: f32,
+    /// Reset finished envs inside `step` and return the new episode's first state.
+    pub auto_reset: bool,
+    /// Weapons are drawn at spawn: no shot before the weapon's deploy time. Live duels show
+    /// no shot from either side in the first second (2026-12-09 recording).
+    pub spawn_deploy: bool,
+    /// Radius multiplier for the arm hitbox capsules. The extracted idle rifle pose holds
+    /// the arms in front of the chest; live hits land on arms far less often. FIT.
+    pub arm_radius_scale: f32,
+}
+
+impl Default for SimParams {
+    fn default() -> Self {
+        SimParams {
+            ticks_per_step: 4,
+            tick_dt: 1.0 / 64.0,
+            mouse_count_deg: 0.022,
+            mouse_delay_ticks: 0,
+            key_delay_ticks: 0,
+            spawn_armor: 100,
+            spawn_helmet: true,
+            ff_damage_scale: 0.33,
+            spot_fov_half_deg: 60.0,
+            spot_max_dist: 5000.0,
+            terminate_on_ego_death: true,
+            spawn_jitter_pos: 0.0,
+            spawn_jitter_yaw: 0.0,
+            obs_mode: 0,
+            hear_step_radius: 1100.0,
+            hear_shot_radius: 3000.0,
+            assist_damage: 41.0,
+            auto_reset: true,
+            spawn_deploy: true,
+            arm_radius_scale: 1.0,
+        }
+    }
+}
+
+/// Coefficients of `cs2rl.live.protocol.compute_live_step_reward` (bomb terms excluded:
+/// there is no bomb in this milestone).
+#[derive(Clone, Copy, Debug)]
+pub struct RewardCoef {
+    pub ego_damage: f32,
+    pub ego_damage_taken: f32,
+    pub team_damage: f32,
+    pub team_damage_taken: f32,
+    pub ego_kill: f32,
+    pub ego_assist: f32,
+    pub ego_death: f32,
+    pub team_kill: f32,
+    pub team_death: f32,
+    pub round_win: f32,
+    pub round_loss: f32,
+    pub step_penalty: f32,
+    pub ego_team_damage: f32,
+    pub ego_teamkill: f32,
+}
+
+impl Default for RewardCoef {
+    fn default() -> Self {
+        // Defaults of RewardConfig (data/parquet_trajectory.py) and LiveCS2EnvConfig.
+        RewardCoef {
+            ego_damage: 0.005,
+            ego_damage_taken: -0.0025,
+            team_damage: 0.001,
+            team_damage_taken: -0.0005,
+            ego_kill: 1.0,
+            ego_assist: 0.3,
+            ego_death: -1.0,
+            team_kill: 0.25,
+            team_death: -0.25,
+            round_win: 1.5,
+            round_loss: -1.5,
+            step_penalty: 0.0,
+            ego_team_damage: -0.005,
+            ego_teamkill: -1.0,
+        }
+    }
+}
+
+/// Scripted opponent. All GUESS until fitted to live bot traces.
+#[derive(Clone, Copy, Debug)]
+pub struct BotParams {
+    /// Seconds a target must stay visible before the bot reacts (botprofile: 0.6 easy).
+    pub reaction_time: f32,
+    /// Max turn speed, deg/s.
+    pub turn_rate: f32,
+    /// Fraction of the aim error closed per step.
+    pub aim_gain: f32,
+    /// Uniform aim noise amplitude, deg.
+    pub aim_noise: f32,
+    /// Fires when the aim error is inside this cone, deg.
+    pub fire_cone: f32,
+    /// Shots per burst and pause between bursts, s.
+    pub burst_shots: u32,
+    pub burst_pause: f32,
+    /// 0 hold position, 1 strafe left/right, 2 push toward the last known enemy.
+    pub move_mode: u32,
+    pub strafe_period: f32,
+    /// 0 aim at chest, 1 aim at head.
+    pub aim_head: bool,
+    /// Half angle of the bot's attention cone, deg.
+    pub fov_half_deg: f32,
+    /// Fraction of its own aim punch the bot compensates.
+    pub recoil_comp: f32,
+    /// Height above the target's feet the bot aims at when not aiming at the head, u.
+    /// 46 is the chest; live stock bots (difficulty 0-1) land mostly stomach and leg hits.
+    pub aim_z: f32,
+}
+
+impl Default for BotParams {
+    fn default() -> Self {
+        BotParams {
+            reaction_time: 0.6,
+            turn_rate: 240.0,
+            aim_gain: 0.6,
+            aim_noise: 1.5,
+            fire_cone: 3.0,
+            burst_shots: 4,
+            burst_pause: 0.35,
+            move_mode: 2,
+            strafe_period: 0.8,
+            aim_head: false,
+            fov_half_deg: 60.0,
+            recoil_comp: 0.5,
+            aim_z: 46.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BotState {
+    seen_time: f32,
+    burst_left: u32,
+    pause_until: f32,
+    strafe_dir: f32,
+    strafe_until: f32,
+    waypoint: V3,
+    replan_at: f32,
+    has_waypoint: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Player {
+    active: bool,
+    team: u8,
+    alive: bool,
+    health: f32,
+    armor: i32,
+    helmet: bool,
+    mv: MoveState,
+    pitch: f32,
+    yaw: f32,
+    mouse_rem: [f32; 2],
+    wtab: usize,
+    ws: WeaponState,
+    flinch_stack: f32,
+    buttons: [bool; NUM_BUTTONS],
+    kills: u32,
+    spotted_by: u32,
+    los: u32,
+    shots_step: u32,
+    is_bot: bool,
+    bot: BotState,
+    inaccuracy: f32,
+}
+
+struct WeaponEntry {
+    def: &'static WeaponDef,
+    table: RecoilTable,
+}
+
+pub struct Env {
+    id: u64,
+    episode: u64,
+    scenario: usize,
+    n: usize,
+    step: u32,
+    tick: u64,
+    players: [Player; MAXP],
+    round_over: bool,
+    winner: u8,
+    events: Vec<[f32; EVENT_FIELDS]>,
+    events_dropped: u32,
+    /// Damage dealt this episode, [attacker][victim], for assists.
+    dmg: [[f32; MAXP]; MAXP],
+    /// Legal-mode team memory: last time/position an enemy slot was spotted by team t (0 = T, 1 = CT).
+    seen_time: [[f32; MAXP]; 2],
+    seen_pos: [[V3; MAXP]; 2],
+    rng_ctr: u64,
+}
+
+/// Action inputs for one `step`, flat row-major `[B, P, ..]`.
+pub struct Actions<'a> {
+    pub d_pitch: &'a [f32],
+    pub d_yaw: &'a [f32],
+    pub buttons: &'a [u8],
+    /// 1 = use the provided action for this slot, 0 = scripted bot.
+    pub controlled: &'a [u8],
+}
+
+/// Output buffers for `reset`/`step`, flat row-major, written in place.
+pub struct StepOut<'a> {
+    pub players: &'a mut [f32],  // [B, P, PLAYER_FEATS]
+    pub globals: &'a mut [f32],  // [B, GLOBAL_FEATS]
+    pub events: &'a mut [f32],   // [B, MAX_EVENTS, EVENT_FIELDS]
+    pub n_events: &'a mut [i32], // [B]
+    pub reward: &'a mut [f32],   // [B, P]
+    pub terminated: &'a mut [u8], // [B]
+    pub truncated: &'a mut [u8], // [B]
+    pub obs: &'a mut [f32],      // [B, P, obs_dim(P)]
+}
+
+pub struct BatchEnv {
+    pub world: Arc<World>,
+    pub mp: MoveParams,
+    pub cp: CombatParams,
+    pub hb: Hitboxes,
+    pub sp: SimParams,
+    pub rc: RewardCoef,
+    pub bp: BotParams,
+    scenarios: Vec<Scenario>,
+    /// Scenario indices each env may draw on reset.
+    pub allowed: Vec<usize>,
+    weapons: Vec<WeaponEntry>,
+    weapon_ids: Vec<u16>,
+    envs: Vec<Env>,
+    pub seed: u64,
+    pub pmax: usize,
+    /// Walk graph for pushing bots, built on first use from the scenario spawns.
+    nav: OnceLock<Nav>,
+}
+
+const STREAM_RESET: u64 = 1;
+const STREAM_SHOT: u64 = 2;
+const STREAM_BOT: u64 = 3;
+
+fn blank_player() -> Player {
+    Player {
+        active: false,
+        team: 0,
+        alive: false,
+        health: 0.0,
+        armor: 0,
+        helmet: false,
+        mv: MoveState::spawn(V3::ZERO),
+        pitch: 0.0,
+        yaw: 0.0,
+        mouse_rem: [0.0; 2],
+        wtab: 0,
+        ws: WeaponState::new(combat::weapon_def(7).expect("AK-47 def")),
+        flinch_stack: 1.0,
+        buttons: [false; NUM_BUTTONS],
+        kills: 0,
+        spotted_by: 0,
+        los: 0,
+        shots_step: 0,
+        is_bot: true,
+        bot: BotState::default(),
+        inaccuracy: 0.0,
+    }
+}
+
+fn team_idx(team: u8) -> usize {
+    if team == TEAM_CT {
+        1
+    } else {
+        0
+    }
+}
+
+impl BatchEnv {
+    pub fn new(
+        world: Arc<World>,
+        scenarios: Vec<Scenario>,
+        num_envs: usize,
+        pmax: usize,
+        seed: u64,
+    ) -> Result<BatchEnv, String> {
+        if scenarios.is_empty() {
+            return Err("at least one scenario is required".into());
+        }
+        if pmax < 2 || pmax > MAXP {
+            return Err(format!("max players must be in 2..={MAXP}, got {pmax}"));
+        }
+        let mut weapon_ids: Vec<u16> = Vec::new();
+        let mut weapons: Vec<WeaponEntry> = Vec::new();
+        for (si, s) in scenarios.iter().enumerate() {
+            if s.spawns.len() < 2 || s.spawns.len() > pmax {
+                return Err(format!("scenario {si} has {} spawns; need 2..={pmax}", s.spawns.len()));
+            }
+            if s.spawns[0].team != s.ego_team {
+                return Err(format!("scenario {si}: first spawn must be on the ego team"));
+            }
+            for sp in &s.spawns {
+                if sp.team != TEAM_T && sp.team != TEAM_CT {
+                    return Err(format!("scenario {si}: team must be 2 or 3"));
+                }
+                if !weapon_ids.contains(&sp.weapon_id) {
+                    let def = combat::weapon_def(sp.weapon_id)
+                        .ok_or_else(|| format!("scenario {si}: no weapon definition for item id {}", sp.weapon_id))?;
+                    weapon_ids.push(sp.weapon_id);
+                    weapons.push(WeaponEntry { def, table: combat::recoil_table(def) });
+                }
+            }
+        }
+        let envs = (0..num_envs)
+            .map(|i| Env {
+                id: i as u64,
+                episode: 0,
+                scenario: 0,
+                n: 0,
+                step: 0,
+                tick: 0,
+                players: [blank_player(); MAXP],
+                round_over: false,
+                winner: 0,
+                events: Vec::with_capacity(MAX_EVENTS),
+                events_dropped: 0,
+                dmg: [[0.0; MAXP]; MAXP],
+                seen_time: [[-1.0; MAXP]; 2],
+                seen_pos: [[V3::ZERO; MAXP]; 2],
+                rng_ctr: 0,
+            })
+            .collect();
+        let allowed = (0..scenarios.len()).collect();
+        Ok(BatchEnv {
+            world,
+            mp: MoveParams::default(),
+            cp: CombatParams::default(),
+            hb: combat::default_hitboxes(),
+            sp: SimParams::default(),
+            rc: RewardCoef::default(),
+            bp: BotParams::default(),
+            scenarios,
+            allowed,
+            weapons,
+            weapon_ids,
+            envs,
+            seed,
+            pmax,
+            nav: OnceLock::new(),
+        })
+    }
+
+    /// Rebuild the hitbox set from the extracted pose and the current `arm_radius_scale`.
+    pub fn refresh_hitboxes(&mut self) {
+        let mut hb = combat::default_hitboxes();
+        for set in [&mut hb.stand, &mut hb.crouch] {
+            for c in set.iter_mut() {
+                if c.hitgroup == 4 || c.hitgroup == 5 {
+                    c.radius *= self.sp.arm_radius_scale;
+                }
+            }
+        }
+        self.hb = hb;
+    }
+
+    pub fn num_envs(&self) -> usize {
+        self.envs.len()
+    }
+    pub fn num_scenarios(&self) -> usize {
+        self.scenarios.len()
+    }
+    pub fn obs_dim(&self) -> usize {
+        obs_dim(self.pmax)
+    }
+
+    /// Restart every env's episode counter from `seed` and reset all envs.
+    pub fn reset_all(&mut self, seed: u64, out: &mut StepOut) {
+        self.seed = seed;
+        for e in self.envs.iter_mut() {
+            e.episode = 0;
+            e.rng_ctr = 0;
+        }
+        let pmax = self.pmax;
+        let od = obs_dim(pmax);
+        let mut envs = std::mem::take(&mut self.envs);
+        {
+            let this = &*self;
+            (
+                envs.par_iter_mut(),
+                out.players.par_chunks_mut(pmax * PLAYER_FEATS),
+                out.globals.par_chunks_mut(GLOBAL_FEATS),
+                out.events.par_chunks_mut(MAX_EVENTS * EVENT_FIELDS),
+                out.n_events.par_iter_mut(),
+                out.reward.par_chunks_mut(pmax),
+                out.terminated.par_iter_mut(),
+                out.truncated.par_iter_mut(),
+                out.obs.par_chunks_mut(pmax * od),
+            )
+                .into_par_iter()
+                .with_min_len(8)
+                .for_each(|(e, players, globals, events, n_events, reward, term, trunc, obs)| {
+                    this.reset_env(e);
+                    events.fill(0.0);
+                    *n_events = 0;
+                    reward.fill(0.0);
+                    *term = 0;
+                    *trunc = 0;
+                    this.write_state(e, players, globals, obs);
+                });
+        }
+        self.envs = envs;
+    }
+
+    pub fn step(&mut self, act: &Actions, out: &mut StepOut) {
+        let pmax = self.pmax;
+        let od = obs_dim(pmax);
+        let mut envs = std::mem::take(&mut self.envs);
+        {
+            let this = &*self;
+            (
+                envs.par_iter_mut(),
+                act.d_pitch.par_chunks(pmax),
+                act.d_yaw.par_chunks(pmax),
+                act.buttons.par_chunks(pmax * NUM_BUTTONS),
+                act.controlled.par_chunks(pmax),
+                out.players.par_chunks_mut(pmax * PLAYER_FEATS),
+                out.globals.par_chunks_mut(GLOBAL_FEATS),
+                out.events.par_chunks_mut(MAX_EVENTS * EVENT_FIELDS),
+                out.n_events.par_iter_mut(),
+                out.reward.par_chunks_mut(pmax),
+                (out.terminated.par_iter_mut(), out.truncated.par_iter_mut()),
+                out.obs.par_chunks_mut(pmax * od),
+            )
+                .into_par_iter()
+                .with_min_len(8)
+                .for_each(
+                    |(e, d_pitch, d_yaw, buttons, controlled, players, globals, events, n_events, reward, (term, trunc), obs)| {
+                        this.step_env(e, d_pitch, d_yaw, buttons, controlled);
+                        // Events, rewards and done flags describe the step just taken.
+                        events.fill(0.0);
+                        let ne = e.events.len().min(MAX_EVENTS);
+                        for (k, ev) in e.events.iter().take(ne).enumerate() {
+                            events[k * EVENT_FIELDS..(k + 1) * EVENT_FIELDS].copy_from_slice(ev);
+                        }
+                        *n_events = ne as i32;
+                        this.rewards(e, reward);
+                        let ego = &e.players[0];
+                        let ego_died = this.sp.terminate_on_ego_death && !ego.alive;
+                        let terminated = e.round_over || ego_died;
+                        let truncated = !terminated && e.step >= this.scenarios[e.scenario].max_steps;
+                        *term = terminated as u8;
+                        *trunc = truncated as u8;
+                        if (terminated || truncated) && this.sp.auto_reset {
+                            let dropped = e.events_dropped;
+                            this.reset_env(e);
+                            this.write_state(e, players, globals, obs);
+                            globals[GF_EVENTS_DROPPED] = dropped as f32;
+                        } else {
+                            this.write_state(e, players, globals, obs);
+                        }
+                    },
+                );
+        }
+        self.envs = envs;
+    }
+
+    fn uniform(&self, e: &mut Env, stream: u64) -> f32 {
+        let c = e.rng_ctr;
+        e.rng_ctr += 1;
+        rng::uniform(self.seed, e.id, stream, c)
+    }
+
+    fn reset_env(&self, e: &mut Env) {
+        e.episode += 1;
+        let pick = self.uniform(e, STREAM_RESET);
+        let k = ((pick * self.allowed.len() as f32) as usize).min(self.allowed.len() - 1);
+        e.scenario = self.allowed[k];
+        let sc = &self.scenarios[e.scenario];
+        e.n = sc.spawns.len();
+        e.step = 0;
+        e.tick = 0;
+        e.round_over = false;
+        e.winner = 0;
+        e.events.clear();
+        e.events_dropped = 0;
+        e.dmg = [[0.0; MAXP]; MAXP];
+        e.seen_time = [[-1.0; MAXP]; 2];
+        e.seen_pos = [[V3::ZERO; MAXP]; 2];
+        for i in 0..MAXP {
+            e.players[i] = blank_player();
+        }
+        for (i, s) in sc.spawns.iter().enumerate() {
+            let mut pos = s.pos;
+            let mut yaw = s.yaw;
+            if self.sp.spawn_jitter_pos > 0.0 {
+                pos.x += (self.uniform(e, STREAM_RESET) * 2.0 - 1.0) * self.sp.spawn_jitter_pos;
+                pos.y += (self.uniform(e, STREAM_RESET) * 2.0 - 1.0) * self.sp.spawn_jitter_pos;
+            }
+            if self.sp.spawn_jitter_yaw > 0.0 {
+                yaw += (self.uniform(e, STREAM_RESET) * 2.0 - 1.0) * self.sp.spawn_jitter_yaw;
+            }
+            let wtab = self.weapon_ids.iter().position(|&w| w == s.weapon_id).expect("weapon registered in new()");
+            let p = &mut e.players[i];
+            p.active = true;
+            p.team = s.team;
+            p.alive = true;
+            p.health = s.health;
+            p.armor = self.sp.spawn_armor;
+            p.helmet = self.sp.spawn_helmet;
+            p.mv = MoveState::spawn(pos);
+            movement::settle(&self.world, &self.mp, &mut p.mv);
+            p.pitch = s.pitch.clamp(-89.0, 89.0);
+            p.yaw = wrap_deg(yaw);
+            p.wtab = wtab;
+            p.ws = WeaponState::new(self.weapons[wtab].def);
+            if self.sp.spawn_deploy {
+                // The scenario hands out the weapon at reset, so it is still being drawn.
+                combat::deploy(self.weapons[wtab].def, &mut p.ws, 0.0);
+            }
+            p.is_bot = i != 0;
+        }
+        self.update_visibility(e);
+    }
+
+    fn eye(&self, p: &Player) -> V3 {
+        p.mv.pos + v3(0.0, 0.0, movement::eye_height(&self.mp, p.mv.duck_amount))
+    }
+
+    fn push_event(e: &mut Env, ev: [f32; EVENT_FIELDS]) {
+        if e.events.len() < MAX_EVENTS {
+            e.events.push(ev);
+        } else {
+            e.events_dropped += 1;
+        }
+    }
+
+    fn step_env(&self, e: &mut Env, d_pitch: &[f32], d_yaw: &[f32], buttons: &[u8], controlled: &[u8]) {
+        e.events.clear();
+        let n = e.n;
+        let dt = self.sp.tick_dt;
+        let step_dt = dt * self.sp.ticks_per_step as f32;
+
+        // Decide every slot's action for this step: provided, or scripted.
+        let mut act_pitch = [0.0f32; MAXP];
+        let mut act_yaw = [0.0f32; MAXP];
+        let mut act_btn = [[false; NUM_BUTTONS]; MAXP];
+        for i in 0..n {
+            e.players[i].shots_step = 0;
+            if !e.players[i].alive {
+                continue;
+            }
+            if controlled[i] != 0 {
+                e.players[i].is_bot = false;
+                act_pitch[i] = if d_pitch[i].is_finite() { d_pitch[i] } else { 0.0 };
+                act_yaw[i] = if d_yaw[i].is_finite() { d_yaw[i] } else { 0.0 };
+                for b in 0..NUM_BUTTONS {
+                    act_btn[i][b] = buttons[i * NUM_BUTTONS + b] != 0;
+                }
+            } else {
+                e.players[i].is_bot = true;
+                let (dp, dy, btn) = self.bot_act(e, i, step_dt);
+                act_pitch[i] = dp;
+                act_yaw[i] = dy;
+                act_btn[i] = btn;
+            }
+        }
+
+        for t in 0..self.sp.ticks_per_step {
+            let now = e.tick as f32 * dt;
+            // Inputs and movement.
+            for i in 0..n {
+                let p = &mut e.players[i];
+                if !p.alive {
+                    continue;
+                }
+                if t == self.sp.key_delay_ticks.min(self.sp.ticks_per_step - 1) {
+                    p.buttons = act_btn[i];
+                }
+                if t == self.sp.mouse_delay_ticks.min(self.sp.ticks_per_step - 1) {
+                    // The bridge sends whole mouse counts and carries the remainder.
+                    let c = self.sp.mouse_count_deg;
+                    let fy = act_yaw[i] / c + p.mouse_rem[0];
+                    let fp = act_pitch[i] / c + p.mouse_rem[1];
+                    let (ry, rp) = (fy.round(), fp.round());
+                    p.mouse_rem = [fy - ry, fp - rp];
+                    p.yaw = wrap_deg(p.yaw + ry * c);
+                    p.pitch = (p.pitch + rp * c).clamp(-89.0, 89.0);
+                }
+                let b = &p.buttons;
+                let cmd = MoveCmd {
+                    forward: (b[BTN_FORWARD] as i32 - b[BTN_BACK] as i32) as f32,
+                    side: (b[BTN_RIGHT] as i32 - b[BTN_LEFT] as i32) as f32,
+                    jump: b[BTN_JUMP],
+                    duck: b[BTN_DUCK],
+                    walk: b[BTN_WALK],
+                    yaw_deg: p.yaw,
+                    max_speed: self.weapons[p.wtab].def.max_speed,
+                };
+                movement::tick(&self.world, &self.mp, &mut p.mv, &cmd, dt);
+            }
+
+            // Weapons: everyone fires on the same tick state, then hits are applied.
+            let mut hits: [(usize, usize, u8, f32); MAXP] = [(0, 0, 0, 0.0); MAXP];
+            let mut n_hits = 0;
+            for i in 0..n {
+                if !e.players[i].alive {
+                    continue;
+                }
+                let (shot, def) = {
+                    let p = &mut e.players[i];
+                    let w = &self.weapons[p.wtab];
+                    let ctx = ShooterCtx {
+                        now,
+                        dt,
+                        want_fire: p.buttons[BTN_FIRE],
+                        want_reload: p.buttons[BTN_RELOAD],
+                        on_ground: p.mv.on_ground,
+                        ducking: p.mv.duck_amount >= 0.999,
+                        walking: p.buttons[BTN_WALK] && !p.buttons[BTN_DUCK] && p.mv.on_ground,
+                        speed_2d: p.mv.vel.len2d(),
+                        vel_z: p.mv.vel.z,
+                    };
+                    let shot = combat::weapon_tick(w.def, &self.cp, &w.table, &mut p.ws, &ctx);
+                    p.inaccuracy = combat::current_inaccuracy(w.def, &self.cp, &p.ws, &ctx);
+                    (shot, w.def)
+                };
+                let Some(shot) = shot else { continue };
+                e.players[i].shots_step += 1;
+                let u = [
+                    self.uniform(e, STREAM_SHOT),
+                    self.uniform(e, STREAM_SHOT),
+                    self.uniform(e, STREAM_SHOT),
+                    self.uniform(e, STREAM_SHOT),
+                ];
+                let p = &e.players[i];
+                let origin = self.eye(p);
+                let dir = combat::shot_direction(
+                    &self.cp, p.pitch, p.yaw, shot.punch_pitch, shot.punch_yaw, shot.inaccuracy, shot.spread, u,
+                );
+                let range = def.range;
+                let wall = match self.world.ray(origin, origin + dir * range, BLOCK_BULLET) {
+                    Some(h) => h.t * range,
+                    None => range,
+                };
+                let mut best: Option<(usize, f32, u8)> = None;
+                for j in 0..n {
+                    let q = &e.players[j];
+                    if j == i || !q.alive {
+                        continue;
+                    }
+                    if let Some((d, hg)) =
+                        combat::ray_vs_player(origin, dir, wall, q.mv.pos, q.yaw, q.mv.duck_amount, &self.hb)
+                    {
+                        if best.map_or(true, |(_, bd, _)| d < bd) {
+                            best = Some((j, d, hg));
+                        }
+                    }
+                }
+                if let Some((j, d, hg)) = best {
+                    hits[n_hits] = (i, j, hg, d);
+                    n_hits += 1;
+                }
+            }
+            for &(i, j, hg, dist) in hits.iter().take(n_hits) {
+                self.apply_hit(e, i, j, hg, dist);
+            }
+            for i in 0..n {
+                let p = &mut e.players[i];
+                if p.alive {
+                    p.flinch_stack = combat::recover_flinch(&self.cp, p.flinch_stack, dt);
+                }
+            }
+            e.tick += 1;
+
+            // Round end: a team with nobody left loses.
+            let mut alive = [0u32; 2];
+            for i in 0..n {
+                if e.players[i].alive {
+                    alive[team_idx(e.players[i].team)] += 1;
+                }
+            }
+            if alive[0] == 0 || alive[1] == 0 {
+                e.round_over = true;
+                e.winner = if alive[0] == 0 && alive[1] == 0 {
+                    0
+                } else if alive[0] == 0 {
+                    TEAM_CT
+                } else {
+                    TEAM_T
+                };
+                let tick = e.tick as f32;
+                Self::push_event(e, [EV_ROUND_END, tick, -1.0, -1.0, 0.0, 0.0, 0.0, e.winner as f32, -1.0]);
+                break;
+            }
+        }
+        e.step += 1;
+        self.update_visibility(e);
+    }
+
+    fn apply_hit(&self, e: &mut Env, i: usize, j: usize, hitgroup: u8, dist: f32) {
+        if !e.players[j].alive {
+            return; // already killed by another bullet this tick
+        }
+        let att_def = self.weapons[e.players[i].wtab].def;
+        let friendly = e.players[i].team == e.players[j].team;
+        let victim_max_speed = self.weapons[e.players[j].wtab].def.max_speed;
+        let tick = e.tick as f32;
+        let v = &mut e.players[j];
+        let (mut hp, armor_lost) = combat::compute_damage(att_def, &self.cp, dist, hitgroup, v.armor, v.helmet);
+        if friendly {
+            hp = (hp as f32 * self.sp.ff_damage_scale) as i32;
+        }
+        v.armor = (v.armor - armor_lost).max(0);
+        if hp <= 0 {
+            return;
+        }
+        v.health -= hp as f32;
+        let ff = if friendly { self.sp.ff_damage_scale } else { 1.0 };
+        combat::apply_tag(att_def, &self.cp, victim_max_speed, ff, &mut v.flinch_stack, &mut v.mv.vel_modifier);
+        let died = v.health <= 0.0;
+        if died {
+            v.health = 0.0;
+            v.alive = false;
+            v.mv.vel = V3::ZERO;
+            v.buttons = [false; NUM_BUTTONS];
+        }
+        e.dmg[i][j] += hp as f32;
+        Self::push_event(
+            e,
+            [EV_HURT, tick, j as f32, i as f32, hp as f32, hitgroup as f32, att_def.item_id as f32, 0.0, -1.0],
+        );
+        if died {
+            e.players[i].kills += if friendly { 0 } else { 1 };
+            // Assist: the non-killer on the killer's side of the fight with the most damage on the victim.
+            let mut assister = -1.0f32;
+            let mut best = self.sp.assist_damage;
+            for k in 0..e.n {
+                if k != i && k != j && e.players[k].team != e.players[j].team && e.dmg[k][j] >= best {
+                    best = e.dmg[k][j];
+                    assister = k as f32;
+                }
+            }
+            let headshot = (hitgroup == combat::HITGROUP_HEAD) as u8 as f32;
+            Self::push_event(
+                e,
+                [EV_DEATH, tick, j as f32, i as f32, 0.0, hitgroup as f32, att_def.item_id as f32, headshot, assister],
+            );
+        }
+    }
+
+    /// Body points of `p` that a viewer can see: head, chest, knees.
+    fn body_points(&self, p: &Player) -> [V3; 3] {
+        let d = p.mv.duck_amount;
+        [
+            p.mv.pos + v3(0.0, 0.0, 61.0 - 17.0 * d), // live protocol.py head aim point
+            p.mv.pos + v3(0.0, 0.0, 46.0 - 12.0 * d), // live protocol.py chest aim point
+            p.mv.pos + v3(0.0, 0.0, 16.0),
+        ]
+    }
+
+    /// Recompute line of sight between enemies, the `spotted_by` masks and team memory.
+    fn update_visibility(&self, e: &mut Env) {
+        let n = e.n;
+        let now = e.tick as f32 * self.sp.tick_dt;
+        let cos_fov = self.sp.spot_fov_half_deg.to_radians().cos();
+        for i in 0..n {
+            e.players[i].los = 0;
+            e.players[i].spotted_by = 0;
+        }
+        for i in 0..n {
+            if !e.players[i].alive {
+                continue;
+            }
+            let eye = self.eye(&e.players[i]);
+            let (fwd, _, _) = angle_vectors(e.players[i].pitch, e.players[i].yaw);
+            for j in 0..n {
+                if j == i || !e.players[j].alive || e.players[j].team == e.players[i].team {
+                    continue;
+                }
+                let pts = self.body_points(&e.players[j]);
+                let to = pts[1] - eye;
+                let dist = to.len();
+                if dist > self.sp.spot_max_dist {
+                    continue;
+                }
+                let clear = pts.iter().any(|&pt| !self.world.occluded(eye, pt, BLOCK_VISION));
+                if !clear {
+                    continue;
+                }
+                e.players[i].los |= 1 << j;
+                if dist < 1.0 || fwd.dot(to) / dist >= cos_fov {
+                    e.players[j].spotted_by |= 1 << i;
+                    let t = team_idx(e.players[i].team);
+                    e.seen_time[t][j] = now;
+                    e.seen_pos[t][j] = e.players[j].mv.pos;
+                }
+            }
+        }
+    }
+
+    /// Scripted opponent: returns (delta pitch, delta yaw, buttons) for this step.
+    fn bot_act(&self, e: &mut Env, i: usize, step_dt: f32) -> (f32, f32, [bool; NUM_BUTTONS]) {
+        let bp = &self.bp;
+        let mut btn = [false; NUM_BUTTONS];
+        let now = e.tick as f32 * self.sp.tick_dt;
+        let me = e.players[i];
+        let eye = self.eye(&me);
+        let (fwd, _, _) = angle_vectors(me.pitch, me.yaw);
+        let cos_fov = bp.fov_half_deg.to_radians().cos();
+
+        // Nearest enemy in line of sight and inside the attention cone.
+        let mut target: Option<(usize, f32)> = None;
+        for j in 0..e.n {
+            if me.los & (1 << j) == 0 || !e.players[j].alive {
+                continue;
+            }
+            let to = e.players[j].mv.pos + v3(0.0, 0.0, 46.0) - eye;
+            let d = to.len();
+            let tracked = me.bot.seen_time > 0.0;
+            if d > 1.0 && (tracked || fwd.dot(to) / d >= cos_fov) && target.map_or(true, |(_, bd)| d < bd) {
+                target = Some((j, d));
+            }
+        }
+
+        let mut dp = 0.0;
+        let mut dy = 0.0;
+        let mut engaged = false;
+        if let Some((j, _)) = target {
+            e.players[i].bot.seen_time += step_dt;
+            if e.players[i].bot.seen_time >= bp.reaction_time {
+                engaged = true;
+                let q = &e.players[j];
+                let d = q.mv.duck_amount;
+                let pref = if bp.aim_head { 61.0 - 17.0 * d } else { bp.aim_z * (1.0 - 12.0 / 46.0 * d) };
+                // Aim at the preferred height unless cover hides it; then chest, then head.
+                let mut h = pref;
+                for cand in [pref, 46.0 - 12.0 * d, 61.0 - 17.0 * d] {
+                    if !self.world.occluded(eye, q.mv.pos + v3(0.0, 0.0, cand), BLOCK_BULLET) {
+                        h = cand;
+                        break;
+                    }
+                }
+                let to = q.mv.pos + v3(0.0, 0.0, h) - eye;
+                let want_yaw = to.y.atan2(to.x).to_degrees();
+                let want_pitch = -(to.z.atan2(to.len2d())).to_degrees();
+                let nz = [self.uniform(e, STREAM_BOT) * 2.0 - 1.0, self.uniform(e, STREAM_BOT) * 2.0 - 1.0];
+                let err_yaw = wrap_deg(want_yaw - me.yaw - me.ws.punch_yaw * bp.recoil_comp);
+                let err_pitch = want_pitch - me.pitch - me.ws.punch_pitch * bp.recoil_comp;
+                let cap = bp.turn_rate * step_dt;
+                dy = (err_yaw * bp.aim_gain).clamp(-cap, cap) + nz[0] * bp.aim_noise;
+                dp = (err_pitch * bp.aim_gain).clamp(-cap, cap) + nz[1] * bp.aim_noise;
+                let rem = ((err_yaw - dy).powi(2) + (err_pitch - dp).powi(2)).sqrt();
+                let b = &mut e.players[i].bot;
+                if rem <= bp.fire_cone && now >= b.pause_until && !me.ws.reloading {
+                    btn[BTN_FIRE] = true;
+                    if b.burst_left == 0 {
+                        b.burst_left = bp.burst_shots.max(1);
+                    }
+                    // Roughly one shot per 1.6 steps at rifle fire rates; count steps held.
+                    b.burst_left -= 1;
+                    if b.burst_left == 0 {
+                        b.pause_until = now + bp.burst_pause;
+                    }
+                }
+            }
+        } else {
+            e.players[i].bot.seen_time = 0.0;
+        }
+
+        if me.ws.clip == 0 && !me.ws.reloading {
+            btn[BTN_RELOAD] = true;
+        }
+
+        if !engaged {
+            match bp.move_mode {
+                1 => {
+                    if now >= me.bot.strafe_until {
+                        let b = &mut e.players[i].bot;
+                        b.strafe_dir = if b.strafe_dir > 0.0 { -1.0 } else { 1.0 };
+                        b.strafe_until = now + bp.strafe_period;
+                    }
+                    if e.players[i].bot.strafe_dir > 0.0 {
+                        btn[BTN_RIGHT] = true;
+                    } else {
+                        btn[BTN_LEFT] = true;
+                    }
+                }
+                2 => {
+                    // Walk toward the last place the team saw an enemy; face it.
+                    let t = team_idx(me.team);
+                    let mut goal: Option<V3> = None;
+                    let mut best_t = -1.0;
+                    for j in 0..e.n {
+                        if e.players[j].alive && e.players[j].team != me.team && e.seen_time[t][j] > best_t {
+                            best_t = e.seen_time[t][j];
+                            goal = Some(e.seen_pos[t][j]);
+                        }
+                    }
+                    // Never spotted anyone: head for the nearest enemy (GUESS: stands in for the
+                    // stock bots' map knowledge; no pathfinding, so cover can stop it).
+                    if best_t < 0.0 {
+                        let mut best_d = f32::MAX;
+                        for j in 0..e.n {
+                            let d = (e.players[j].mv.pos - me.mv.pos).len();
+                            if e.players[j].alive && e.players[j].team != me.team && d < best_d {
+                                best_d = d;
+                                goal = Some(e.players[j].mv.pos);
+                            }
+                        }
+                    }
+                    if let Some(g) = goal {
+                        // Follow the walk graph around cover; replan twice a second. Off the
+                        // graph (or no path), fall back to walking straight at the goal.
+                        if !me.bot.has_waypoint || now >= me.bot.replan_at || (me.bot.waypoint - me.mv.pos).len2d() < 24.0 {
+                            let nav = self.nav.get_or_init(|| {
+                                let seeds: Vec<V3> = self.scenarios.iter().flat_map(|s| s.spawns.iter().map(|sp| sp.pos)).collect();
+                                Nav::build(&self.world, &seeds)
+                            });
+                            let w = nav.waypoint(me.mv.pos, g, 3).unwrap_or(g);
+                            let b = &mut e.players[i].bot;
+                            b.waypoint = w;
+                            b.has_waypoint = true;
+                            b.replan_at = now + 0.5;
+                        }
+                        let to = e.players[i].bot.waypoint - me.mv.pos;
+                        if (g - me.mv.pos).len2d() > 64.0 && to.len2d() > 1.0 {
+                            let cap = bp.turn_rate * step_dt;
+                            dy = wrap_deg(to.y.atan2(to.x).to_degrees() - me.yaw).clamp(-cap, cap);
+                            // Only walk once roughly facing the waypoint, so turns do not swing wide.
+                            if wrap_deg(to.y.atan2(to.x).to_degrees() - me.yaw).abs() < 45.0 {
+                                btn[BTN_FORWARD] = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (dp, dy, btn)
+    }
+
+    /// Per-slot reward for the step's events, each slot treated as the ego: the tensor
+    /// form of `compute_live_step_reward` without bomb terms.
+    fn rewards(&self, e: &Env, reward: &mut [f32]) {
+        let rc = &self.rc;
+        for k in 0..self.pmax {
+            if k >= e.n {
+                reward[k] = 0.0;
+                continue;
+            }
+            let my_team = e.players[k].team;
+            let mut r = rc.step_penalty;
+            for ev in e.events.iter() {
+                let ty = ev[0];
+                if ty == EV_HURT {
+                    let dmg = ev[4].clamp(0.0, 100.0);
+                    if dmg <= 0.0 {
+                        continue;
+                    }
+                    let (v, a) = (ev[2] as usize, ev[3] as usize);
+                    let (vt, at) = (e.players[v].team, e.players[a].team);
+                    if v == k {
+                        r += rc.ego_damage_taken * dmg;
+                    } else if vt == my_team {
+                        r += rc.team_damage_taken * dmg;
+                    }
+                    if at == my_team && vt != at {
+                        r += if a == k { rc.ego_damage } else { rc.team_damage } * dmg;
+                    } else if a == k && v != k && vt == my_team {
+                        r += rc.ego_team_damage * dmg;
+                    }
+                } else if ty == EV_DEATH {
+                    let (v, a) = (ev[2] as usize, ev[3] as usize);
+                    let (vt, at) = (e.players[v].team, e.players[a].team);
+                    if v == k {
+                        r += rc.ego_death;
+                    } else if vt == my_team {
+                        r += rc.team_death;
+                    }
+                    if at == my_team && vt != at {
+                        r += if a == k { rc.ego_kill } else { rc.team_kill };
+                    } else if a == k && v != k && vt == my_team {
+                        r += rc.ego_teamkill;
+                    }
+                    let asst = ev[8];
+                    if asst >= 0.0 && asst as usize == k && vt != my_team {
+                        r += rc.ego_assist;
+                    }
+                } else if ty == EV_ROUND_END {
+                    let w = ev[7] as u8;
+                    if w == TEAM_T || w == TEAM_CT {
+                        r += if w == my_team { rc.round_win } else { rc.round_loss };
+                    }
+                }
+            }
+            reward[k] = r;
+        }
+    }
+
+    fn write_state(&self, e: &Env, players: &mut [f32], globals: &mut [f32], obs: &mut [f32]) {
+        players.fill(0.0);
+        for i in 0..e.n {
+            let p = &e.players[i];
+            let w = self.weapons[p.wtab].def;
+            let row = &mut players[i * PLAYER_FEATS..(i + 1) * PLAYER_FEATS];
+            row[PF_ACTIVE] = 1.0;
+            row[PF_TEAM] = p.team as f32;
+            row[PF_ALIVE] = p.alive as u8 as f32;
+            row[PF_HEALTH] = p.health;
+            row[PF_ARMOR] = p.armor as f32;
+            row[PF_HELMET] = p.helmet as u8 as f32;
+            row[PF_POS] = p.mv.pos.x;
+            row[PF_POS + 1] = p.mv.pos.y;
+            row[PF_POS + 2] = p.mv.pos.z;
+            row[PF_VEL] = p.mv.vel.x;
+            row[PF_VEL + 1] = p.mv.vel.y;
+            row[PF_VEL + 2] = p.mv.vel.z;
+            row[PF_PITCH] = p.pitch;
+            row[PF_YAW] = p.yaw;
+            row[PF_GROUNDED] = p.mv.on_ground as u8 as f32;
+            row[PF_DUCK] = p.mv.duck_amount;
+            row[PF_WEAPON] = w.item_id as f32;
+            row[PF_CLIP] = p.ws.clip as f32;
+            row[PF_RESERVE] = p.ws.reserve as f32;
+            row[PF_RELOADING] = p.ws.reloading as u8 as f32;
+            row[PF_SPOTTED_MASK] = p.spotted_by as f32;
+            row[PF_PUNCH_PITCH] = p.ws.punch_pitch;
+            row[PF_PUNCH_YAW] = p.ws.punch_yaw;
+            row[PF_INACCURACY] = p.inaccuracy;
+            row[PF_VEL_MODIFIER] = p.mv.vel_modifier;
+            row[PF_KILLS] = p.kills as f32;
+            row[PF_IS_BOT] = p.is_bot as u8 as f32;
+            row[PF_LOS_MASK] = p.los as f32;
+            row[PF_SHOTS_FIRED] = p.shots_step as f32;
+            row[PF_FLINCH] = p.flinch_stack;
+        }
+        let sc = &self.scenarios[e.scenario];
+        globals.fill(0.0);
+        globals[GF_SCENARIO] = e.scenario as f32;
+        globals[GF_STEP] = e.step as f32;
+        globals[GF_TICK] = e.tick as f32;
+        globals[GF_ROUND_OVER] = e.round_over as u8 as f32;
+        globals[GF_WINNER] = e.winner as f32;
+        globals[GF_EGO_TEAM] = sc.ego_team as f32;
+        globals[GF_MAX_STEPS] = sc.max_steps as f32;
+        globals[GF_NUM_PLAYERS] = e.n as f32;
+        globals[GF_EPISODE] = e.episode as f32;
+        globals[GF_TIME] = e.tick as f32 * self.sp.tick_dt;
+        globals[GF_EVENTS_DROPPED] = e.events_dropped as f32;
+        self.write_obs(e, obs);
+    }
+
+    /// Egocentric observation per slot. Mode 0 (privileged) exposes true enemy state.
+    /// Mode 1 (legal) shows an enemy's position only while a living teammate (or the
+    /// player) spots it, otherwise the position frozen at the last spot with its age;
+    /// never its health; plus quantised sound cues (8 bearing sectors x 3 range bands).
+    fn write_obs(&self, e: &Env, obs: &mut [f32]) {
+        let od = obs_dim(self.pmax);
+        obs.fill(0.0);
+        let legal = self.sp.obs_mode == 1;
+        let now = e.tick as f32 * self.sp.tick_dt;
+        let sc = &self.scenarios[e.scenario];
+        for k in 0..e.n {
+            let me = &e.players[k];
+            if !me.alive {
+                continue;
+            }
+            let o = &mut obs[k * od..(k + 1) * od];
+            let w = self.weapons[me.wtab].def;
+            let (sy, cy) = me.yaw.to_radians().sin_cos();
+            o[0] = 1.0;
+            o[1] = me.health / 100.0;
+            o[2] = me.armor as f32 / 100.0;
+            o[3] = me.helmet as u8 as f32;
+            o[4] = (me.team == TEAM_CT) as u8 as f32;
+            o[5] = me.mv.pos.x / 4096.0;
+            o[6] = me.mv.pos.y / 4096.0;
+            o[7] = me.mv.pos.z / 512.0;
+            // Velocity in the view frame: forward, left, up.
+            o[8] = (me.mv.vel.x * cy + me.mv.vel.y * sy) / 250.0;
+            o[9] = (-me.mv.vel.x * sy + me.mv.vel.y * cy) / 250.0;
+            o[10] = me.mv.vel.z / 250.0;
+            o[11] = sy;
+            o[12] = cy;
+            o[13] = me.pitch / 90.0;
+            o[14] = me.mv.on_ground as u8 as f32;
+            o[15] = me.mv.duck_amount;
+            o[16] = me.ws.clip as f32 / w.clip_size.max(1) as f32;
+            o[17] = me.ws.reloading as u8 as f32;
+            o[18] = (me.inaccuracy * 20.0).min(1.0);
+            o[19] = me.mv.vel_modifier;
+            o[20] = me.ws.punch_pitch / 5.0;
+            o[21] = me.ws.punch_yaw / 5.0;
+            o[22] = e.step as f32 / sc.max_steps.max(1) as f32;
+            o[23] = w.max_speed / 250.0;
+
+            let eye = self.eye(me);
+            let t = team_idx(me.team);
+            let mut slot = 0;
+            for j in 0..e.n {
+                if j == k {
+                    continue;
+                }
+                let q = &e.players[j];
+                let r = &mut o[OBS_SELF + slot * OBS_OTHER..OBS_SELF + (slot + 1) * OBS_OTHER];
+                slot += 1;
+                let enemy = q.team != me.team;
+                r[0] = 1.0;
+                r[1] = enemy as u8 as f32;
+                r[2] = q.alive as u8 as f32; // the kill feed makes deaths public
+                if !q.alive {
+                    continue;
+                }
+                let team_spots = enemy && (0..e.n).any(|m| e.players[m].team == me.team && q.spotted_by & (1 << m) != 0);
+                let visible = if enemy { if legal { team_spots } else { me.los & (1 << j) != 0 } } else { true };
+                let known = !legal || !enemy || visible;
+                let (pos, age) = if known {
+                    (q.mv.pos, 0.0)
+                } else if e.seen_time[t][j] >= 0.0 {
+                    (e.seen_pos[t][j], now - e.seen_time[t][j])
+                } else {
+                    r[15] = 1.0; // never seen
+                    continue;
+                };
+                r[3] = visible as u8 as f32;
+                let to = pos + v3(0.0, 0.0, 46.0) - eye;
+                let d2 = to.len2d();
+                r[4] = (to.x * cy + to.y * sy) / 2048.0;
+                r[5] = (-to.x * sy + to.y * cy) / 2048.0;
+                r[6] = to.z / 512.0;
+                r[7] = to.len() / 4096.0;
+                let bearing = wrap_deg(to.y.atan2(to.x).to_degrees() - me.yaw).to_radians();
+                r[8] = bearing.sin();
+                r[9] = bearing.cos();
+                r[10] = (-(to.z.atan2(d2)).to_degrees() - me.pitch) / 90.0;
+                if known {
+                    let rel = wrap_deg(q.yaw - me.yaw).to_radians();
+                    r[11] = rel.sin();
+                    r[12] = rel.cos();
+                    if !legal || !enemy {
+                        r[13] = q.health / 100.0;
+                    }
+                }
+                r[14] = (age / 10.0).min(1.0);
+            }
+
+            // Sound cues from enemies: footsteps (running on the ground) and gunfire.
+            let base = OBS_SELF + (self.pmax - 1) * OBS_OTHER;
+            for j in 0..e.n {
+                let q = &e.players[j];
+                if j == k || !q.alive || q.team == me.team {
+                    continue;
+                }
+                let to = q.mv.pos - me.mv.pos;
+                let d = to.len();
+                let sector = {
+                    let b = wrap_deg(to.y.atan2(to.x).to_degrees() - me.yaw) + 180.0;
+                    ((b / (360.0 / SOUND_SECTORS as f32)) as usize).min(SOUND_SECTORS - 1)
+                };
+                let qw = self.weapons[q.wtab].def;
+                let running = q.mv.on_ground && q.mv.vel.len2d() > 0.52 * qw.max_speed + 1.0 && !q.buttons[BTN_WALK];
+                if running && d <= self.sp.hear_step_radius {
+                    let band = ((d / self.sp.hear_step_radius * SOUND_RANGES as f32) as usize).min(SOUND_RANGES - 1);
+                    o[base + sector * SOUND_RANGES + band] = 1.0;
+                }
+                if q.shots_step > 0 && d <= self.sp.hear_shot_radius {
+                    let band = ((d / self.sp.hear_shot_radius * SOUND_RANGES as f32) as usize).min(SOUND_RANGES - 1);
+                    o[base + SOUND_SECTORS * SOUND_RANGES + sector * SOUND_RANGES + band] = 1.0;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Open-loop movement replay for validation against recorded traces.
+// ---------------------------------------------------------------------------------------
+
+/// Replay `t` ticks of recorded inputs for each of `s` segments, in parallel.
+///
+/// Inputs (flat, row-major): `pos0`/`vel0` `[S,3]`, `duck0`/`max_speed` `[S]`, `yaw`
+/// `[S,T]` degrees, `buttons` `[S,T,12]`. Tick `i` applies `yaw[i]` and `buttons[i]` and
+/// writes the resulting state to row `i`. `jump_held0[s]` is the jump button on the tick
+/// before the segment. Outputs `pos`/`vel` `[S,T,3]`, `grounded`/`duck` `[S,T]`.
+#[allow(clippy::too_many_arguments)]
+pub fn replay_movement(
+    world: &World,
+    mp: &MoveParams,
+    dt: f32,
+    t: usize,
+    pos0: &[f32],
+    vel0: &[f32],
+    duck0: &[f32],
+    grounded0: &[u8],
+    jump_held0: &[u8],
+    max_speed: &[f32],
+    yaw: &[f32],
+    buttons: &[u8],
+    out_pos: &mut [f32],
+    out_vel: &mut [f32],
+    out_grounded: &mut [u8],
+    out_duck: &mut [f32],
+) {
+    (
+        out_pos.par_chunks_mut(t * 3),
+        out_vel.par_chunks_mut(t * 3),
+        out_grounded.par_chunks_mut(t),
+        out_duck.par_chunks_mut(t),
+    )
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(s, (op, ov, og, od))| {
+            let mut st = MoveState::spawn(v3(pos0[s * 3], pos0[s * 3 + 1], pos0[s * 3 + 2]));
+            st.vel = v3(vel0[s * 3], vel0[s * 3 + 1], vel0[s * 3 + 2]);
+            st.duck_amount = duck0[s];
+            st.on_ground = grounded0[s] != 0;
+            st.jump_held = jump_held0[s] != 0;
+            for i in 0..t {
+                let b = &buttons[(s * t + i) * NUM_BUTTONS..(s * t + i + 1) * NUM_BUTTONS];
+                let cmd = MoveCmd {
+                    forward: (b[BTN_FORWARD] != 0) as i32 as f32 - (b[BTN_BACK] != 0) as i32 as f32,
+                    side: (b[BTN_RIGHT] != 0) as i32 as f32 - (b[BTN_LEFT] != 0) as i32 as f32,
+                    jump: b[BTN_JUMP] != 0,
+                    duck: b[BTN_DUCK] != 0,
+                    walk: b[BTN_WALK] != 0,
+                    yaw_deg: yaw[s * t + i],
+                    max_speed: max_speed[s],
+                };
+                movement::tick(world, mp, &mut st, &cmd, dt);
+                op[i * 3] = st.pos.x;
+                op[i * 3 + 1] = st.pos.y;
+                op[i * 3 + 2] = st.pos.z;
+                ov[i * 3] = st.vel.x;
+                ov[i * 3 + 1] = st.vel.y;
+                ov[i * 3 + 2] = st.vel.z;
+                og[i] = st.on_ground as u8;
+                od[i] = st.duck_amount;
+            }
+        });
+}
+
+// ---------------------------------------------------------------------------------------
+// Named parameter access (used by the Python bindings for fitting).
+// ---------------------------------------------------------------------------------------
+
+pub trait ParamValue: Copy {
+    fn from_f64(v: f64) -> Self;
+    fn to_f64(self) -> f64;
+}
+impl ParamValue for f32 {
+    fn from_f64(v: f64) -> f32 {
+        v as f32
+    }
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+}
+impl ParamValue for u32 {
+    fn from_f64(v: f64) -> u32 {
+        v.max(0.0) as u32
+    }
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+}
+impl ParamValue for i32 {
+    fn from_f64(v: f64) -> i32 {
+        v as i32
+    }
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+}
+impl ParamValue for bool {
+    fn from_f64(v: f64) -> bool {
+        v != 0.0
+    }
+    fn to_f64(self) -> f64 {
+        self as u8 as f64
+    }
+}
+
+macro_rules! named_params {
+    ($set:ident, $get:ident, $names:ident, $ty:ty, [$($f:ident),* $(,)?]) => {
+        pub fn $set(p: &mut $ty, name: &str, v: f64) -> bool {
+            match name {
+                $(stringify!($f) => { p.$f = ParamValue::from_f64(v); true })*
+                _ => false,
+            }
+        }
+        pub fn $get(p: &$ty, name: &str) -> Option<f64> {
+            match name {
+                $(stringify!($f) => Some(ParamValue::to_f64(p.$f)),)*
+                _ => None,
+            }
+        }
+        pub fn $names() -> &'static [&'static str] {
+            &[$(stringify!($f)),*]
+        }
+    };
+}
+
+named_params!(set_move_param, get_move_param, move_param_names, MoveParams, [
+    gravity, friction, stop_speed, accelerate, accel_use_weapon_speed, accel_speed_floor,
+    air_accelerate, air_max_wishspeed, max_speed, max_velocity, step_size, walkable_normal,
+    jump_impulse, jump_gravity_ticks, non_jump_velocity, ground_probe, air_rising_friction,
+    hull_half_width, stand_height, duck_height, stand_eye, duck_eye, air_duck_lift,
+    walk_speed_factor, duck_speed_factor, duck_rate, unduck_rate, land_speed_factor,
+    land_penalty_time, land_min_air_time, vel_modifier_recovery,
+]);
+
+named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
+    ticks_per_step, tick_dt, mouse_count_deg, mouse_delay_ticks, key_delay_ticks, spawn_armor,
+    spawn_helmet, ff_damage_scale, spot_fov_half_deg, spot_max_dist, terminate_on_ego_death,
+    spawn_jitter_pos, spawn_jitter_yaw, obs_mode, hear_step_radius, hear_shot_radius,
+    assist_damage, auto_reset, spawn_deploy, arm_radius_scale,
+]);
+
+named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
+    ego_damage, ego_damage_taken, team_damage, team_damage_taken, ego_kill, ego_assist,
+    ego_death, team_kill, team_death, round_win, round_loss, step_penalty, ego_team_damage,
+    ego_teamkill,
+]);
+
+named_params!(set_bot_param, get_bot_param, bot_param_names, BotParams, [
+    reaction_time, turn_rate, aim_gain, aim_noise, fire_cone, burst_shots, burst_pause,
+    move_mode, strafe_period, aim_head, fov_half_deg, recoil_comp, aim_z,
+]);
+
+named_params!(set_combat_param, get_combat_param, combat_param_names, CombatParams, [
+    arms_armored, neck_needs_helmet, damage_round_bias, air_spread_scale, jump_impulse,
+    recoil_scale, tagging_scale, flinch_recovery_rate, fire_subtick_lead,
+]);

@@ -247,26 +247,95 @@ def _wrap_angle_180(deg: float) -> float:
     return ((float(deg) + 180.0) % 360.0) - 180.0
 
 
+_DUST2_NAV_UNSET = object()
+_DUST2_NAV_CACHE: Any = _DUST2_NAV_UNSET
+
+
+def _get_dust2_nav() -> Any | None:
+    """Return cached Dust2 walk-graph Navigator when available, else None."""
+    global _DUST2_NAV_CACHE
+    if _DUST2_NAV_CACHE is not _DUST2_NAV_UNSET:
+        return _DUST2_NAV_CACHE
+    try:
+        from cs2rl.sim.nav import get_navigator
+
+        _DUST2_NAV_CACHE = get_navigator()
+    except Exception:
+        _DUST2_NAV_CACHE = None
+    return _DUST2_NAV_CACHE
+
+
+def _nav_route_to_goal(
+    ego: LivePlayerState,
+    goal: tuple[float, float, float],
+    *,
+    move_lookahead: int = 3,
+    aim_lookahead: int = 8,
+) -> tuple[float, float, float, float] | None:
+    """Route along the Dust2 walk-graph toward `goal` and pre-aim the next corner along the path.
+
+    Returns `(move_x, move_y, look_x, look_y)` or `None` if off-graph / unreachable.
+    Never looks straight through walls at `goal` when intermediate path corners exist.
+    """
+    nav = _get_dust2_nav()
+    if nav is None:
+        return None
+    start = (float(ego.pos_x), float(ego.pos_y), float(ego.pos_z))
+    wp_move = nav.waypoint(start, goal, lookahead=move_lookahead)
+    if wp_move is None:
+        return None
+    wp_look = nav.waypoint(start, goal, lookahead=aim_lookahead)
+    if (
+        wp_look is None
+        or math.hypot(wp_look[0] - start[0], wp_look[1] - start[1]) < 32.0
+    ):
+        wp_look = wp_move
+    return (float(wp_move[0]), float(wp_move[1]), float(wp_look[0]), float(wp_look[1]))
+
+
 def _select_dust2_ego_peek_target(
     ego: LivePlayerState,
 ) -> tuple[float, float, float, float] | None:
     """Return `(move_x, move_y, look_x, look_y)` using ONLY ego position/team (zero occluded oracle).
 
-    Routes around solid Dust2 walls/pillars and slices retake angles from cover instead of
-    wide-swinging directly into multi-enemy crossfires.
+    Uses the collision-mesh walk-graph (`cs2rl.sim.nav`) for full-round legal routing when
+    available, with validated angle-slicing waypoints and angle holds.
     """
     ex, ey, ez = float(ego.pos_x), float(ego.pos_y), float(ego.pos_z)
     is_ct = int(ego.team_num) == 3
 
-    # --- B Site / Upper B Tunnels ---
+    # --- A Site Hold (elevated z > 40): hold angle cleanly without wide-swinging ---
+    if 850.0 <= ex <= 1550.0 and 2350.0 <= ey <= 3050.0 and ez > 40.0:
+        if is_ct:
+            if ex > 1220.0:
+                return (ex, ey, 1320.0, 1800.0)
+            return (ex, ey, 550.0, 2150.0)
+        return (ex, ey, 1240.0, 2240.0)
+
+    # --- Validated CT Spawn -> A Site Retake angle-slicing ---
+    if 200.0 < ex < 1420.0 and ey > 1950.0:
+        if ex < 1000.0 and ez < -20.0:
+            return (1040.0, 2135.0, 1323.0, 2152.0)
+        if ex < 1260.0:
+            return (1240.0, 2240.0, 1150.0, 2650.0)
+        return (1180.0, 2550.0, 1150.0, 2800.0)
+
+    # --- Validated CT Mid -> B Doors Retake angle-slicing ---
+    if -1300.0 <= ex < -700.0 and ey > 2050.0:
+        if ex > -1170.0:
+            return (-1170.0, 2310.0, -1560.0, 2120.0)
+        return (-1300.0, 2295.0, -1634.0, 2600.0)
+
+    # --- B Site / Upper B Tunnels (route via walk-graph when available) ---
     if ex < -1300.0:
         if is_ct:
-            # CT just stepped through B Doors on a B Retake (-1500 <= ex < -1300, ey >= 2150):
-            # hold Doors-side cover and clear B Site / Back Plat instead of turning away to Tunnels.
             if ex >= -1500.0 and ey >= 2150.0:
                 return (-1380.0, 2340.0, -1680.0, 2650.0)
-            # CT in B Site -> route around B Site double-stack boxes via (-1460, 2320) ->
-            # B Tunnels mouth (-1559, 2054) -> Upper Tunnels corner (-1760, 1820) -> deep Tunnels.
+            if 2120.0 < ey <= 2360.0 and math.hypot(ex - (-1559.0), ey - 2054.0) > 120.0:
+                return (-1559.0, 2054.0, -1760.0, 1820.0)
+            nav_res = _nav_route_to_goal(ego, (-1896.0, 1375.0, 44.0))
+            if nav_res is not None:
+                return nav_res
             if ey > 2360.0 and ex < -1500.0:
                 return (-1460.0, 2320.0, -1559.0, 2054.0)
             if ey > 2120.0:
@@ -274,76 +343,60 @@ def _select_dust2_ego_peek_target(
             if ey >= 1840.0:
                 return (-1760.0, 1820.0, -1880.0, 1480.0)
             return (-1860.0, 1520.0, -1896.0, 1375.0)
-        # T in Upper B Tunnels -> slice B Tunnels exit -> B Site mouth.
+        nav_res = _nav_route_to_goal(ego, (-1634.0, 2600.0, 12.0))
+        if nav_res is not None:
+            return nav_res
         if ey < 1780.0:
             return (-1760.0, 1820.0, -1559.0, 2054.0)
         if ey <= 2150.0:
             return (-1559.0, 2054.0, -1634.0, 2600.0)
         return (-1580.0, 2280.0, -1634.0, 2600.0)
 
-    # --- CT Mid -> B Doors Retake (slice angles from outside Doors before entering Site) ---
-    if -1300.0 <= ex < -700.0 and ey > 2050.0:
-        if ex > -1170.0:
-            # Stage 1: take cover outside B Doors while pre-aiming through Doors toward Tunnels/Car.
-            return (-1170.0, 2310.0, -1560.0, 2120.0)
-        # Stage 2: slice the B Doors threshold while pre-aiming B Site default instead of
-        # sprinting straight into the 3-way site crossfire.
-        return (-1300.0, 2295.0, -1634.0, 2600.0)
-
-    # --- CT Mid Doors zone -> peek Mid Doors (-380, 1850), pre-aiming down Mid (-450, 1200) ---
-    if -700.0 <= ex < -100.0 and 1800.0 <= ey <= 2350.0:
-        return (-380.0, 1850.0, -450.0, 1200.0)
-
-    # --- Lower Mid / Catwalk approach -> peek Mid/Cat (-395, 1180), pre-aiming Catwalk (-250, 1450) ---
-    if -650.0 < ex < -120.0 and 850.0 < ey < 1800.0:
-        return (-395.0, 1180.0, -250.0, 1450.0)
-
     # --- A Short / Catwalk (elevated z > 0) ---
     if 250.0 < ex < 750.0 and 1550.0 < ey < 2300.0 and ez > 0.0:
+        dest = (325.0, 1630.0, 22.0) if is_ct else (460.0, 2100.0, 102.0)
+        nav_res = _nav_route_to_goal(ego, dest)
+        if nav_res is not None:
+            return nav_res
         if is_ct:
             return (430.0, 1980.0, 325.0, 1630.0)
         return (360.0, 1780.0, 460.0, 2100.0)
 
-    # --- A Site Hold (elevated z > 40) ---
-    if 850.0 <= ex <= 1550.0 and 2350.0 <= ey <= 3050.0 and ez > 40.0:
-        if is_ct:
-            # Hold A Site cover while pre-aiming A Short or A Long approach.
-            if ex > 1220.0:
-                return (ex, ey, 1320.0, 1800.0)
-            return (ex, ey, 550.0, 2150.0)
-        return (ex, ey, 1240.0, 2240.0)
-
-    # --- CT Spawn -> A Site Retake (slice CT-Long crossover from ramp cover before peeking A Site) ---
-    if 200.0 < ex < 1420.0 and ey > 1950.0:
-        if ex < 1000.0 and ez < -20.0:
-            # Stage 1: advance to CT ramp cover while pre-aiming CT-Long crossover (1323, 2152).
-            return (1040.0, 2135.0, 1323.0, 2152.0)
-        if ex < 1260.0:
-            # Stage 2: slice the CT ramp edge while pre-aiming elevated A Site (1150, 2650).
-            return (1240.0, 2240.0, 1150.0, 2650.0)
-        # Stage 3: on ramp/crossover, peek toward A Site from cover.
-        return (1180.0, 2550.0, 1150.0, 2800.0)
-
-    # --- Top Mid / T-Side Mid (-650 <= ex <= -120, -200 <= ey <= 850) ---
+    # --- CT Mid Doors / Lower Mid / Top Mid ---
+    if -700.0 <= ex < -100.0 and 1800.0 <= ey <= 2350.0:
+        nav_res = _nav_route_to_goal(ego, (-450.0, 950.0, -28.0))
+        return nav_res if nav_res is not None else (-380.0, 1850.0, -450.0, 1200.0)
+    if -650.0 < ex < -120.0 and 850.0 < ey < 1800.0:
+        dest = (-430.0, 1980.0, -118.0) if not is_ct else (-450.0, 950.0, -28.0)
+        nav_res = _nav_route_to_goal(ego, dest)
+        return nav_res if nav_res is not None else (-395.0, 1180.0, -250.0, 1450.0)
     if -650.0 <= ex <= -120.0 and -200.0 <= ey <= 850.0:
-        return (-450.0, 820.0, -430.0, 1850.0)
+        nav_res = _nav_route_to_goal(ego, (-360.0, 1320.0, -116.0))
+        return nav_res if nav_res is not None else (-450.0, 820.0, -430.0, 1850.0)
 
-    # --- Outside B Tunnels / T-Side West (-1700 < ex < -650, -200 <= ey < 1100) ---
+    # --- Outside B Tunnels / T-Side West ---
     if -1700.0 < ex < -650.0 and -200.0 <= ey < 1100.0:
-        return (-1760.0, 1380.0, -1760.0, 1820.0)
+        nav_res = _nav_route_to_goal(ego, (-1896.0, 1375.0, 44.0))
+        return nav_res if nav_res is not None else (-1760.0, 1380.0, -1760.0, 1820.0)
 
-    # --- Lower A Long / Long Doors -> peek A Long corner (1320, 920), pre-aiming Upper Long ---
+    # --- Lower A Long / Upper A Long ---
     if ey < 900.0 and ex > 300.0:
+        nav_res = _nav_route_to_goal(ego, (1420.0, 1280.0, -4.0))
+        if nav_res is not None:
+            return nav_res
         if ex < 900.0 and ey < 520.0:
             return (1120.0, 560.0, 1320.0, 920.0)
         return (1320.0, 920.0, 1450.0, 1600.0)
-
-    # --- Upper A Long -> peek toward A Long corner (1320, 920) ---
     if ey > 1050.0 and ex > 1250.0:
-        return (1320.0, 920.0, 1250.0, 750.0)
+        nav_res = _nav_route_to_goal(ego, (1120.0, 560.0, 14.0))
+        return nav_res if nav_res is not None else (1320.0, 920.0, 1250.0, 750.0)
 
-    # --- T Spawn (ey < -200) -> legal exit toward Top Mid or Outside Long ---
+    # --- T Spawn (ey < -200) ---
     if ey < -200.0:
+        dest = (-450.0, 950.0, -28.0) if ex > -300.0 else (-1896.0, 1375.0, 44.0)
+        nav_res = _nav_route_to_goal(ego, dest)
+        if nav_res is not None:
+            return nav_res
         if ex > -300.0:
             return (-450.0, 150.0, -450.0, 1200.0)
         return (-1100.0, 350.0, -1650.0, 950.0)
@@ -355,61 +408,32 @@ def _select_dust2_peek_target(
     ego: LivePlayerState,
     opp: LivePlayerState,
 ) -> tuple[float, float, float, float]:
-    """Return `(move_x, move_y, look_x, look_y)` routing around solid Dust2 walls/pillars.
+    """Return `(move_x, move_y, look_x, look_y)` routing legally along the Dust2 walk-graph.
 
-    Never falls back to walking straight toward an occluded enemy `(ox, oy)` through geometry:
-    if no explicit waypoint route matches, delegates to legal ego-only waypoints or holds an angle
-    at `(ex, ey)` facing `(ox, oy)`.
+    Uses `cs2rl.sim.nav.get_navigator()` when available: walks toward `waypoint(..., lookahead=3)`
+    and pre-aims the next corner along the path (`lookahead=8`), never straight at an occluded
+    enemy through geometry. If off-graph or no walking path exists, holds position at `(ex, ey)`.
     """
-    ex, ey, ez = float(ego.pos_x), float(ego.pos_y), float(ego.pos_z)
+    ex, ey = float(ego.pos_x), float(ego.pos_y)
     ox, oy, oz = float(opp.pos_x), float(opp.pos_y), float(opp.pos_z)
 
-    # B Site <-> Upper B Tunnels (routes around the B-site boxes/pillar via (-1460, 2320) & (-1559, 2054)).
-    if ey > 2080.0 and ex < -1300.0 and oy < 1950.0 and ox < -1600.0:
-        if ey > 2360.0 and ex < -1500.0:
-            return (-1460.0, 2320.0, -1559.0, 2054.0)
-        if ey > 2120.0 and math.hypot(ex - (-1559.0), ey - 2054.0) > 120.0:
-            return (-1559.0, 2054.0, -1760.0, 1820.0)
-        if ey > 1850.0 and math.hypot(ex - (-1760.0), ey - 1820.0) > 110.0:
-            return (-1760.0, 1820.0, ox, oy)
-    elif ey < 1950.0 and ex < -1600.0 and oy > 2080.0 and ox < -1300.0:
-        if ey < 1780.0 and math.hypot(ex - (-1760.0), ey - 1820.0) > 110.0:
-            return (-1760.0, 1820.0, -1559.0, 2054.0)
-        if ey < 2010.0 and math.hypot(ex - (-1559.0), ey - 2054.0) > 120.0:
-            return (-1559.0, 2054.0, ox, oy)
+    nav = _get_dust2_nav()
+    if nav is not None:
+        nav_res = _nav_route_to_goal(ego, (ox, oy, oz))
+        if nav_res is not None:
+            mx, my, lx, ly = nav_res
+            # If move target collapsed onto the occluded enemy itself (same cell, still no LOS),
+            # hold current position instead of walking straight into the wall/occluder.
+            if math.hypot(mx - ox, my - oy) < 32.0:
+                return (ex, ey, lx, ly)
+            return (mx, my, lx, ly)
+        # Off-graph or unreachable: hold current position and angle; never walk straight at opp.
+        return (ex, ey, ox, oy)
 
-    # CT Mid -> B Site Retake (slice B Doors (-1170, 2310) -> (-1300, 2295)).
-    if ex > -1200.0 and ey > 2050.0 and ox < -1350.0 and oy > 1950.0:
-        if ex > -1170.0:
-            return (-1170.0, 2310.0, -1560.0, 2120.0)
-        if math.hypot(ex - (-1300.0), ey - 2295.0) > 80.0:
-            return (-1300.0, 2295.0, ox, oy)
-
-    # CT Spawn -> A Site Retake (slice CT ramp cover (1040, 2135) -> ramp edge (1240, 2240)).
-    if ex < 1180.0 and ey > 1950.0 and ez < -20.0 and ox > 1050.0 and oy > 2100.0:
-        if ex < 1000.0:
-            return (1040.0, 2135.0, 1323.0, 2152.0)
-        if math.hypot(ex - 1240.0, ey - 2240.0) > 100.0:
-            return (1240.0, 2240.0, ox, oy)
-
-    # Lower Mid (z < -60) vs Catwalk ledge (z > -20): avoid walking into vertical retaining wall.
-    if ez < -60.0 and -650.0 < ex < -120.0 and 850.0 < ey < 1850.0 and oz > -20.0 and ox > -300.0:
-        return (-395.0, 1180.0, ox, oy)
-
-    # A Long Corner peek point between Lower Long (300 < x < 1280, -200 <= y < 900) and Upper Long (y > 1050).
-    if -200.0 <= ey < 900.0 and 300.0 < ex < 1280.0 and oy > 1050.0 and ox > 1280.0:
-        if math.hypot(ex - 1320.0, ey - 920.0) > 120.0:
-            return (1320.0, 920.0, ox, oy)
-    elif ey > 1050.0 and ex > 1280.0 and -200.0 <= oy < 900.0 and 300.0 < ox < 1280.0:
-        if math.hypot(ex - 1320.0, ey - 920.0) > 120.0:
-            return (1320.0, 920.0, ox, oy)
-
-    # Fallback 1: legal ego-only Dust2 waypoint (never walks straight through walls).
+    # Fallback when Rust nav crate is unavailable: use legal ego-only waypoints or hold angle.
     ego_wp = _select_dust2_ego_peek_target(ego)
     if ego_wp is not None:
         return ego_wp
-
-    # Fallback 2: hold current position and angle when no legal route is known.
     return (ex, ey, ox, oy)
 
 
