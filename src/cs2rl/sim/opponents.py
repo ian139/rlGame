@@ -5,7 +5,7 @@ driven from outside the Rust bot code. Per env and per episode the enemy team is
 
 - `fitted`: the simulator's scripted bot, fitted to stock CS2 bots (weak: it lands 11-20%
   of its shots);
-- `scripted_v3` / `scripted_v2` / `scripted_v1`: the scripted sim teacher (`cs2rl.sim.scripted_teacher`);
+- `scripted_v4` / `scripted_v3` / `scripted_v2` / `scripted_v1`: the scripted sim teacher (`cs2rl.sim.scripted_teacher`);
 - `league`: a frozen earlier checkpoint of the learner, acting greedily on each enemy's own
   legal observation (self-play).
 
@@ -24,7 +24,7 @@ import numpy as np
 from cs2rl.sim.env import GF, PF, FastSimConfig, FastSimVecEnv
 from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, scripted_action_for_slot
 
-KINDS = ("fitted", "scripted_v2", "scripted_v1", "league", "scripted_v3")
+KINDS = ("fitted", "scripted_v2", "scripted_v1", "league", "scripted_v3", "scripted_v4")
 # (pitch degrees [N], yaw degrees [N], buttons [N, 12]) for observations [N, D]
 LeagueActor = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]
 
@@ -32,7 +32,7 @@ LeagueActor = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]
 class OpponentPoolEnv(FastSimVecEnv):
     def __init__(self, cfg: FastSimConfig, shares: Mapping[str, float], *, teammates: str = "scripted_v2", seed: int = 0) -> None:
         super().__init__(cfg)
-        if teammates not in ("fitted", "scripted_v2", "scripted_v1", "scripted_v3"):
+        if teammates not in ("fitted", "scripted_v2", "scripted_v1", "scripted_v3", "scripted_v4"):
             raise ValueError(f"teammates: {teammates}")
         self.teammates = teammates
         self._rng = np.random.default_rng(seed)
@@ -40,6 +40,7 @@ class OpponentPoolEnv(FastSimVecEnv):
             "scripted_v2": ScriptedTeacherConfig(aim_height=61.0, version=2),
             "scripted_v1": ScriptedTeacherConfig(aim_height=61.0),
             "scripted_v3": ScriptedTeacherConfig(aim_height=61.0, version=3),
+            "scripted_v4": ScriptedTeacherConfig(aim_height=61.0, version=4),
         }
         self.league: list[LeagueActor] = []
         self.kind = np.zeros(self.num_envs, dtype=np.int64)

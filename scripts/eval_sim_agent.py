@@ -36,6 +36,7 @@ _trainer = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_trainer)
 
 SCRIPTED = {
+    "scripted_v4": ScriptedTeacherConfig(aim_height=61.0, version=4),
     "scripted_v3": ScriptedTeacherConfig(aim_height=61.0, version=3),
     "scripted_v2": ScriptedTeacherConfig(aim_height=61.0, version=2),
     "scripted_v1": ScriptedTeacherConfig(aim_height=61.0),

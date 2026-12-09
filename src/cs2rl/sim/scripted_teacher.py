@@ -33,6 +33,10 @@ Version 3 is version 2 without that: it walks to its legal goal (the simulator's
 has already walked there and found nobody; else the scenario's enemy spawn points and then
 a fixed list of map points (A site, B site, mid, CT spawn, T spawn), moving on each time one
 is reached. Everything it does follows from what a player knows.
+
+Version 4 is version 3 firing as soon as it is slow enough to be accurate (73 u/s) instead
+of almost stopped (30 u/s). A learned agent found the earlier shot; the looser gate takes
+the script from 50% to 62% against version 2 with both seats averaged.
 - It aims at the first part of the enemy in its clear sight (head, chest, knees, then the
   body's edge) instead of always at `aim_height`, which can be behind cover.
 - Every turn is an exact action-space bin (walking rounds toward zero so it cannot
@@ -79,6 +83,9 @@ class ScriptedTeacherConfig:
     version: int = 1  # 2 = human-shaped view movement (module docstring); needs a look point
     aim_first: int = 0  # body point to aim at when it shows: 0 head, 1 chest, 2 knees
     fire_max_speed: float = 30.0  # units/s; hold fire while moving faster (version 2)
+    # Version 4: the game adds no movement inaccuracy below 34% of the weapon's top speed (73 u/s
+    # for the AK-47, 76.5 for the M4A4), so there is nothing to gain from waiting longer.
+    fire_max_speed_v4: float = 73.0
     fire_max_turn_deg: float = 8.0  # no shot on the step of a larger turn: flick, then fire (version 2)
     # Half the rendered field of view (live: 106.26 x 73.74 degrees). Version 2 treats an enemy
     # as in sight only inside it.
@@ -181,7 +188,7 @@ def scripted_action_arrays(
     fire = has_target & on_target & (me[:, PF["reloading"]] == 0)
     if v2:
         speed = np.hypot(me[:, PF["vel"]], me[:, PF["vel"] + 1])
-        fire &= speed <= cfg.fire_max_speed
+        fire &= speed <= (cfg.fire_max_speed_v4 if cfg.version >= 4 else cfg.fire_max_speed)
         fire &= np.hypot(err_yaw, err_pitch) <= cfg.fire_max_turn_deg
         # Same test against the body itself (nearer of head and chest, no punch): a shot at
         # a knee or a shoulder showing past cover must not read as fire far off the enemy.
