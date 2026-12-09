@@ -423,6 +423,17 @@ impl NavMesh {
             .map(|(w, l)| (w.to_array(), l.to_array()))
     }
 
+    /// Edges the flood fill proposed and walking with the movement code rejected, flat
+    /// `[m*6]` (from xyz, to xyz).
+    fn pruned_edges(&self) -> Vec<f32> {
+        self.nav.pruned.iter().flat_map(|(a, b)| [a.x, a.y, a.z, b.x, b.y, b.z]).collect()
+    }
+
+    #[getter]
+    fn num_edges(&self) -> usize {
+        self.nav.num_edges()
+    }
+
     /// All node positions, flat `[n*3]` (for plotting and tests).
     fn nodes(&self) -> Vec<f32> {
         self.nav.nodes.iter().flat_map(|p| p.to_array()).collect()

@@ -11,8 +11,8 @@ sees the same state can reproduce it.
 Version 2 (`ScriptedTeacherConfig(version=2)`) changes how the view moves, to the shape of
 human play (most steps no turn, a tail of large ones), and what it aims at:
 
-- Walking: the view rests on the path's look point (`Navigator.route`: the next corner, or
-  the enemy's position once the whole path is in sight) and moves only when it is more than
+- Walking: the view rests on the path's look point (`Navigator.route`: the next corner;
+  always a node of the path, never the enemy itself) and moves only when it is more than
   `walk_deadband_deg` off, by a share of the error that grows to all of it at
   `walk_full_deg`, capped at `walk_turn_cap`. The feet
   go to the walk point with whichever of the eight key directions is nearest, so walking no
@@ -24,6 +24,9 @@ human play (most steps no turn, a tail of large ones), and what it aims at:
   turn larger than `fire_max_turn_deg`.
 - An enemy is in sight only inside the rendered field of view (`enemies_in_view`), not
   anywhere it has a clear line to. An enemy behind it is walked toward like a hidden one.
+
+What is left that a student cannot infer: with no enemy in view it walks toward the nearest
+enemy's true position, and its view follows that direction of travel.
 - It aims at the first part of the enemy in its clear sight (head, chest, knees, then the
   body's edge) instead of always at `aim_height`, which can be behind cover.
 - Every turn is an exact action-space bin (walking rounds toward zero so it cannot

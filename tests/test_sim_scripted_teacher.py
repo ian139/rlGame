@@ -93,7 +93,9 @@ def test_route_look_point_is_in_sight_and_aim_points_are_visible_body_points() -
         env.core.ego_routes(walk, look)
         env.core.ego_waypoints(old)
         env.core.ego_aim_points(aim)
-        np.testing.assert_array_equal(walk, old)  # the walk point is the version 1 waypoint
+        # The walk point is the version 1 waypoint, or a nearer path node where the path bends.
+        ego = env.players[:, 0, PF["pos"] : PF["pos"] + 3]
+        assert (np.linalg.norm(walk - ego, axis=1) <= np.linalg.norm(old - ego, axis=1) + 0.5).all()
         me = env.players[:, 0]
         alive = me[:, PF["alive"]] > 0
         eye = me[:, PF["pos"] : PF["pos"] + 3] + [0.0, 0.0, 64.0]

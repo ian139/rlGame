@@ -99,3 +99,20 @@ def test_waypoint_rejects_positions_off_the_map() -> None:
     assert nav.waypoint(T_SPAWN, (9000.0, 9000.0, 0.0)) is None
     assert nav.waypoint(T_SPAWN, T_SPAWN) is not None
     assert get_navigator() is nav  # cached per process
+
+
+def test_edges_a_player_cannot_walk_are_pruned() -> None:
+    """The flood fill lets ledges above step height through as ramps; walking each edge removes them."""
+    nav = get_navigator()
+    pruned = np.asarray(nav.pruned_edges(), dtype=np.float32)
+    assert 300 < len(pruned) < 0.03 * (nav.num_edges + len(pruned)), len(pruned)
+    rise = pruned[:, 5] - pruned[:, 2]
+    assert (rise > 18.0).mean() > 0.9
+    # The ledge of the raised platform on A site, where the scripted teacher used to get stuck.
+    spot = np.hypot(pruned[:, 0] - 1232.0, pruned[:, 1] - 2384.0) < 1.0
+    assert spot.any() and (rise[spot] > 18.0).all()
+    # A route never asks for more than the walk point `waypoint` gives, and looks at a path node.
+    walk, look = nav.route(T_SPAWN, A_SITE)
+    old = nav.waypoint(T_SPAWN, A_SITE)
+    assert np.hypot(walk[0] - T_SPAWN[0], walk[1] - T_SPAWN[1]) <= np.hypot(old[0] - T_SPAWN[0], old[1] - T_SPAWN[1]) + 0.5
+    assert nav.nearest(look) == look

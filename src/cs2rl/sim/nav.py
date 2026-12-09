@@ -44,6 +44,21 @@ class Navigator:
     def num_nodes(self) -> int:
         return int(self._nav.num_nodes)
 
+    @property
+    def num_edges(self) -> int:
+        """Directed edges left after pruning."""
+        return int(self._nav.num_edges)
+
+    def pruned_edges(self) -> np.ndarray:
+        """Edges removed because a player could not walk them, `[m, 6]` (from xyz, to xyz).
+
+        The graph is built from hull traces and then every edge is walked with the
+        simulator's movement code (stand on the from node, hold forward toward the to node);
+        edges that do not arrive are dropped. On Dust2 that is about 1% of edges, almost all
+        ledges higher than a step.
+        """
+        return np.asarray(self._nav.pruned_edges(), dtype=np.float32).reshape(-1, 6)
+
     def nodes(self) -> np.ndarray:
         """All graph node positions, `[n,3]`."""
         return np.asarray(self._nav.nodes(), dtype=np.float32).reshape(-1, 3)
@@ -71,10 +86,12 @@ class Navigator:
     def route(self, start: Point, goal: Point, lookahead: int = 3, look_nodes: int = 48) -> tuple[Point, Point] | None:
         """`(walk point, look point)` for walking from `start` to `goal`.
 
-        The walk point is `waypoint(start, goal, lookahead)`. The look point is where to rest
-        the view meanwhile: the farthest point of the path (up to `look_nodes` cells ahead)
-        in unbroken sight from standing eye height, which is the next corner, or `goal` when
-        the whole path is in sight. Both are feet positions. None when there is no path.
+        The walk point is the path node `lookahead` cells on, or a nearer one where the path
+        bends before that, so walking straight at it never cuts a corner. The look point is
+        where to rest the view meanwhile: the farthest path node (up to `look_nodes` cells
+        ahead) in unbroken sight from standing eye height, i.e. the next corner. It is always
+        a node of the path, never `goal` itself. Both are feet positions. None when there is
+        no path.
         """
         out = self._nav.route(
             [float(v) for v in start], [float(v) for v in goal], int(lookahead), int(look_nodes)
