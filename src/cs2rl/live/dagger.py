@@ -2169,14 +2169,27 @@ class LiveDAggerTrainer:
             out["rgb"] = buf.context_slice("rgb", ctx_s, e).copy()
         return out
 
-    def dagger_update(self) -> dict[str, float]:
-        """Run `cfg.dagger_epochs` supervised teacher + aux grounding updates."""
+    def dagger_update(
+        self,
+        chunks: Sequence[dict[str, np.ndarray]] | None = None,
+        *,
+        persist: bool = True,
+    ) -> dict[str, float]:
+        """Run `cfg.dagger_epochs` supervised teacher + aux grounding updates.
+
+        By default the update trains on the current rollout buffers and then persists those chunks
+        for replay. Passing `chunks` trains on that fixed list instead (e.g. a fixed-set overfit
+        check), and `persist=False` keeps them out of the replay store.
+        """
         cur_chunks: list[dict[str, np.ndarray]] = []
-        for buf in self.buffers:
-            if buf.size == 0:
-                continue
-            for ctx_s, ts, e in buf.build_context_chunks(self.cfg.chunk_len, self.cfg.context_len):
-                cur_chunks.append(self._extract_chunk_dict(buf, ctx_s, ts, e))
+        if chunks is not None:
+            cur_chunks = list(chunks)
+        else:
+            for buf in self.buffers:
+                if buf.size == 0:
+                    continue
+                for ctx_s, ts, e in buf.build_context_chunks(self.cfg.chunk_len, self.cfg.context_len):
+                    cur_chunks.append(self._extract_chunk_dict(buf, ctx_s, ts, e))
 
         if not cur_chunks:
             return {}
@@ -2582,7 +2595,7 @@ class LiveDAggerTrainer:
                             diag_tdir_hits += int((dot > 0.0).sum().item())
                             diag_tdir_total += int(tdir_mask.sum().item())
 
-        if self._replay_enabled:
+        if self._replay_enabled and persist:
             novis_p = float(self.cfg.replay_novis_keep_prob)
             for ch in cur_chunks:
                 has_vis = bool((ch["aux_enemy_los"] > 0.5).any())

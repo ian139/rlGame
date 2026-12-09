@@ -4403,3 +4403,126 @@ def test_decode_eval_action_expected_aim_picks_bin_nearest_expected_angle() -> N
         decode_eval_action(
             outputs, aim_mode="mean", pitch_centers=centers, yaw_centers=centers
         )
+
+
+def test_dagger_update_on_fixed_chunks_trains_without_persisting(tmp_path: Path) -> None:
+    """`dagger_update(chunks=..., persist=False)` trains on the given list only and writes no replay."""
+    from cs2rl.live.dagger import LiveDAggerConfig, LiveDAggerTrainer
+    from cs2rl.live.x11_bridge import X11BridgeConfig
+
+    torch.manual_seed(0)
+    h, w = 28, 28
+    policy = VisualActionPolicy(
+        VisualActionPolicyConfig(
+            backbone="dinov2_s",
+            pretrained=False,
+            img_height=h,
+            img_width=w,
+            spatial_pool_h=2,
+            spatial_pool_w=2,
+            d_model=64,
+            n_heads=4,
+            n_layers=1,
+            use_spatial_aim_readout=False,
+            use_aux_heads=False,
+            freeze_backbone=False,
+            disable_prev_action=True,
+        )
+    )
+
+    class _DummyBridge:
+        cfg = X11BridgeConfig(target_width=w, target_height=h)
+
+        def capture_rgb(self) -> np.ndarray:
+            return np.zeros((h, w, 3), dtype=np.uint8)
+
+        def apply_action(self, **kwargs: Any) -> None:
+            pass
+
+        def release_all_inputs(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _DummyServer:
+        def health(self) -> dict[str, Any]:
+            return {"ok": True, "human_players": 1}
+
+        def send_command(self, cmd: str) -> None:
+            pass
+
+    env = LiveCS2Env(
+        LiveCS2EnvConfig(use_combat_scenarios=False),
+        server_client=_DummyServer(),  # type: ignore[arg-type]
+        client_bridge=_DummyBridge(),  # type: ignore[arg-type]
+    )
+    store_dir = tmp_path / "store"
+    trainer = LiveDAggerTrainer(
+        VectorizedLiveCS2Env([env]),
+        LiveDAggerConfig(
+            output_dir=str(tmp_path / "run"),
+            context_len=2,
+            chunk_len=4,
+            minibatch_chunks=4,
+            dagger_epochs=10,
+            lr=3e-3,
+            freeze_backbone=False,
+            compile_backbone=False,
+            precision="fp32",
+            replay_persist=True,
+            replay_persist_dir=str(store_dir),
+            aux_heatmap_weight=0.0,
+            aim_novis_weight=1.0,
+            select_best_by_in_run_eval=False,
+        ),
+        policy=policy,
+        device="cpu",
+    )
+    vis_on = LiveVisibilityTargets(
+        heatmap=np.zeros((2, 2), dtype=np.float32),
+        enemy_los=True,
+        crosshair_on_enemy=False,
+        target_delta_pitch=0.0,
+        target_delta_yaw=0.0,
+        target_dx_norm=0.0,
+        target_dy_norm=0.0,
+        nearest_visible_dist=500.0,
+        visible_enemy_count=1,
+    )
+    buf = trainer.buffers[0]
+    for rep in range(4):
+        img = np.zeros((h, w, 3), dtype=np.uint8)
+        img[(rep % 2) * 14 : (rep % 2) * 14 + 14, :, :] = 255
+        act = {
+            "pitch_bin": 24 + 16 * (rep % 2),
+            "yaw_bin": 32,
+            "delta_pitch": 0.0,
+            "delta_yaw": 0.0,
+            "buttons": np.zeros((12,), dtype=np.float32),
+            "weapon_class": 0,
+        }
+        for step in range(4):
+            buf.add(
+                obs={"rgb": img},
+                teacher_action=act,
+                prev_action=None,
+                vis_targets=vis_on,
+                done=(step == 3),
+                episode_start=(step == 0),
+                used_teacher=True,
+            )
+    chunks = [
+        trainer._extract_chunk_dict(buf, c, s, e) for c, s, e in buf.build_context_chunks(4, 2)
+    ]
+    assert len(chunks) == 4
+    # The fixed list is the whole training set: emptying the buffer must not matter.
+    buf.reset()
+    before = trainer.update_idx
+    stats = trainer.dagger_update(chunks=chunks[:2], persist=False)
+    assert trainer.update_idx == before + 1
+    assert np.isfinite(stats["total_loss"]) and stats["total_loss"] > 0.0
+    assert not list(store_dir.glob("chunk_*.npz"))
+    # The default path still persists what it trained on.
+    trainer.dagger_update(chunks=chunks[2:])
+    assert len(list(store_dir.glob("chunk_*.npz"))) == 2
