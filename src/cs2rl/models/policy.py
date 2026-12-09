@@ -1137,39 +1137,68 @@ def compute_policy_losses(
     aux_total = zero_scalar
 
     if aux_enabled:
-        # 1. Spatial enemy heatmap (max-pooled to 18x32 token grid).
-        if (
-            w_heatmap > 0.0
-            and "aux_enemy_heatmap_logits" in outputs
-            and "enemy_mask" in batch
-            and batch["enemy_mask"] is not None
-        ):
+        vis = batch.get("visibility")
+        vis_mask = valid_mask
+        if isinstance(vis, dict) and "annotated" in vis and vis["annotated"] is not None:
+            vis_mask = vis_mask & vis["annotated"].to(device=device, dtype=torch.bool)
+        vis_mask_f = vis_mask.to(dtype=torch.float32)
+        vis_denom = vis_mask_f.sum().clamp_min(1.0)
+
+        # 1. Spatial enemy heatmap (max-pooled enemy_mask, or rasterized unoccluded visibility boxes).
+        if w_heatmap > 0.0 and "aux_enemy_heatmap_logits" in outputs:
             hm_logits = outputs["aux_enemy_heatmap_logits"]
             gh, gw = hm_logits.shape[-2:]
-            enemy_mask = batch["enemy_mask"].to(device=device, dtype=torch.float32)
-            h_img, w_img = enemy_mask.shape[-2:]
-            pooled = F.adaptive_max_pool2d(
-                enemy_mask.reshape(-1, 1, h_img, w_img), (gh, gw)
-            ).reshape(*leading_shape, gh, gw)
-            hm_target = (pooled > 0.5).to(dtype=torch.float32)
-            pos_w_t = torch.tensor([hm_pos_w], device=device, dtype=torch.float32)
-            hm_raw = F.binary_cross_entropy_with_logits(
-                hm_logits, hm_target, pos_weight=pos_w_t, reduction="none"
-            )
-            hm_mask_f = valid_mask.unsqueeze(-1).unsqueeze(-1).to(dtype=torch.float32)
-            aux_heatmap_loss = (hm_raw * hm_mask_f).sum() / (
-                valid_mask.to(torch.float32).sum() * (gh * gw)
-            ).clamp_min(1.0)
-            aux_total = aux_total + w_heatmap * aux_heatmap_loss
+            hm_target: torch.Tensor | None = None
+            hm_valid_mask: torch.Tensor = valid_mask
+            if "enemy_mask" in batch and batch["enemy_mask"] is not None:
+                enemy_mask = batch["enemy_mask"].to(device=device, dtype=torch.float32)
+                h_img, w_img = enemy_mask.shape[-2:]
+                pooled = F.adaptive_max_pool2d(
+                    enemy_mask.reshape(-1, 1, h_img, w_img), (gh, gw)
+                ).reshape(*leading_shape, gh, gw)
+                hm_target = (pooled > 0.5).to(dtype=torch.float32)
+            elif (
+                isinstance(vis, dict)
+                and "boxes" in vis
+                and vis["boxes"] is not None
+                and "box_valid" in vis
+                and vis["box_valid"] is not None
+            ):
+                boxes = vis["boxes"].to(device=device, dtype=torch.float32)
+                active = vis["box_valid"].to(device=device, dtype=torch.bool)
+                if "enemy_visible" in vis and vis["enemy_visible"] is not None:
+                    active = active & vis["enemy_visible"].to(device=device, dtype=torch.bool)
+                elif "is_enemy" in vis and vis["is_enemy"] is not None:
+                    active = active & vis["is_enemy"].to(device=device, dtype=torch.bool)
+                active = active & (boxes[..., 2] > boxes[..., 0]) & (boxes[..., 3] > boxes[..., 1])
 
-        vis = batch.get("visibility")
+                n_slots = boxes.shape[-2]
+                boxes_flat = boxes.reshape(-1, n_slots, 4)
+                active_flat = active.reshape(-1, n_slots)
+                x_edges = torch.linspace(0.0, 1.0, gw + 1, device=device, dtype=torch.float32)
+                y_edges = torch.linspace(0.0, 1.0, gh + 1, device=device, dtype=torch.float32)
+                ox = (boxes_flat[..., 0:1] < x_edges[1:].view(1, 1, gw)) & (
+                    boxes_flat[..., 2:3] > x_edges[:-1].view(1, 1, gw)
+                )
+                oy = (boxes_flat[..., 1:2] < y_edges[1:].view(1, 1, gh)) & (
+                    boxes_flat[..., 3:4] > y_edges[:-1].view(1, 1, gh)
+                )
+                hit = active_flat.unsqueeze(-1).unsqueeze(-1) & oy.unsqueeze(-1) & ox.unsqueeze(-2)
+                hm_target = hit.any(dim=1).to(dtype=torch.float32).reshape(*leading_shape, gh, gw)
+                hm_valid_mask = vis_mask
+
+            if hm_target is not None:
+                pos_w_t = torch.tensor([hm_pos_w], device=device, dtype=torch.float32)
+                hm_raw = F.binary_cross_entropy_with_logits(
+                    hm_logits, hm_target, pos_weight=pos_w_t, reduction="none"
+                )
+                hm_mask_f = hm_valid_mask.unsqueeze(-1).unsqueeze(-1).to(dtype=torch.float32)
+                aux_heatmap_loss = (hm_raw * hm_mask_f).sum() / (
+                    hm_valid_mask.to(torch.float32).sum() * (gh * gw)
+                ).clamp_min(1.0)
+                aux_total = aux_total + w_heatmap * aux_heatmap_loss
+
         if isinstance(vis, dict):
-            vis_mask = valid_mask
-            if "annotated" in vis and vis["annotated"] is not None:
-                vis_mask = vis_mask & vis["annotated"].to(device=device, dtype=torch.bool)
-            vis_mask_f = vis_mask.to(dtype=torch.float32)
-            vis_denom = vis_mask_f.sum().clamp_min(1.0)
-
             # 2. Unoccluded enemy LOS classifier.
             if (
                 w_los > 0.0

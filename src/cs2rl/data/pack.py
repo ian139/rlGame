@@ -242,13 +242,19 @@ def _read_clip_vitals_and_weapon(
 
     sample_indices = np.arange(steps, dtype=np.int64) * stride
 
-    _, tar_path, tar_index = reader.hub.find_shard_for_sample(match_id, sample_key)
-    member = f"{sample_key}.states.npy"
-    if member not in tar_index:
-        return vitals, weapon_cls, vitals_valid
+    if bool(getattr(reader.hub, "use_range_fetch", False)):
+        if not reader.hub.has_member(match_id, sample_key, "states.npy"):
+            return vitals, weapon_cls, vitals_valid
+        raw_states = reader.hub.fetch_member_bytes(match_id, sample_key, "states.npy")
+    else:
+        _, tar_path, tar_index = reader.hub.find_shard_for_sample(match_id, sample_key)
+        member = f"{sample_key}.states.npy"
+        if member not in tar_index:
+            return vitals, weapon_cls, vitals_valid
+        off, sz = tar_index[member]
+        raw_states = reader.hub.read_tar_bytes(tar_path, off, sz)
 
-    off, sz = tar_index[member]
-    arr = np.load(io.BytesIO(reader.hub.read_tar_bytes(tar_path, off, sz)), allow_pickle=False)
+    arr = np.load(io.BytesIO(raw_states), allow_pickle=False)
     if start_frame >= len(arr):
         return vitals, weapon_cls, vitals_valid
 
@@ -533,11 +539,15 @@ def pack_windows_to_shards(
     else:
         spec_meta_pairs = [(spec, {}) for spec in windows]
 
-    can_read_hub_states = (
-        include_vitals
-        and hasattr(reader, "hub")
-        and hasattr(reader.hub, "find_shard_for_sample")
-        and hasattr(reader.hub, "read_tar_bytes")
+    can_read_hub_states = include_vitals and hasattr(reader, "hub") and (
+        (
+            bool(getattr(reader.hub, "use_range_fetch", False))
+            and hasattr(reader.hub, "fetch_member_bytes")
+        )
+        or (
+            hasattr(reader.hub, "find_shard_for_sample")
+            and hasattr(reader.hub, "read_tar_bytes")
+        )
     )
 
     manifest_rows: list[dict[str, Any]] = []
@@ -942,10 +952,21 @@ class ShardGroupedSampler(Sampler[int]):
 class PackedShardDataset(Dataset):
     """Fast local Dataset backed by compact H.264 + NPZ shards with an LRU decoded-shard ring cache."""
 
-    def __init__(self, shard_dir: str | Path, *, cache_shards: int = 2):
+    def __init__(
+        self,
+        shard_dir: str | Path,
+        *,
+        cache_shards: int = 2,
+        crop_steps: int | None = None,
+        crop_mode: str = "random",
+    ):
         self.shard_root = Path(shard_dir).resolve()
         self.manifest = pd.read_parquet(self.shard_root / "manifest.parquet").reset_index(drop=True)
         self.cache_shards = max(1, int(cache_shards))
+        self.crop_steps = int(crop_steps) if crop_steps is not None else None
+        if crop_mode not in ("random", "center"):
+            raise ValueError(f"Unsupported crop_mode: {crop_mode!r}")
+        self.crop_mode = crop_mode
         self._cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     def __len__(self) -> int:
@@ -989,35 +1010,45 @@ class PackedShardDataset(Dataset):
         entry = self._load_shard(shard_name, v, t, has_rgb)
         labels = entry["labels"]
 
+        if self.crop_steps is not None and 0 < self.crop_steps < t:
+            max_off = t - self.crop_steps
+            if self.crop_mode == "center":
+                t0 = max_off // 2
+            else:
+                t0 = int(torch.randint(0, max_off + 1, (1,)).item())
+            tsl = slice(t0, t0 + self.crop_steps)
+        else:
+            tsl = slice(None)
+
         out: dict[str, Any] = {
             "match_id": str(row["match_id"]),
             "round_idx": int(row["round_idx"]),
             "sample_key": str(row["sample_key"]),
-            "valid_frames": torch.from_numpy(labels["valid_frames"][local_i].copy()),
-            "ticks": torch.from_numpy(labels["ticks"][local_i].copy()),
+            "valid_frames": torch.from_numpy(labels["valid_frames"][local_i, :, tsl].copy()),
+            "ticks": torch.from_numpy(labels["ticks"][local_i, tsl].copy()),
             "pov_ids": torch.from_numpy(labels["pov_ids"][local_i].astype(np.int64)),
             "player_ids": torch.from_numpy(labels["player_ids"][local_i].astype(np.int64)),
         }
         if entry["rgb"] is not None:
-            out["rgb"] = torch.from_numpy(entry["rgb"][local_i].copy())
+            out["rgb"] = torch.from_numpy(entry["rgb"][local_i, :, tsl].copy())
         if entry["enemy_mask"] is not None:
-            out["enemy_mask"] = torch.from_numpy(entry["enemy_mask"][local_i].copy())
+            out["enemy_mask"] = torch.from_numpy(entry["enemy_mask"][local_i, :, tsl].copy())
         if "states" in labels:
-            out["states"] = torch.from_numpy(labels["states"][local_i].astype(np.float32))
+            out["states"] = torch.from_numpy(labels["states"][local_i, :, tsl].astype(np.float32))
         if "cameras" in labels:
-            out["cameras"] = torch.from_numpy(labels["cameras"][local_i].copy())
-            out["camera_valid"] = torch.from_numpy(labels["camera_valid"][local_i].copy())
+            out["cameras"] = torch.from_numpy(labels["cameras"][local_i, :, tsl].copy())
+            out["camera_valid"] = torch.from_numpy(labels["camera_valid"][local_i, :, tsl].copy())
 
         # Label-only auxiliary vital and weapon supervision targets (never policy inputs).
         if "vitals" in labels:
-            out["vitals"] = torch.from_numpy(labels["vitals"][local_i].astype(np.float32))
+            out["vitals"] = torch.from_numpy(labels["vitals"][local_i, :, tsl].astype(np.float32))
         if "active_weapon_class" in labels:
-            out["active_weapon_class"] = torch.from_numpy(labels["active_weapon_class"][local_i].astype(np.int64))
+            out["active_weapon_class"] = torch.from_numpy(labels["active_weapon_class"][local_i, :, tsl].astype(np.int64))
         if "vitals_valid" in labels:
-            out["vitals_valid"] = torch.from_numpy(labels["vitals_valid"][local_i].astype(np.bool_).copy())
+            out["vitals_valid"] = torch.from_numpy(labels["vitals_valid"][local_i, :, tsl].astype(np.bool_).copy())
 
         actions = {
-            k[len("actions__") :]: torch.from_numpy(labels[k][local_i].copy())
+            k[len("actions__") :]: torch.from_numpy(labels[k][local_i, :, tsl].copy())
             for k in labels
             if k.startswith("actions__")
         }
@@ -1026,7 +1057,7 @@ class PackedShardDataset(Dataset):
 
         visibility = {
             k[len("visibility__") :]: torch.from_numpy(
-                labels[k][local_i].astype(np.float32) if k.endswith("boxes") else labels[k][local_i].copy()
+                labels[k][local_i, :, tsl].astype(np.float32) if k.endswith("boxes") else labels[k][local_i, :, tsl].copy()
             )
             for k in labels
             if k.startswith("visibility__")

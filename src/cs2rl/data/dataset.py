@@ -153,6 +153,8 @@ class CounterStrikeReader:
 
         self._clips_by_key: dict[str, pd.Series] | None = None
         self._round_pov_teams: dict[tuple[str, int], dict[int, str]] = {}
+        self._vis_cache_match_id: str | None = None
+        self._vis_cache: dict[tuple[int, int], dict[int, list]] = {}
 
     def _clip_row(self, sample_key: str) -> pd.Series:
         if self._clips_by_key is None:
@@ -197,6 +199,30 @@ class CounterStrikeReader:
                 valid[at] = True
         return cams, valid
 
+    def _load_match_visibility(self, match_id: str) -> dict[tuple[int, int], dict[int, list]]:
+        if self._vis_cache_match_id == match_id:
+            return self._vis_cache
+        path = self.hub.download_table(match_id, "visibility")
+        table = pq.read_table(
+            path,
+            columns=["round_idx", "pov_idx", "frame_idx", "players"],
+        )
+        by_rp: dict[tuple[int, int], dict[int, list]] = {}
+        r_col = table["round_idx"].to_pylist()
+        p_col = table["pov_idx"].to_pylist()
+        f_col = table["frame_idx"].to_pylist()
+        pl_col = table["players"].to_pylist()
+        for r, p, f, pls in zip(r_col, p_col, f_col, pl_col):
+            key = (int(r), int(p))
+            frames_map = by_rp.get(key)
+            if frames_map is None:
+                frames_map = {}
+                by_rp[key] = frames_map
+            frames_map[int(f)] = pls or ()
+        self._vis_cache_match_id = match_id
+        self._vis_cache = by_rp
+        return by_rp
+
     def _read_visibility(
         self, match_id: str, round_idx: int, pov_idx: int, start: int, length: int
     ) -> dict[str, np.ndarray]:
@@ -205,17 +231,9 @@ class CounterStrikeReader:
         When `self.filter_occluded_boxes` is True, masks out occluded/wallhack boxes so only
         `(visible | line_of_sight) & ~smoke_possible` boxes have `box_valid == True`.
         """
-        path = self.hub.download_table(match_id, "visibility")
-        table = pq.read_table(
-            path,
-            columns=["round_idx", "pov_idx", "frame_idx", "camera_known", "players"],
-            filters=[
-                ("round_idx", "==", int(round_idx)),
-                ("pov_idx", "==", int(pov_idx)),
-                ("frame_idx", ">=", int(start)),
-                ("frame_idx", "<", int(start + length)),
-            ],
-        )
+        by_rp = self._load_match_visibility(match_id)
+        frames_map = by_rp.get((int(round_idx), int(pov_idx)), {})
+
         boxes = np.zeros((length, 10, 4), dtype=np.float32)
         box_valid = np.zeros((length, 10), dtype=bool)
         visible = np.zeros((length, 10), dtype=bool)
@@ -225,12 +243,13 @@ class CounterStrikeReader:
         annotated = np.zeros(length, dtype=bool)
 
         scale = np.array([SOURCE_WIDTH, SOURCE_HEIGHT, SOURCE_WIDTH, SOURCE_HEIGHT], dtype=np.float32)
-        for row in table.to_pylist():
-            at = int(row["frame_idx"]) - start
-            if not (0 <= at < length):
+        for at in range(length):
+            fidx = int(start) + at
+            pls = frames_map.get(fidx)
+            if pls is None:
                 continue
             annotated[at] = True
-            for pl in row["players"] or ():
+            for pl in pls:
                 slot = int(pl["player_id"])
                 if not (0 <= slot < 10):
                     continue
@@ -286,14 +305,26 @@ class CounterStrikeReader:
         steps = num_frames // stride
         sample_indices = np.arange(0, num_frames, stride)
 
-        shard_row, tar_path, tar_index = self.hub.find_shard_for_sample(match_id, sample_key)
+        use_range = bool(getattr(self.hub, "use_range_fetch", False))
+        shard_row = None
+        tar_path = None
+        tar_index = None
+        if not use_range:
+            shard_row, tar_path, tar_index = self.hub.find_shard_for_sample(match_id, sample_key)
+
+        def _get_member(member_name: str) -> bytes:
+            if use_range:
+                return self.hub.fetch_member_bytes(match_id, sample_key, member_name)
+            assert tar_path is not None and tar_index is not None
+            off, sz = tar_index[f"{sample_key}.{member_name}"]
+            return self.hub.read_tar_bytes(tar_path, off, sz)
+
         valid_frames = np.ones((1, steps), dtype=bool)
 
         # Read states whenever requested OR needed to mask out post-death ragdoll frames.
         sub_states: np.ndarray | None = None
         if "states" in modalities or self.mask_dead_frames:
-            off, sz = tar_index[f"{sample_key}.states.npy"]
-            arr = np.load(io.BytesIO(self.hub.read_tar_bytes(tar_path, off, sz)), allow_pickle=False)
+            arr = np.load(io.BytesIO(_get_member("states.npy")), allow_pickle=False)
             sub_states = arr[start_frame : start_frame + num_frames][sample_indices]
             if self.mask_dead_frames:
                 alive = sub_states["player_alive"].astype(np.uint8)
@@ -313,16 +344,14 @@ class CounterStrikeReader:
         }
 
         if "rgb" in modalities:
-            off, sz = tar_index[f"{sample_key}.rgb.mp4"]
-            raw = self.hub.read_tar_bytes(tar_path, off, sz)
+            raw = _get_member("rgb.mp4")
             frames = _decode_video_window(
                 raw, start_frame, num_frames, fps, pixel_format="rgb24", width=self.width, height=self.height
             )
             out["rgb"] = np.transpose(frames[sample_indices], (0, 3, 1, 2))[None, ...]
 
         if "actions" in modalities:
-            off, sz = tar_index[f"{sample_key}.actions.npy"]
-            arr = np.load(io.BytesIO(self.hub.read_tar_bytes(tar_path, off, sz)), allow_pickle=False)
+            arr = np.load(io.BytesIO(_get_member("actions.npy")), allow_pickle=False)
             agg = aggregate_actions(arr[start_frame : start_frame + num_frames], stride)
             enc = self.action_space.encode_batch(
                 agg["delta_pitch"], agg["delta_yaw"], agg["buttons"], agg["weapon_select"]
@@ -342,13 +371,17 @@ class CounterStrikeReader:
             out["states"] = encode_state_vector(sub_states)[None, ...]
 
         if "masks" in modalities or "enemy_mask" in modalities:
-            masks_rel = shard_row.get("masks_file")
-            if pd.isna(masks_rel):
-                raise ValueError(f"No companion masks shard available for {sample_key}")
-            masks_tar = self.hub.download(str(masks_rel))
-            masks_idx = self.hub.tar_member_index(masks_tar)
-            off, sz = masks_idx[f"{sample_key}.masks.mkv"]
-            raw = self.hub.read_tar_bytes(masks_tar, off, sz)
+            if use_range:
+                raw = self.hub.fetch_member_bytes(match_id, sample_key, "masks.mkv")
+            else:
+                assert shard_row is not None
+                masks_rel = shard_row.get("masks_file")
+                if pd.isna(masks_rel):
+                    raise ValueError(f"No companion masks shard available for {sample_key}")
+                masks_tar = self.hub.download(str(masks_rel))
+                masks_idx = self.hub.tar_member_index(masks_tar)
+                off, sz = masks_idx[f"{sample_key}.masks.mkv"]
+                raw = self.hub.read_tar_bytes(masks_tar, off, sz)
             # Decode at native 1280x720 first so max-pooled enemy masks have 0% distant-enemy dropout.
             full_masks = _decode_video_window(raw, start_frame, num_frames, fps, pixel_format="gray")[
                 sample_indices

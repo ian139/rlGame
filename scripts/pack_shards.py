@@ -267,6 +267,8 @@ def mine_windows_for_pack(
     frames: list[pd.DataFrame] = []
     if event_types:
         for mid in selected_matches:
+            if getattr(hub, "use_range_fetch", False):
+                hub.download_table(mid, "events")
             ev_df = miner.mine_match_events(
                 mid,
                 window_frames=window_frames,
@@ -279,6 +281,8 @@ def mine_windows_for_pack(
 
     if include_los:
         for mid in selected_matches:
+            if getattr(hub, "use_range_fetch", False):
+                hub.download_table(mid, "visibility")
             los_df = miner.mine_enemy_los_windows(
                 mid,
                 window_frames=window_frames,
@@ -398,6 +402,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--height", type=int, default=252)
     parser.add_argument("--fps", type=int, default=16)
     parser.add_argument("--crf", type=int, default=24)
+    parser.add_argument("--preset", default="fast", help="libx264 encoding preset (default: fast)")
+    parser.add_argument(
+        "--fetch-mode",
+        default="auto",
+        choices=("auto", "range", "shard"),
+        help="Clip fetch strategy: 'auto' uses HTTP range via members.parquet for 10k/25k and whole shards for 1k/recon",
+    )
     parser.add_argument("--multi-pov", action="store_true")
     parser.add_argument("--max-views", type=int, default=10)
     parser.add_argument("--max-windows", type=int, default=None)
@@ -433,7 +444,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     parsed_match_ids = parse_list_arg(args.match_ids)
     hf_token = os.environ.get("HF_TOKEN") or None
 
-    hub = CounterStrikeHub(release=args.release, cache_dir=args.cache_dir, token=hf_token)
+    hub = CounterStrikeHub(
+        release=args.release,
+        cache_dir=args.cache_dir,
+        token=hf_token,
+        fetch_mode=args.fetch_mode,
+    )
 
     if args.windows is not None:
         df = pd.read_parquet(args.windows)
@@ -493,6 +509,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         max_views=args.max_views,
         samples_per_shard=args.samples_per_shard,
         crf=args.crf,
+        preset=args.preset,
         include_vitals=args.include_vitals,
         default_split=default_split,
         mirror_dir=args.mirror_dir,

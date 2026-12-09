@@ -1,0 +1,265 @@
+"""Targeted tests for 10k per-clip HTTP range fetching and visibility-box aux heatmaps."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import av
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+
+from cs2rl.data.dataset import CounterStrikeReader, WindowSpec
+from cs2rl.data.hub import CounterStrikeHub
+from cs2rl.data.pack import PackedShardDataset, pack_windows_to_shards
+from cs2rl.data.schema import ACTIONS_DTYPE, STATE_DTYPE
+from cs2rl.models.action_space import ActionSpace
+from cs2rl.models.policy import (
+    VisualActionPolicy,
+    VisualActionPolicyConfig,
+    compute_policy_losses,
+)
+
+
+def _make_dummy_mp4(num_frames: int = 32, width: int = 160, height: int = 90, fps: int = 32) -> bytes:
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="mp4") as container:
+        stream = container.add_stream("libx264", rate=fps)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = "yuv420p"
+        stream.options = {"preset": "ultrafast", "crf": "28"}
+        for i in range(num_frames):
+            arr = np.full((height, width, 3), (i * 7) % 255, dtype=np.uint8)
+            frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            for pkt in stream.encode(frame):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+    return buf.getvalue()
+
+
+def _npy_bytes(arr: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    np.save(buf, arr, allow_pickle=False)
+    return buf.getvalue()
+
+
+def test_hub_fetch_mode_defaults(tmp_path: Path) -> None:
+    hub_1k = CounterStrikeHub(release="1k", cache_dir=tmp_path / "c1")
+    hub_10k = CounterStrikeHub(release="10k", cache_dir=tmp_path / "c2")
+    hub_1k_range = CounterStrikeHub(release="1k", cache_dir=tmp_path / "c3", fetch_mode="range")
+    hub_10k_shard = CounterStrikeHub(release="10k", cache_dir=tmp_path / "c4", fetch_mode="shard")
+
+    assert hub_1k.use_range_fetch is False
+    assert hub_10k.use_range_fetch is True
+    assert hub_1k_range.use_range_fetch is True
+    assert hub_10k_shard.use_range_fetch is False
+
+
+def test_range_fetch_pack_and_lru_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache_dir = tmp_path / "cache"
+    hub = CounterStrikeHub(release="10k", cache_dir=cache_dir, member_cache_mb=16.0)
+
+    match_id = "m_dust2_01"
+    sample_key = f"match_{match_id}__r000_p00"
+
+    # Build synthetic in-memory member payloads.
+    rgb_bytes = _make_dummy_mp4(num_frames=64, width=160, height=90, fps=32)
+    actions = np.zeros(64, dtype=ACTIONS_DTYPE)
+    actions["delta_yaw"] = 1.5
+    actions["buttons"] = 1  # fire
+    actions_bytes = _npy_bytes(actions)
+
+    states = np.zeros(64, dtype=STATE_DTYPE)
+    states["player_alive"] = 1
+    states["health"] = 100
+    states["active_weapon_id"] = 7  # AK-47
+    states_bytes = _npy_bytes(states)
+
+    # Concatenate into a virtual shard blob and write members.parquet.
+    blob = rgb_bytes + actions_bytes + states_bytes
+    members_rows = [
+        (sample_key, "rgb.mp4", "shards/map=de_dust2/match=m_dust2_01/000000.tar", 0, len(rgb_bytes)),
+        (sample_key, "actions.npy", "shards/map=de_dust2/match=m_dust2_01/000000.tar", len(rgb_bytes), len(actions_bytes)),
+        (
+            sample_key,
+            "states.npy",
+            "shards/map=de_dust2/match=m_dust2_01/000000.tar",
+            len(rgb_bytes) + len(actions_bytes),
+            len(states_bytes),
+        ),
+    ]
+    members_rel = f"indexes/members/map=de_dust2/match={match_id}/members.parquet"
+    members_path = cache_dir / members_rel
+    members_path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.Table.from_pydict(
+            {
+                "sample_key": [r[0] for r in members_rows],
+                "member": [r[1] for r in members_rows],
+                "shard_path": [r[2] for r in members_rows],
+                "byte_offset": [r[3] for r in members_rows],
+                "byte_length": [r[4] for r in members_rows],
+            }
+        ),
+        members_path,
+    )
+
+    # Write a synthetic visibility.parquet with one unoccluded enemy in the center.
+    vis_rel = f"annotations/map=de_dust2/match={match_id}/visibility.parquet"
+    vis_path = cache_dir / vis_rel
+    vis_path.parent.mkdir(parents=True, exist_ok=True)
+    vis_rows = [
+        {
+            "round_idx": 0,
+            "pov_idx": 0,
+            "frame_idx": fi,
+            "players": [
+                {
+                    "player_id": 5,
+                    "relation": "enemy",
+                    "visible": True,
+                    "line_of_sight": True,
+                    "smoke_possible": False,
+                    "bbox": [580.0, 300.0, 700.0, 460.0],
+                }
+            ],
+        }
+        for fi in range(64)
+    ]
+    pq.write_table(pa.Table.from_pylist(vis_rows), vis_path)
+
+    # Populate hub metadata directly (no network).
+    hub._matches = pd.DataFrame([{"match_id": match_id, "map": "de_dust2", "split": "train"}])
+    hub._clips = pd.DataFrame(
+        [
+            {
+                "sample_key": sample_key,
+                "match_id": match_id,
+                "map": "de_dust2",
+                "split": "train",
+                "round_idx": 0,
+                "pov_idx": 0,
+                "player_id": 0,
+                "team_side": "CT",
+                "frame0_tick": 1000,
+                "fps": 32,
+                "frame_tick_stride": 2,
+                "num_frames": 64,
+            }
+        ]
+    )
+
+    monkeypatch.setattr(hub, "download", lambda rel, **kw: cache_dir / rel)
+    monkeypatch.setattr(
+        hub,
+        "find_shard_for_sample",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("find_shard_for_sample must not be called in range mode")),
+    )
+
+    http_calls: list[tuple[str, int, int]] = []
+
+    def fake_http_range(shard_path: str, offset: int, length: int, **kw: object) -> bytes:
+        http_calls.append((shard_path, offset, length))
+        return blob[offset : offset + length]
+
+    monkeypatch.setattr(hub, "_http_fetch_range", fake_http_range)
+
+    reader = CounterStrikeReader(hub, width=448, height=252, target_fps=16)
+    windows = [
+        WindowSpec(match_id=match_id, round_idx=0, sample_key=sample_key, start_frame=0, num_frames=32),
+        WindowSpec(match_id=match_id, round_idx=0, sample_key=sample_key, start_frame=32, num_frames=32),
+    ]
+    out_dir = tmp_path / "shards"
+    manifest_path = pack_windows_to_shards(
+        reader,
+        windows,
+        out_dir,
+        modalities=("rgb", "actions", "visibility"),
+        samples_per_shard=4,
+        include_vitals=True,
+        default_split="train",
+    )
+
+    # Each member (states.npy, rgb.mp4, actions.npy) should be fetched via HTTP range exactly ONCE
+    # across both windows thanks to the per-clip LRU cache.
+    assert len(http_calls) == 3
+
+    ds = PackedShardDataset(out_dir)
+    assert len(ds) == 2
+    sample0 = ds[0]
+    assert sample0["rgb"].shape == (1, 16, 3, 252, 448)
+    assert "enemy_mask" not in sample0
+    assert sample0["visibility"]["enemy_visible"].any()
+    assert sample0["vitals"].shape == (1, 16, 9)
+    assert sample0["vitals_valid"].all()
+
+    ds_crop = PackedShardDataset(out_dir, crop_steps=8, crop_mode="center")
+    c0 = ds_crop[0]
+    assert c0["rgb"].shape == (1, 8, 3, 252, 448)
+    assert c0["ticks"].shape == (8,)
+    assert c0["actions"]["pitch_bin"].shape == (1, 8)
+    assert c0["visibility"]["boxes"].shape == (1, 8, 10, 4)
+
+
+def test_visibility_box_aux_heatmap_loss() -> None:
+    cfg = VisualActionPolicyConfig(
+        backbone="dinov2_s",
+        pretrained=False,
+        img_height=252,
+        img_width=448,
+        spatial_pool_h=18,
+        spatial_pool_w=32,
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        use_aux_heads=True,
+        freeze_backbone=True,
+    )
+    policy = VisualActionPolicy(cfg)
+    action_space = ActionSpace(cfg.action_space)
+
+    B, T = 2, 4
+    rgb = torch.randint(0, 255, (B, T, 3, 252, 448), dtype=torch.uint8)
+    outputs = policy(rgb, return_aux=True)
+
+    boxes = torch.zeros((B, T, 10, 4), dtype=torch.float32)
+    box_valid = torch.zeros((B, T, 10), dtype=torch.bool)
+    enemy_visible = torch.zeros((B, T, 10), dtype=torch.bool)
+    is_enemy = torch.zeros((B, T, 10), dtype=torch.bool)
+    # Place one visible enemy box at screen center.
+    boxes[:, :, 0] = torch.tensor([0.45, 0.40, 0.55, 0.60])
+    box_valid[:, :, 0] = True
+    enemy_visible[:, :, 0] = True
+    is_enemy[:, :, 0] = True
+
+    batch = {
+        "valid_frames": torch.ones((B, T), dtype=torch.bool),
+        "actions": {
+            "pitch_bin": torch.full((B, T), 32, dtype=torch.long),
+            "yaw_bin": torch.full((B, T), 32, dtype=torch.long),
+            "buttons": torch.zeros((B, T, 12), dtype=torch.float32),
+            "weapon_class": torch.zeros((B, T), dtype=torch.long),
+        },
+        "visibility": {
+            "boxes": boxes,
+            "box_valid": box_valid,
+            "enemy_visible": enemy_visible,
+            "is_enemy": is_enemy,
+            "annotated": torch.ones((B, T), dtype=torch.bool),
+        },
+    }
+    losses = compute_policy_losses(outputs, batch, action_space, aux_weights={"enabled": True})
+    assert "aux_heatmap_loss" in losses
+    assert torch.isfinite(losses["aux_heatmap_loss"])
+    assert float(losses["aux_heatmap_loss"].item()) > 0.0
+
+    # When annotated=False, heatmap loss should be 0.
+    batch["visibility"]["annotated"] = torch.zeros((B, T), dtype=torch.bool)
+    losses_unann = compute_policy_losses(outputs, batch, action_space, aux_weights={"enabled": True})
+    assert float(losses_unann["aux_heatmap_loss"].item()) == 0.0

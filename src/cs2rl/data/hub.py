@@ -5,11 +5,15 @@ from __future__ import annotations
 import json
 import os
 import tarfile
+import time
+import urllib.error
+import urllib.request
+from collections import OrderedDict
 from pathlib import Path
 
 import pandas as pd
 import pyarrow.parquet as pq
-from huggingface_hub import hf_hub_download
+from huggingface_hub import hf_hub_download, hf_hub_url
 
 DEFAULT_REPO_ID = "ArnieRamesh/CounterStrike-Dataset"
 
@@ -70,11 +74,16 @@ class CounterStrikeHub:
         max_shard_cache_gb: float = 24.0,
         token: str | None = None,
         revision: str | None = None,
+        fetch_mode: str = "auto",
+        member_cache_mb: float = 128.0,
     ):
         if release not in ("recon", "1k", "10k", "25k"):
             raise ValueError(f"Unsupported release: {release!r}")
+        if fetch_mode not in ("auto", "range", "shard"):
+            raise ValueError(f"Unsupported fetch_mode: {fetch_mode!r}")
         self.repo_id = repo_id
         self.release = release
+        self.fetch_mode = fetch_mode
         self.cache_dir = Path(cache_dir).resolve()
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.token = token or os.environ.get("HF_TOKEN")
@@ -91,6 +100,19 @@ class CounterStrikeHub:
         self._release_matches: pd.DataFrame | None = None
         self._tar_index_mem: dict[str, dict[str, tuple[int, int]]] = {}
         self._sample_to_shard: dict[str, tuple[pd.Series, Path]] = {}
+        self._match_members_cache: OrderedDict[str, dict[tuple[str, str], tuple[str, int, int]]] = OrderedDict()
+        self._member_bytes_cache: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
+        self._member_cache_bytes: int = 0
+        self._member_cache_max_bytes: int = max(0, int(member_cache_mb * (1024**2)))
+
+    @property
+    def use_range_fetch(self) -> bool:
+        """Whether clip members should be fetched individually via HTTP range (`members.parquet`)."""
+        if self.fetch_mode == "range":
+            return True
+        if self.fetch_mode == "shard":
+            return False
+        return self.release in ("10k", "25k")
 
     def download(
         self,
@@ -272,3 +294,117 @@ class CounterStrikeHub:
         with open(tar_path, "rb") as fh:
             fh.seek(offset)
             return fh.read(size)
+
+    def members_relpath(self, match_id: str) -> str:
+        """Return HF relative path for a match's per-member byte-offset index."""
+        map_name = self.match_map(match_id)
+        return f"indexes/members/map={map_name}/match={match_id}/members.parquet"
+
+    def match_members(self, match_id: str) -> dict[tuple[str, str], tuple[str, int, int]]:
+        """Return `{(sample_key, member_name): (shard_path, byte_offset, byte_length)}` for a match."""
+        cached = self._match_members_cache.get(match_id)
+        if cached is not None:
+            self._match_members_cache.move_to_end(match_id)
+            return cached
+
+        p = self.download(self.members_relpath(match_id))
+        table = pq.read_table(
+            p,
+            columns=["sample_key", "member", "shard_path", "byte_offset", "byte_length"],
+        )
+        index: dict[tuple[str, str], tuple[str, int, int]] = {}
+        sk_col = table["sample_key"].to_pylist()
+        mem_col = table["member"].to_pylist()
+        sp_col = table["shard_path"].to_pylist()
+        off_col = table["byte_offset"].to_pylist()
+        len_col = table["byte_length"].to_pylist()
+        for sk, mem, sp, off, ln in zip(sk_col, mem_col, sp_col, off_col, len_col):
+            if sk is None or mem is None:
+                continue
+            index[(str(sk), str(mem))] = (str(sp), int(off), int(ln))
+
+        self._match_members_cache[match_id] = index
+        while len(self._match_members_cache) > 8:
+            self._match_members_cache.popitem(last=False)
+        return index
+
+    def has_member(self, match_id: str, sample_key: str, member_name: str) -> bool:
+        """Check whether `(sample_key, member_name)` exists in the match's `members.parquet` index."""
+        return (sample_key, member_name) in self.match_members(match_id)
+
+    def _put_member_cache(self, key: tuple[str, str, str], data: bytes) -> None:
+        if self._member_cache_max_bytes <= 0 or len(data) > self._member_cache_max_bytes:
+            return
+        old = self._member_bytes_cache.pop(key, None)
+        if old is not None:
+            self._member_cache_bytes -= len(old)
+        while self._member_bytes_cache and self._member_cache_bytes + len(data) > self._member_cache_max_bytes:
+            _, evicted = self._member_bytes_cache.popitem(last=False)
+            self._member_cache_bytes -= len(evicted)
+        self._member_bytes_cache[key] = data
+        self._member_cache_bytes += len(data)
+
+    def _http_fetch_range(
+        self,
+        shard_path: str,
+        offset: int,
+        length: int,
+        *,
+        max_retries: int = 4,
+        timeout: float = 60.0,
+    ) -> bytes:
+        url = hf_hub_url(
+            repo_id=self.repo_id,
+            filename=shard_path,
+            repo_type="dataset",
+            revision=self.revision,
+        )
+        headers = {"Range": f"bytes={offset}-{offset + length - 1}"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+
+        last_err: Exception | None = None
+        for attempt in range(max_retries):
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = resp.read()
+                if len(data) != length:
+                    raise OSError(
+                        f"Short HTTP range read for {shard_path} [{offset}+{length}]: got {len(data)} bytes"
+                    )
+                return data
+            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+                last_err = exc
+                if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 401, 403, 404, 416):
+                    raise
+                if attempt + 1 < max_retries:
+                    time.sleep(min(8.0, 0.5 * (2**attempt)))
+        assert last_err is not None
+        raise last_err
+
+    def fetch_member_bytes(self, match_id: str, sample_key: str, member_name: str) -> bytes:
+        """Fetch raw bytes for one clip member using `members.parquet` (local tar or HTTP range)."""
+        cache_key = (match_id, sample_key, member_name)
+        cached = self._member_bytes_cache.get(cache_key)
+        if cached is not None:
+            self._member_bytes_cache.move_to_end(cache_key)
+            return cached
+
+        members = self.match_members(match_id)
+        entry = members.get((sample_key, member_name))
+        if entry is None:
+            raise KeyError(
+                f"Member {(sample_key, member_name)!r} not found in members.parquet for match {match_id}"
+            )
+        shard_path, offset, length = entry
+
+        # Fast path: if the full `.tar` shard is already cached locally, read from disk.
+        local_tar = self.cache_dir / shard_path
+        if local_tar.is_file():
+            data = self.read_tar_bytes(local_tar, offset, length)
+        else:
+            data = self._http_fetch_range(shard_path, offset, length)
+
+        self._put_member_cache(cache_key, data)
+        return data
