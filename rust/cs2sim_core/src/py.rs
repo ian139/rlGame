@@ -118,6 +118,9 @@ impl SimCore {
             _ => return Err(PyKeyError::new_err(format!("unknown parameter group {group:?}"))),
         };
         if ok {
+            if group == "sim" {
+                self.env.refresh_hitboxes();
+            }
             Ok(())
         } else {
             Err(PyKeyError::new_err(format!("unknown parameter {group}.{name}")))

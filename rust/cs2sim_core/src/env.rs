@@ -11,11 +11,12 @@
 //! positive yaw turning left and positive pitch looking down.
 
 use rayon::prelude::*;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::combat::{self, CombatParams, Hitboxes, RecoilTable, ShooterCtx, WeaponDef, WeaponState};
 use crate::math::{angle_vectors, v3, wrap_deg, V3};
 use crate::movement::{self, MoveCmd, MoveParams, MoveState};
+use crate::nav::Nav;
 use crate::rng;
 use crate::world::{World, BLOCK_BULLET, BLOCK_VISION};
 
@@ -153,6 +154,9 @@ pub struct SimParams {
     /// Weapons are drawn at spawn: no shot before the weapon's deploy time. Live duels show
     /// no shot from either side in the first second (2026-12-09 recording).
     pub spawn_deploy: bool,
+    /// Radius multiplier for the arm hitbox capsules. The extracted idle rifle pose holds
+    /// the arms in front of the chest; live hits land on arms far less often. FIT.
+    pub arm_radius_scale: f32,
 }
 
 impl Default for SimParams {
@@ -177,6 +181,7 @@ impl Default for SimParams {
             assist_damage: 41.0,
             auto_reset: true,
             spawn_deploy: true,
+            arm_radius_scale: 1.0,
         }
     }
 }
@@ -248,6 +253,9 @@ pub struct BotParams {
     pub fov_half_deg: f32,
     /// Fraction of its own aim punch the bot compensates.
     pub recoil_comp: f32,
+    /// Height above the target's feet the bot aims at when not aiming at the head, u.
+    /// 46 is the chest; live stock bots (difficulty 0-1) land mostly stomach and leg hits.
+    pub aim_z: f32,
 }
 
 impl Default for BotParams {
@@ -265,6 +273,7 @@ impl Default for BotParams {
             aim_head: false,
             fov_half_deg: 60.0,
             recoil_comp: 0.5,
+            aim_z: 46.0,
         }
     }
 }
@@ -276,6 +285,9 @@ struct BotState {
     pause_until: f32,
     strafe_dir: f32,
     strafe_until: f32,
+    waypoint: V3,
+    replan_at: f32,
+    has_waypoint: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -365,6 +377,8 @@ pub struct BatchEnv {
     envs: Vec<Env>,
     pub seed: u64,
     pub pmax: usize,
+    /// Walk graph for pushing bots, built on first use from the scenario spawns.
+    nav: OnceLock<Nav>,
 }
 
 const STREAM_RESET: u64 = 1;
@@ -475,7 +489,21 @@ impl BatchEnv {
             envs,
             seed,
             pmax,
+            nav: OnceLock::new(),
         })
+    }
+
+    /// Rebuild the hitbox set from the extracted pose and the current `arm_radius_scale`.
+    pub fn refresh_hitboxes(&mut self) {
+        let mut hb = combat::default_hitboxes();
+        for set in [&mut hb.stand, &mut hb.crouch] {
+            for c in set.iter_mut() {
+                if c.hitgroup == 4 || c.hitgroup == 5 {
+                    c.radius *= self.sp.arm_radius_scale;
+                }
+            }
+        }
+        self.hb = hb;
     }
 
     pub fn num_envs(&self) -> usize {
@@ -946,7 +974,15 @@ impl BatchEnv {
                 engaged = true;
                 let q = &e.players[j];
                 let d = q.mv.duck_amount;
-                let h = if bp.aim_head { 61.0 - 17.0 * d } else { 46.0 - 12.0 * d };
+                let pref = if bp.aim_head { 61.0 - 17.0 * d } else { bp.aim_z * (1.0 - 12.0 / 46.0 * d) };
+                // Aim at the preferred height unless cover hides it; then chest, then head.
+                let mut h = pref;
+                for cand in [pref, 46.0 - 12.0 * d, 61.0 - 17.0 * d] {
+                    if !self.world.occluded(eye, q.mv.pos + v3(0.0, 0.0, cand), BLOCK_BULLET) {
+                        h = cand;
+                        break;
+                    }
+                }
                 let to = q.mv.pos + v3(0.0, 0.0, h) - eye;
                 let want_yaw = to.y.atan2(to.x).to_degrees();
                 let want_pitch = -(to.z.atan2(to.len2d())).to_degrees();
@@ -1016,11 +1052,27 @@ impl BatchEnv {
                         }
                     }
                     if let Some(g) = goal {
-                        let to = g - me.mv.pos;
-                        if to.len2d() > 64.0 {
+                        // Follow the walk graph around cover; replan twice a second. Off the
+                        // graph (or no path), fall back to walking straight at the goal.
+                        if !me.bot.has_waypoint || now >= me.bot.replan_at || (me.bot.waypoint - me.mv.pos).len2d() < 24.0 {
+                            let nav = self.nav.get_or_init(|| {
+                                let seeds: Vec<V3> = self.scenarios.iter().flat_map(|s| s.spawns.iter().map(|sp| sp.pos)).collect();
+                                Nav::build(&self.world, &seeds)
+                            });
+                            let w = nav.waypoint(me.mv.pos, g, 3).unwrap_or(g);
+                            let b = &mut e.players[i].bot;
+                            b.waypoint = w;
+                            b.has_waypoint = true;
+                            b.replan_at = now + 0.5;
+                        }
+                        let to = e.players[i].bot.waypoint - me.mv.pos;
+                        if (g - me.mv.pos).len2d() > 64.0 && to.len2d() > 1.0 {
                             let cap = bp.turn_rate * step_dt;
                             dy = wrap_deg(to.y.atan2(to.x).to_degrees() - me.yaw).clamp(-cap, cap);
-                            btn[BTN_FORWARD] = true;
+                            // Only walk once roughly facing the waypoint, so turns do not swing wide.
+                            if wrap_deg(to.y.atan2(to.x).to_degrees() - me.yaw).abs() < 45.0 {
+                                btn[BTN_FORWARD] = true;
+                            }
                         }
                     }
                 }
@@ -1404,7 +1456,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     ticks_per_step, tick_dt, mouse_count_deg, mouse_delay_ticks, key_delay_ticks, spawn_armor,
     spawn_helmet, ff_damage_scale, spot_fov_half_deg, spot_max_dist, terminate_on_ego_death,
     spawn_jitter_pos, spawn_jitter_yaw, obs_mode, hear_step_radius, hear_shot_radius,
-    assist_damage, auto_reset, spawn_deploy,
+    assist_damage, auto_reset, spawn_deploy, arm_radius_scale,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
@@ -1415,7 +1467,7 @@ named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef
 
 named_params!(set_bot_param, get_bot_param, bot_param_names, BotParams, [
     reaction_time, turn_rate, aim_gain, aim_noise, fire_cone, burst_shots, burst_pause,
-    move_mode, strafe_period, aim_head, fov_half_deg, recoil_comp,
+    move_mode, strafe_period, aim_head, fov_half_deg, recoil_comp, aim_z,
 ]);
 
 named_params!(set_combat_param, get_combat_param, combat_param_names, CombatParams, [

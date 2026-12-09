@@ -79,6 +79,10 @@ FITTED_PARAMS: dict[tuple[str, str], float] = {
     # Live sprays and bursts on frozen bots (2026-12-09): shots fire on the tick containing
     # their due time; with this the M4A4 kill timing matches (see validate_live.sim_spray).
     ("combat", "fire_subtick_lead"): 1.0,
+    # Stock bots (difficulty 0-1) in live duels land ~78% stomach and ~20% leg hits; a lower,
+    # tighter aim moves the scripted bot toward that and improved held-out duel agreement.
+    ("bot", "aim_z"): 36.0,
+    ("bot", "aim_noise"): 0.8,
 }
 
 

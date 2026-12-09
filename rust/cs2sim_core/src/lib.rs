@@ -5,6 +5,7 @@ pub mod combat;
 pub mod env;
 pub mod math;
 pub mod movement;
+pub mod nav;
 pub mod rng;
 pub mod world;
 
