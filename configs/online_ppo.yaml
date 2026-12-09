@@ -1,15 +1,15 @@
 # Max-efficiency Online Asymmetric PPO on 8 parallel low-GFX headless -insecure CS2 workers (2x RTX 5090)
 # Critic warmup + per-group factorized PPO + unfrozen spatial adapter + VPT KL anchor + live aux grounding
 fleet:
-  num_workers: 20
+  num_workers: 12
   base_bridge_port: 27099
   base_display: 10
 
 env:
   server_url: "http://127.0.0.1:27099"
   step_hz: 16.0
-  # True 62.5 ms/step timing on 92-vCPU EPYC 9J14 + RTX PRO 6000 Blackwell WS (96 GB).
-  host_timescale: 1.0
+  # True 62.5 ms/step timing on 12-worker EPYC 9J14 + RTX PRO 6000 Blackwell WS (14.44 Hz/tick * 0.90 = 16.0 Hz game time).
+  host_timescale: 0.9
   max_episode_steps: 320
   terminate_on_ego_death: true
   ego_team: "CT"
@@ -42,13 +42,16 @@ env:
   approach_shaping_coef: 0.0
   on_target_fire_bonus: 0.0
   blind_fire_penalty: 0.0
-  combat_damage_scale: 4.0
-  combat_kill_bonus: 1.5
-  combat_death_scale: 0.2
-  # Any non-winning truncation; just past round_loss (-1.5) so hiding never beats fighting.
+  combat_damage_scale: 5.0
+  combat_kill_bonus: 2.0
+  combat_death_scale: 0.15
+  # Any non-winning truncation plus continuous step_penalty keeps hiding strictly worse than engaging.
   stall_timeout_penalty: -1.60
   # Off-screen bot-vs-bot fights are unobservable to the ego; keep them out of its returns.
   rewards:
+    round_win: 1.5
+    round_loss: -0.75
+    step_penalty: -0.005
     team_damage: 0.0
     team_damage_taken: 0.0
     team_kill: 0.0
@@ -66,21 +69,21 @@ bridge:
   focus_window_on_reset: true
 
 ppo:
-  policy_checkpoint: "runs/live_dagger_v2/best.pt"
-  kl_anchor_checkpoint: "runs/live_dagger_v2/best.pt"
+  policy_checkpoint: "runs/live_dagger_v3/best.pt"
+  kl_anchor_checkpoint: "runs/live_dagger_v3/best.pt"
   critic_checkpoint: "runs/stage1/best_critic.pt"
   norm_stats_path: "runs/stage1/norm_stats.json"
   model_overrides:
     disable_prev_action: true
-  output_dir: "runs/online_ppo_phaseb_d0_v4"
-  total_updates: 300
+  output_dir: "runs/online_ppo_phaseb_v6"
+  total_updates: 60
   rollout_steps: 4096
   context_len: 16
   chunk_len: 16
   ppo_epochs: 1
   minibatch_chunks: 16
-  critic_warmup_updates: 12
-  per_group_ppo_clipping: false
+  critic_warmup_updates: 20
+  per_group_ppo_clipping: true
   combat_action_mask: true
   kl_mode: "vpt"
   use_history_critic: true
@@ -89,8 +92,8 @@ ppo:
   clip_eps: 0.2
   kl_coef: 0.08
   kl_decay: 0.995
-  kl_min_coef: 0.02
-  target_kl: 0.12
+  kl_min_coef: 0.03
+  target_kl: 0.08
   ent_coef: 0.0
   vf_coef: 0.5
   max_grad_norm: 1.0
@@ -99,19 +102,19 @@ ppo:
   aux_heatmap_pos_weight: 12.0
   aux_los_weight: 0.5
   aux_crosshair_weight: 0.5
-  sil_coef: 0.0
+  sil_coef: 0.05
   sil_max_steps: 1024
   sil_batch_chunks: 4
-  sil_min_damage: 1.0
+  sil_min_damage: 50.0
   actor_lr: 6.0e-6
   backbone_lr_scale: 0.1
   freeze_backbone: true
   freeze_spatial_encoder: true
   cache_backbone_tokens: true
-  compile_backbone: true
+  compile_backbone: false
   critic_lr: 2.0e-4
-  weight_decay: 0.01
-  temperature: 1.0
+  weight_decay: 0.0
+  temperature: 0.75
   precision: "bf16"
   save_every_updates: 5
   keep_last_checkpoints: 5

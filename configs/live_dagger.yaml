@@ -1,17 +1,17 @@
-# Phase A: Live Privileged-Teacher DAgger + Dense Auxiliary Grounding on 8 parallel CS2 workers (2x RTX 5090)
+# Phase A Stage 1: Live Privileged-Teacher DAgger v3 + Local 5x5 Readout + 4x6 Fovea + HL-Gauss Aim
 fleet:
-  num_workers: 20
+  num_workers: 12
   base_bridge_port: 27099
   base_display: 10
 
 env:
   server_url: "http://127.0.0.1:27099"
   step_hz: 16.0
-  host_timescale: 1.0
+  host_timescale: 0.9
   max_episode_steps: 320
   terminate_on_ego_death: true
   ego_team: "CT"
-  bot_difficulty: 0
+  bot_difficulty: 1
   freezetime: 0
   round_time_min: 1.5
   round_restart_delay: 0.25
@@ -56,51 +56,63 @@ bridge:
   focus_window_on_reset: true
 
 dagger:
-  policy_checkpoint: "runs/stage2b_awr/best.pt"
-  output_dir: "runs/live_dagger_v2"
-  total_updates: 120
-  rollout_steps: 1024
+  policy_checkpoint: "runs/live_dagger_v2/best.pt"
+  output_dir: "runs/live_dagger_v5"
+  total_updates: 40
+  rollout_steps: 2048
   context_len: 16
   chunk_len: 16
   dagger_epochs: 3
-  minibatch_chunks: 8
-  lr: 1.5e-4
+  minibatch_chunks: 12
+  lr: 8.0e-5
   backbone_lr_scale: 0.1
-  min_lr_ratio: 0.1
-  warmup_updates: 5
+  min_lr_ratio: 0.15
+  warmup_updates: 3
   weight_decay: 0.01
   max_grad_norm: 1.0
   freeze_backbone: true
-  cache_backbone_tokens: true
-  compile_backbone: true
+  backbone_unfreeze_blocks: 2
+  cache_backbone_tokens: false
+  compile_backbone: false
   use_spatial_aim_readout: true
+  spatial_aim_local_radius: 2
+  use_crosshair_fovea: true
   use_prev_action_norm: true
   prev_action_scale: 0.0
   prev_action_dropout: 0.0
   disable_prev_action: true
   use_aux_heads: true
-  beta_start: 0.75
-  beta_min: 0.05
-  beta_decay: 0.96
+  beta_start: 0.50
+  beta_min: 0.10
+  beta_decay: 0.95
+  beta_segment_steps: 16
   temperature: 1.0
-  teacher_aim_kp: 0.85
+  teacher_aim_kp: 0.90
   teacher_max_pitch_deg: 6.0
   teacher_max_yaw_deg: 12.0
-  teacher_fire_max_deg: 2.0
+  teacher_fire_max_deg: 2.3
   teacher_fire_require_box: false
   teacher_crouch_fire: true
-  teacher_crouch_max_dist: 1200.0
-  teacher_engage_min_dist: 450.0
+  teacher_crouch_max_dist: 2000.0
+  teacher_engage_min_dist: 900.0
   teacher_strafe_period_steps: 8
-  teacher_burst_on_steps: 3
-  teacher_burst_off_steps: 2
-  teacher_recoil_pitch_per_step: 0.8
+  teacher_pre_brake_deg: 12.0
+  teacher_max_fire_speed: 0.0
+  teacher_counter_strafe_min_dist: 350.0
+  teacher_use_peek_waypoints: true
+  teacher_allow_occluded_oracle: false
+  teacher_burst_on_steps: 5
+  teacher_burst_off_steps: 1
+  teacher_recoil_pitch_per_step: 0.70
   replay_max_chunks: 512
   replay_mix_ratio: 0.5
-  replay_novis_keep_prob: 0.25
-  aim_novis_weight: 0.1
-  vis_sample_weight: 2.5
-  fire_pos_weight: 6.0
+  replay_novis_keep_prob: 0.65
+  aim_novis_weight: 0.50
+  aim_hl_gauss_sigma_bins: 0.75
+  btn_novis_move_weight: 1.0
+  vis_sample_weight: 2.0
+  fire_pos_weight: 2.2
+  teammate_fire_neg_weight: 4.5
   weapon_noop_weight: 0.25
   action_loss_weight: 1.0
   aux_heatmap_weight: 2.0
@@ -112,6 +124,6 @@ dagger:
   keep_last_checkpoints: 5
   keep_milestone_every: 25
   eval_every_updates: 10
-  eval_repeats: 4
+  eval_repeats: 8
   eval_seed: 12345
   seed: 42

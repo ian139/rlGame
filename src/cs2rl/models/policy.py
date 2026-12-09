@@ -92,8 +92,11 @@ class VisualActionPolicyConfig:
     prev_action_scale: float = 1.0
     use_prev_action_norm: bool = False
     freeze_backbone: bool = False
+    unfreeze_backbone_layers: int = 0
     use_aux_heads: bool = True
     use_spatial_aim_readout: bool = True
+    spatial_aim_local_radius: int = 0
+    use_crosshair_fovea: bool = False
     action_space: ActionSpaceConfig = field(default_factory=ActionSpaceConfig)
     num_vital_targets: int = 9
 
@@ -148,6 +151,14 @@ class VisualActionPolicyConfig:
             )
         if self.mlp_ratio <= 0.0:
             raise ValueError(f"mlp_ratio must be positive, got {self.mlp_ratio}")
+        if int(self.spatial_aim_local_radius) < 0:
+            raise ValueError(
+                f"spatial_aim_local_radius must be >= 0, got {self.spatial_aim_local_radius}"
+            )
+        if int(self.unfreeze_backbone_layers) < 0:
+            raise ValueError(
+                f"unfreeze_backbone_layers must be >= 0, got {self.unfreeze_backbone_layers}"
+            )
         if self.num_vital_targets <= 0:
             raise ValueError(f"num_vital_targets must be positive, got {self.num_vital_targets}")
 
@@ -352,10 +363,7 @@ class VisualActionPolicy(nn.Module):
             persistent=False,
         )
 
-        if self.cfg.freeze_backbone:
-            for param in self.backbone.parameters():
-                param.requires_grad_(False)
-            self.backbone.eval()
+        self._apply_backbone_freeze_state()
 
         d_model = self.cfg.d_model
         gh_buf = self.cfg.spatial_pool_h
@@ -386,6 +394,20 @@ class VisualActionPolicy(nn.Module):
             nn.Linear(3 * d_model, d_model),
             nn.LayerNorm(d_model),
         )
+        self.crosshair_fovea_proj: nn.Sequential | None = None
+        if self.cfg.use_crosshair_fovea:
+            fovea_h = min(4, gh_buf)
+            fovea_w = min(6, gw_buf)
+            fovea_ch = max(32, d_model // 4)
+            fovea_out = nn.Linear(fovea_h * fovea_w * fovea_ch, d_model)
+            nn.init.zeros_(fovea_out.weight)
+            nn.init.zeros_(fovea_out.bias)
+            self.crosshair_fovea_proj = nn.Sequential(
+                nn.Conv2d(d_model, fovea_ch, kernel_size=1),
+                nn.GELU(),
+                nn.Flatten(1),
+                fovea_out,
+            )
 
         # Previous action conditioning with learned null token for t=0 / invalid / dropped steps.
         as_cfg = self.cfg.action_space
@@ -457,6 +479,24 @@ class VisualActionPolicy(nn.Module):
                 nn.GELU(),
                 nn.Linear(aux_hidden, as_cfg.num_weapon_classes),
             )
+
+    def _apply_backbone_freeze_state(self) -> None:
+        if not self.cfg.freeze_backbone:
+            return
+        for param in self.backbone.parameters():
+            param.requires_grad_(False)
+        k = int(self.cfg.unfreeze_backbone_layers)
+        if k > 0:
+            blocks = getattr(self.backbone, "blocks", None)
+            if blocks is not None and len(blocks) > 0:
+                for blk in list(blocks)[-k:]:
+                    for param in blk.parameters():
+                        param.requires_grad_(True)
+            norm = getattr(self.backbone, "norm", None)
+            if norm is not None:
+                for param in norm.parameters():
+                    param.requires_grad_(True)
+        self.backbone.eval()
 
     def train(self, mode: bool = True) -> VisualActionPolicy:
         super().train(mode)
@@ -635,8 +675,34 @@ class VisualActionPolicy(nn.Module):
             x_rgb = rgb.to(dtype=torch.float32)
         rgb_norm = (x_rgb - self.rgb_mean) / self.rgb_std
 
-        with torch.set_grad_enabled(not self.cfg.freeze_backbone and torch.is_grad_enabled()):
-            feats = self.backbone.forward_features(rgb_norm)
+        unfreeze_k = int(self.cfg.unfreeze_backbone_layers)
+        blocks = getattr(self.backbone, "blocks", None)
+        if (
+            self.cfg.freeze_backbone
+            and unfreeze_k > 0
+            and blocks is not None
+            and 0 < unfreeze_k < len(blocks)
+            and hasattr(self.backbone, "patch_embed")
+            and hasattr(self.backbone, "_pos_embed")
+            and hasattr(self.backbone, "norm")
+        ):
+            with torch.no_grad():
+                x = self.backbone.patch_embed(rgb_norm)
+                x = self.backbone._pos_embed(x)
+                if hasattr(self.backbone, "patch_drop"):
+                    x = self.backbone.patch_drop(x)
+                if hasattr(self.backbone, "norm_pre"):
+                    x = self.backbone.norm_pre(x)
+                for blk in blocks[:-unfreeze_k]:
+                    x = blk(x)
+            with torch.set_grad_enabled(torch.is_grad_enabled()):
+                for blk in blocks[-unfreeze_k:]:
+                    x = blk(x)
+                feats = self.backbone.norm(x)
+        else:
+            allow_bb_grad = (not self.cfg.freeze_backbone) or (unfreeze_k > 0)
+            with torch.set_grad_enabled(allow_bb_grad and torch.is_grad_enabled()):
+                feats = self.backbone.forward_features(rgb_norm)
         spatial_tokens = feats[:, self.num_prefix_tokens :, :]
         gh = self.cfg.spatial_pool_h
         gw = self.cfg.spatial_pool_w
@@ -651,10 +717,21 @@ class VisualActionPolicy(nn.Module):
         self, spatial_map: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute differentiable 2D soft-argmax aim readout residual and heatmap logits."""
-        n_frames = spatial_map.shape[0]
+        n_frames, _, gh, gw = spatial_map.shape
         hm_logits = self.aux_heatmap_head(spatial_map).squeeze(1)
         hm_flat = hm_logits.float().reshape(n_frames, -1)
-        probs = F.softmax(hm_flat, dim=-1)
+        radius = int(self.cfg.spatial_aim_local_radius)
+        if radius > 0:
+            peak_idx = hm_flat.argmax(dim=-1)
+            peak_y = (peak_idx // gw).view(n_frames, 1, 1)
+            peak_x = (peak_idx % gw).view(n_frames, 1, 1)
+            yy = torch.arange(gh, device=spatial_map.device).view(1, gh, 1)
+            xx = torch.arange(gw, device=spatial_map.device).view(1, 1, gw)
+            local_mask = ((yy - peak_y).abs() <= radius) & ((xx - peak_x).abs() <= radius)
+            hm_for_softmax = hm_flat.masked_fill(~local_mask.reshape(n_frames, -1), -1.0e9)
+        else:
+            hm_for_softmax = hm_flat
+        probs = F.softmax(hm_for_softmax, dim=-1)
         dx = (probs * self.spatial_grid_dx.float()).sum(dim=-1, keepdim=True)
         dy = (probs * self.spatial_grid_dy.float()).sum(dim=-1, keepdim=True)
         peak_conf = hm_flat.amax(dim=-1, keepdim=True).sigmoid()
@@ -694,6 +771,13 @@ class VisualActionPolicy(nn.Module):
         frame_visual = self.frame_pool_proj(
             torch.cat([mean_pool, crosshair_pool, attn_pool], dim=-1)
         )
+        if self.crosshair_fovea_proj is not None:
+            fh = min(4, gh)
+            fw = min(6, gw)
+            fy0 = max(0, cy - fh // 2)
+            fx0 = max(0, cx - fw // 2)
+            fovea_crop = spatial_map[:, :, fy0 : fy0 + fh, fx0 : fx0 + fw]
+            frame_visual = frame_visual + self.crosshair_fovea_proj(fovea_crop)
         hm_logits: torch.Tensor | None = None
         if self.cfg.use_aux_heads and self.cfg.use_spatial_aim_readout:
             aim_res, hm_logits = self._compute_spatial_aim_residual(spatial_map)

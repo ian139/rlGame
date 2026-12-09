@@ -119,7 +119,7 @@ class OnlinePPOConfig:
     freeze_backbone: bool = True  # Default True for fast hillclimbing; toggleable
     freeze_spatial_encoder: bool = False  # False lets spatial adapter adapt to live CS2 frames
     cache_backbone_tokens: bool = True  # Cache frozen visual representations across PPO epochs
-    compile_backbone: bool = True  # torch.compile frozen visual encoder on CUDA
+    compile_backbone: bool = False  # Keep False on Blackwell multi-worker fleets (eager BF16 avoids CUDAGraph buffer corruption)
     critic_lr: float = 2.0e-4
     weight_decay: float = 0.01
 
@@ -197,6 +197,8 @@ def load_stage2_actor(
     effective_overrides: dict[str, Any] = dict(model_overrides) if model_overrides else {}
     effective_overrides["pretrained"] = False
     effective_overrides["freeze_backbone"] = bool(freeze_backbone)
+    if freeze_backbone and "unfreeze_backbone_layers" not in effective_overrides:
+        effective_overrides["unfreeze_backbone_layers"] = 0
     cfg_base = copy.deepcopy(raw_cfg) if raw_cfg else {"model": {}}
     policy, _ = build_policy_from_config(cfg_base, model_overrides=effective_overrides)
 
@@ -953,9 +955,7 @@ class OnlinePPOTrainer:
             self.policy = policy.to(self.device)
             if self.cfg.freeze_backbone:
                 object.__setattr__(self.policy.cfg, "freeze_backbone", True)
-                for p in self.policy.backbone.parameters():
-                    p.requires_grad_(False)
-                self.policy.backbone.eval()
+                self.policy._apply_backbone_freeze_state()
             self.policy_raw_cfg: dict[str, Any] = _materialize_policy_config(self.policy)
         else:
             self.policy, self.policy_raw_cfg = load_stage2_actor(
@@ -988,6 +988,7 @@ class OnlinePPOTrainer:
                 "spatial_conv.",
                 "spatial_attn_pool.",
                 "frame_pool_proj.",
+                "crosshair_fovea_proj.",
                 "aux_heatmap_head.",
                 "spatial_aim_proj.",
             )
@@ -1045,7 +1046,11 @@ class OnlinePPOTrainer:
             weight_decay=self.cfg.weight_decay,
         )
 
-        if self.cfg.freeze_backbone and self.cfg.cache_backbone_tokens:
+        if (
+            self.cfg.freeze_backbone
+            and int(self.policy.cfg.unfreeze_backbone_layers) == 0
+            and self.cfg.cache_backbone_tokens
+        ):
             use_backbone_tokens = (
                 (not self.freeze_spatial_encoder)
                 or (float(self.cfg.aux_coef) > 0.0)
@@ -1127,6 +1132,19 @@ class OnlinePPOTrainer:
                     logger.info(
                         "Compiled frozen vision backbone with torch.compile(reduce-overhead)"
                     )
+                # Eagerly compile Triton kernels + capture CUDA graph before any live CS2 reset.
+                ac_dt = self._autocast_dtype()
+                dummy_rgb = torch.zeros(
+                    (self.num_envs, 3, img_h, img_w), dtype=torch.uint8, device=self.device
+                )
+                with torch.no_grad(), torch.autocast(
+                    device_type=self.device.type, dtype=ac_dt, enabled=ac_dt is not None
+                ):
+                    for _ in range(2):
+                        if self._compiled_encode_frames is not None:
+                            _ = self._compiled_encode_frames(dummy_rgb)
+                        elif self._compiled_extract_tokens is not None:
+                            _ = self._compiled_extract_tokens(dummy_rgb)
             except Exception as exc:
                 logger.warning("torch.compile unavailable for visual encoder (%s); using eager", exc)
 
@@ -1428,7 +1446,11 @@ class OnlinePPOTrainer:
         host_np = host_slice.numpy()
         for bi, obs in enumerate(obs_list):
             host_np[bi] = obs["rgb"]
-        rgb_t = host_slice.to(device=self.device, non_blocking=True).permute(0, 3, 1, 2)
+        rgb_t = (
+            host_slice.to(device=self.device, non_blocking=True)
+            .permute(0, 3, 1, 2)
+            .contiguous()
+        )
 
         ac_dtype = self._autocast_dtype()
         spatial_tokens: torch.Tensor | None = None
@@ -2957,8 +2979,13 @@ class OnlinePPOTrainer:
             )
 
             if eval_stats:
+                fv = float(eval_stats.get("eval_fire_p_vis", float("nan")))
+                fn = float(eval_stats.get("eval_fire_p_novis", float("nan")))
+                hm_err = float(eval_stats.get("eval_hm_loc_err_patches", float("nan")))
+                win1v1 = float(eval_stats.get("eval_duel_1v1_win_rate", float("nan")))
                 logger.info(
-                    "[EVAL u=%d] bot=%d eps=%d dmg=%.1f k=%.2f d=%.2f win=%.2f rew=%.3f steps=%.1f"
+                    "[EVAL u=%d] bot=%d eps=%d dmg=%.1f k=%.2f d=%.2f win=%.2f win1v1=%.2f"
+                    " fv=%.3f fn=%.4f hm_err=%.2f rew=%.3f steps=%.1f"
                     " team_dmg=%.1f tk=%.2f fire_p_tm=%.2f",
                     self.update_idx,
                     eval_bot_diff,
@@ -2969,12 +2996,24 @@ class OnlinePPOTrainer:
                     0.0
                     if math.isnan(eval_stats["eval_win_rate"])
                     else eval_stats["eval_win_rate"],
+                    0.0 if math.isnan(win1v1) else win1v1,
+                    0.0 if math.isnan(fv) else fv,
+                    0.0 if math.isnan(fn) else fn,
+                    0.0 if math.isnan(hm_err) else hm_err,
                     eval_stats["eval_mean_reward"],
                     eval_stats["eval_mean_steps"],
                     eval_stats["eval_team_damage_per_ep"],
                     eval_stats["eval_teamkills_per_ep"],
                     eval_stats["eval_fire_p_teammate_only"],
                 )
+                fire_thr = self.cfg.eval_fire_threshold
+                if fire_thr is not None and not math.isnan(fv) and fv < float(fire_thr):
+                    logger.warning(
+                        "[EVAL u=%d] eval_fire_p_vis (%.3f) < eval_fire_threshold (%.3f): threshold may suppress firing!",
+                        self.update_idx,
+                        fv,
+                        float(fire_thr),
+                    )
 
             if self.cfg.eval_every_updates > 0 and self.env.cfg.use_combat_scenarios:
                 if eval_stats:
