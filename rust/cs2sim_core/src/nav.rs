@@ -4,6 +4,9 @@
 
 use std::cell::RefCell;
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::OnceLock;
+
+use rayon::prelude::*;
 
 use crate::math::{v3, V3};
 use crate::world::{World, BLOCK_PLAYER};
@@ -21,6 +24,9 @@ pub struct Nav {
     pub nodes: Vec<V3>,
     edges: Vec<[u32; 8]>,
     cells: HashMap<(i32, i32), Vec<u32>>,
+    /// Walking distance between every pair of nodes in whole units (`u16::MAX` = no path),
+    /// row = from, column = to. Built on first use (about n^2 * 2 bytes).
+    all_pairs: OnceLock<Vec<u16>>,
 }
 
 thread_local! {
@@ -50,7 +56,7 @@ impl Nav {
     pub fn build(world: &World, seeds: &[V3]) -> Nav {
         let mins = v3(-16.0, -16.0, 0.0);
         let maxs = v3(16.0, 16.0, 72.0);
-        let mut nav = Nav { nodes: Vec::new(), edges: Vec::new(), cells: HashMap::new() };
+        let mut nav = Nav { nodes: Vec::new(), edges: Vec::new(), cells: HashMap::new(), all_pairs: OnceLock::new() };
         let mut queue: Vec<u32> = Vec::new();
         // Standing spot in cell `c` reached by dropping the hull from height `z_top`.
         let land = |c: (i32, i32), z_top: f32| -> Option<V3> {
@@ -142,6 +148,43 @@ impl Nav {
             }
         }
         best
+    }
+
+    /// Walking distance in units from `from` to `to` along the graph, or None when either
+    /// end is off the graph or no path exists. O(1) after the first call builds the table.
+    pub fn distance(&self, from: V3, to: V3) -> Option<f32> {
+        let (s, g) = (self.nearest(from)? as usize, self.nearest(to)? as usize);
+        let n = self.nodes.len();
+        let table = self.all_pairs.get_or_init(|| {
+            let mut t = vec![u16::MAX; n * n];
+            t.par_chunks_mut(n).enumerate().for_each(|(src, row)| {
+                let mut dist = vec![f32::MAX; n];
+                let mut open = BinaryHeap::new();
+                dist[src] = 0.0;
+                open.push(Open(0.0, src as u32));
+                while let Some(Open(d, a)) = open.pop() {
+                    if d > dist[a as usize] {
+                        continue;
+                    }
+                    for &b in self.edges[a as usize].iter() {
+                        if b == NONE {
+                            continue;
+                        }
+                        let c = d + (self.nodes[b as usize] - self.nodes[a as usize]).len();
+                        if c < dist[b as usize] {
+                            dist[b as usize] = c;
+                            open.push(Open(c, b));
+                        }
+                    }
+                }
+                for (o, &d) in row.iter_mut().zip(dist.iter()) {
+                    *o = if d < 65_000.0 { d.round() as u16 } else { u16::MAX };
+                }
+            });
+            t
+        });
+        let d = table[s * n + g];
+        (d != u16::MAX).then_some(d as f32)
     }
 
     /// Point to walk toward from `from` to get to `to`: the node `lookahead` edges along the
@@ -255,5 +298,13 @@ mod tests {
         assert!(max_y > 480.0, "path did not go through the gap (max y {max_y})");
         // Unreachable target (outside the floor) gives no waypoint.
         assert!(nav.waypoint(start, v3(5000.0, 5000.0, 0.0), 1).is_none());
+        // Walking distance goes around the wall: far longer than the 440 u straight line, and
+        // it shrinks along the path.
+        let d0 = nav.distance(start, goal).expect("distance exists");
+        assert!(d0 > 900.0 && d0 < 1400.0, "distance {d0}");
+        let mid = nav.waypoint(start, goal, 6).unwrap();
+        assert!(nav.distance(mid, goal).unwrap() < d0 - 100.0);
+        assert_eq!(nav.distance(start, start), Some(0.0));
+        assert!(nav.distance(start, v3(5000.0, 5000.0, 0.0)).is_none());
     }
 }

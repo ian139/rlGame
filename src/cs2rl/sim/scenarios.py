@@ -47,12 +47,47 @@ FULL_ROUND_SCENARIOS: tuple[CombatScenario, ...] = (
         (_ct((-1634.0, 2600.0, 12.0), -20.0), _ct((-1958.0, 2913.0, 40.0), -35.0), _t((-1896.0, 1375.0, 44.0), 78.0), _t(T_SPAWNS[0], 90.0)), max_steps=720,
     ),
     # Retakes from spawn: defenders already on site, the ego arrives from CT spawn.
-    CombatScenario(
-        "sim_a_retake_from_spawn_2v2_ct", "skirmish", "de_dust2", "CT",
-        (_ct(CT_SPAWNS[2], 90.0), _ct(CT_SPAWNS[3], 90.0), _t((1120.0, 2600.0, 102.0), -135.0), _t((1180.0, 2900.0, 134.0), -110.0)), max_steps=720,
-    ),
+    # (An A retake from CT spawn was dropped: the scripted bots never reach each other there,
+    # so every round ran to the time limit.)
     CombatScenario(
         "sim_b_retake_from_spawn_2v2_ct", "skirmish", "de_dust2", "CT",
         (_ct(CT_SPAWNS[0], 180.0), _ct(CT_SPAWNS[1], 180.0), _t((-1634.0, 2600.0, 12.0), -20.0), _t((-1958.0, 2913.0, 40.0), -35.0)), max_steps=720,
+    ),
+)  # fmt: skip
+
+
+# The live eval set v2 (`EVAL_SET_V2_SCENARIO_NAMES` on main), copied here because this
+# branch's `cs2rl.live.scenarios` predates it. Same names and spawns. The two retakes are
+# played as elimination only: the simulator has no bomb.
+def _duel(name: str, ct: tuple[float, float, float], ct_yaw: float, t: tuple[float, float, float], t_yaw: float) -> CombatScenario:
+    return CombatScenario(name, "duel", "de_dust2", "CT", (_ct(ct, ct_yaw), _t(t, t_yaw)), max_steps=288)
+
+
+EVAL_V2_SCENARIOS: tuple[CombatScenario, ...] = (
+    _duel("dust2_a_long_duel_ct_v2", (1393.0, 1515.0, 2.0), -106.0, (1220.0, 920.0, 2.0), 74.0),
+    _duel("dust2_a_short_duel_ct", (460.0, 2100.0, 102.0), -110.0, (325.0, 1630.0, 22.0), 75.0),
+    _duel("dust2_mid_xbox_duel_ct_v2", (-430.0, 1980.0, -118.0), -84.0, (-360.0, 1320.0, -116.0), 96.0),
+    _duel("dust2_b_tunnels_duel_ct_v2", (-1634.0, 2400.0, 12.0), -110.0, (-1820.0, 1880.0, 6.0), 70.0),
+    CombatScenario(
+        "dust2_a_retake_3v3_ct", "retake", "de_dust2", "CT",
+        (_ct((600.0, 2120.0, -86.0), 35.0), _ct((460.0, 2100.0, 102.0), 30.0), _ct((1393.0, 1515.0, 2.0), 105.0),
+         _t((1120.0, 2600.0, 102.0), -135.0), _t((1180.0, 2900.0, 134.0), -110.0), _t((1323.0, 2152.0, 8.0), -100.0)),
+        max_steps=384,
+    ),
+    CombatScenario(
+        "dust2_b_retake_3v3_ct_v2", "retake", "de_dust2", "CT",
+        (_ct((-1260.0, 2280.0, 14.0), 150.0), _ct((-950.0, 2380.0, -38.0), 165.0), _ct((-1896.0, 1375.0, 44.0), 75.0),
+         _t((-1634.0, 2600.0, 12.0), -30.0), _t((-1958.0, 2913.0, 40.0), -35.0), _t((-1720.0, 1980.0, 6.0), 40.0)),
+        max_steps=384,
+    ),
+    CombatScenario(
+        "dust2_a_long_skirmish_2v2_t", "skirmish", "de_dust2", "T",
+        (_t((1120.0, 560.0, 14.0), 70.0), _t((1460.0, 540.0, -80.0), 92.0), _ct((1420.0, 1280.0, -4.0), -105.0), _ct((1323.0, 2152.0, 8.0), -85.0)),
+        max_steps=320,
+    ),
+    CombatScenario(
+        "dust2_mid_cat_skirmish_2v2_t", "skirmish", "de_dust2", "T",
+        (_t((-360.0, 1320.0, -116.0), 60.0), _t((-450.0, 950.0, -28.0), 89.0), _ct((-180.0, 1460.0, 8.0), -140.0), _ct((-430.0, 1980.0, -118.0), -88.0)),
+        max_steps=320,
     ),
 )  # fmt: skip

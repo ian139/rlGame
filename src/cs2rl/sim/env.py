@@ -82,7 +82,15 @@ FITTED_PARAMS: dict[tuple[str, str], float] = {
     # Stock bots (difficulty 0-1) in live duels land ~78% stomach and ~20% leg hits; a lower,
     # tighter aim moves the scripted bot toward that and improved held-out duel agreement.
     ("bot", "aim_z"): 36.0,
-    ("bot", "aim_noise"): 0.8,
+    # Live recording of stock bots (difficulty 0 and 1) shooting a standing, strafing, crossing
+    # and rushing ego on A long (2026-12-09, 96 + 48 episodes): they spray long bursts and land
+    # 11-20% of shots (18.6 shots per episode on a standing ego). Fitted to hit rate, time of
+    # death and death rate across those four cases; no separate held-out set (8 episodes per case).
+    ("bot", "aim_noise"): 2.0,
+    ("bot", "burst_shots"): 20.0,
+    ("bot", "burst_pause"): 0.1,
+    ("bot", "aim_lead"): 0.0,
+    ("bot", "recoil_comp"): 0.0,
 }
 
 
@@ -106,6 +114,9 @@ class FastSimConfig:
     ego_teamkill: float = -1.0
     terminate_on_ego_death: bool = True
     auto_reset: bool = True
+    # Play retake scenarios as elimination only (the simulator has no bomb). Off by default so a
+    # caller cannot mistake a retake here for the live one.
+    retakes_as_elimination: bool = False
     # Apply FITTED_PARAMS on top of the core defaults (off only to measure the unfitted core).
     use_fitted: bool = True
     # Extra core parameters as {(group, name): value}, groups move/sim/reward/bot/combat.
@@ -127,7 +138,7 @@ class FastSimVecEnv:
             else default_sim_scenarios()
         )
         unsupported = [s.name for s in self.scenarios if s.kind == "retake"]
-        if unsupported:
+        if unsupported and not self.cfg.retakes_as_elimination:
             raise ValueError(f"retake scenarios need bomb rules, which the simulator lacks: {unsupported}")
         self.action_space = ActionSpace()
         self.num_envs = int(self.cfg.num_envs)

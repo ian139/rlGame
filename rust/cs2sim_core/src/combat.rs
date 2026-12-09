@@ -386,6 +386,56 @@ pub fn weapon_def(item_id: u16) -> Option<&'static WeaponDef> {
 }
 
 
+/// A weapon known only to observations of externally supplied state (`observe_external`):
+/// just the item id, the unscoped max speed and the clip size are real (EXTRACT,
+/// data/cs2_extract/weapons.json `m_flMaxSpeed[0]`, `m_iMaxClip1`). Everything else is the
+/// knife's and the weapon is flagged melee, so it can never fire in the simulator.
+const fn obs_only(item_id: u16, name: &'static str, max_speed: f32, clip_size: i32) -> WeaponDef {
+    WeaponDef { item_id, name, max_speed, clip_size, ..KNIFE_CT }
+}
+
+/// Every other standard item a human demo can hold. Not reachable through `weapon_def`,
+/// so scenarios and the damage query still accept only the fully modelled weapons.
+pub static OBS_ONLY_WEAPONS: [WeaponDef; 37] = [
+    obs_only(1, "weapon_deagle", 230.0, 7),
+    obs_only(2, "weapon_elite", 240.0, 30),
+    obs_only(3, "weapon_fiveseven", 240.0, 20),
+    obs_only(8, "weapon_aug", 220.0, 30),
+    obs_only(9, "weapon_awp", 200.0, 5),
+    obs_only(10, "weapon_famas", 220.0, 25),
+    obs_only(11, "weapon_g3sg1", 215.0, 20),
+    obs_only(13, "weapon_galilar", 215.0, 35),
+    obs_only(14, "weapon_m249", 195.0, 100),
+    obs_only(17, "weapon_mac10", 240.0, 30),
+    obs_only(19, "weapon_p90", 230.0, 50),
+    obs_only(23, "weapon_mp5sd", 235.0, 30),
+    obs_only(24, "weapon_ump45", 230.0, 25),
+    obs_only(25, "weapon_xm1014", 215.0, 7),
+    obs_only(26, "weapon_bizon", 240.0, 64),
+    obs_only(27, "weapon_mag7", 225.0, 5),
+    obs_only(28, "weapon_negev", 150.0, 150),
+    obs_only(29, "weapon_sawedoff", 210.0, 7),
+    obs_only(30, "weapon_tec9", 240.0, 18),
+    obs_only(31, "weapon_taser", 230.0, 1),
+    obs_only(32, "weapon_hkp2000", 240.0, 13),
+    obs_only(33, "weapon_mp7", 220.0, 30),
+    obs_only(34, "weapon_mp9", 240.0, 30),
+    obs_only(35, "weapon_nova", 220.0, 8),
+    obs_only(36, "weapon_p250", 240.0, 13),
+    obs_only(38, "weapon_scar20", 215.0, 20),
+    obs_only(39, "weapon_sg556", 210.0, 30),
+    obs_only(40, "weapon_ssg08", 230.0, 10),
+    obs_only(43, "weapon_flashbang", 245.0, 0),
+    obs_only(44, "weapon_hegrenade", 245.0, 0),
+    obs_only(45, "weapon_smokegrenade", 245.0, 0),
+    obs_only(46, "weapon_molotov", 245.0, 0),
+    obs_only(47, "weapon_decoy", 245.0, 0),
+    obs_only(48, "weapon_incgrenade", 245.0, 0),
+    obs_only(49, "weapon_c4", 250.0, 0),
+    obs_only(63, "weapon_cz75a", 240.0, 12),
+    obs_only(64, "weapon_revolver", 180.0, 8),
+];
+
 // ---------------------------------------------------------------------------------------
 // Tunable model constants
 // ---------------------------------------------------------------------------------------

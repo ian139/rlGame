@@ -64,6 +64,9 @@ pub const PF_IS_BOT: usize = 26;
 pub const PF_LOS_MASK: usize = 27; // bit j set: this player has line of sight to slot j
 pub const PF_SHOTS_FIRED: usize = 28; // shots fired this step
 pub const PF_FLINCH: usize = 29;
+/// Input only (`observe_external`): 1 = the player holds the walk key, so its footsteps
+/// are silent. `step` never writes it.
+pub const PF_WALK_HELD: usize = 30;
 
 /// Per-env row written to the `globals` buffer (`[B, GLOBAL_FEATS]`).
 pub const GLOBAL_FEATS: usize = 12;
@@ -89,7 +92,7 @@ pub const EV_DEATH: f32 = 2.0;
 pub const EV_ROUND_END: f32 = 3.0;
 
 pub const OBS_SELF: usize = 24;
-pub const OBS_OTHER: usize = 16;
+pub const OBS_OTHER: usize = 20;
 pub const SOUND_SECTORS: usize = 8;
 pub const SOUND_RANGES: usize = 3;
 pub const OBS_SOUND: usize = SOUND_SECTORS * SOUND_RANGES * 2;
@@ -157,6 +160,20 @@ pub struct SimParams {
     /// Radius multiplier for the arm hitbox capsules. The extracted idle rifle pose holds
     /// the arms in front of the chest; live hits land on arms far less often. FIT.
     pub arm_radius_scale: f32,
+    /// Blank the observation features a live snapshot cannot supply (own inaccuracy, aim
+    /// punch, tagging slowdown). A teacher meant to label live states must be trained with
+    /// this on, so its inputs are the same in the sim and on the fleet.
+    pub obs_live_compat: bool,
+    /// Potential-based shaping for the ego: reward += coef * (gamma * phi' - phi) with
+    /// phi = -(walking distance to the nearest living enemy, capped at `nav_shaping_cap`) and
+    /// phi = 0 after termination. 0 disables it. It uses true enemy positions (privileged),
+    /// which is fine for a reward; being potential-based it leaves the optimal policy unchanged.
+    pub nav_shaping_coef: f32,
+    pub nav_shaping_gamma: f32,
+    pub nav_shaping_cap: f32,
+    /// Added to the ego's reward when the episode hits its step limit (the live env's
+    /// `stall_timeout_penalty`): running out the clock is never a win. 0 disables it.
+    pub timeout_penalty: f32,
 }
 
 impl Default for SimParams {
@@ -182,6 +199,11 @@ impl Default for SimParams {
             auto_reset: true,
             spawn_deploy: true,
             arm_radius_scale: 1.0,
+            obs_live_compat: false,
+            nav_shaping_coef: 0.0,
+            nav_shaping_gamma: 0.995,
+            nav_shaping_cap: 4000.0,
+            timeout_penalty: 0.0,
         }
     }
 }
@@ -256,6 +278,11 @@ pub struct BotParams {
     /// Height above the target's feet the bot aims at when not aiming at the head, u.
     /// 46 is the chest; live stock bots (difficulty 0-1) land mostly stomach and leg hits.
     pub aim_z: f32,
+    /// Steps of target motion the bot leads by: it aims where the target will be after
+    /// `aim_lead` steps at its current velocity. Without a lead a bot that re-aims once per
+    /// step trails any strafing target and almost never hits it (2% of shots on a running
+    /// player, against 70% on a standing one), which a learning agent exploits by rushing.
+    pub aim_lead: f32,
 }
 
 impl Default for BotParams {
@@ -274,6 +301,7 @@ impl Default for BotParams {
             fov_half_deg: 60.0,
             recoil_comp: 0.5,
             aim_z: 46.0,
+            aim_lead: 1.0,
         }
     }
 }
@@ -337,7 +365,16 @@ pub struct Env {
     /// Legal-mode team memory: last time/position an enemy slot was spotted by team t (0 = T, 1 = CT).
     seen_time: [[f32; MAXP]; 2],
     seen_pos: [[V3; MAXP]; 2],
+    /// Per listener: last time each enemy slot was heard (-1 never) and where the cue
+    /// placed it (listener position + sector centre direction * range band centre).
+    heard_time: [[f32; MAXP]; MAXP],
+    heard_pos: [[V3; MAXP]; MAXP],
     rng_ctr: u64,
+    /// Shaping potential of the current state (see `SimParams::nav_shaping_coef`).
+    phi: f32,
+    /// Step limit used for the observation's time feature when state is supplied from
+    /// outside (`observe_external`); 0 = use the scenario's.
+    ext_max_steps: u32,
 }
 
 /// Action inputs for one `step`, flat row-major `[B, P, ..]`.
@@ -470,7 +507,11 @@ impl BatchEnv {
                 dmg: [[0.0; MAXP]; MAXP],
                 seen_time: [[-1.0; MAXP]; 2],
                 seen_pos: [[V3::ZERO; MAXP]; 2],
+                heard_time: [[-1.0; MAXP]; MAXP],
+                heard_pos: [[V3::ZERO; MAXP]; MAXP],
                 rng_ctr: 0,
+                phi: 0.0,
+                ext_max_steps: 0,
             })
             .collect();
         let allowed = (0..scenarios.len()).collect();
@@ -491,6 +532,34 @@ impl BatchEnv {
             pmax,
             nav: OnceLock::new(),
         })
+    }
+
+    /// For each env: the point the ego should walk toward to reach its nearest living enemy
+    /// along the walk graph (`lookahead` edges ahead), written as `[B, 3]`. Falls back to the
+    /// enemy's position when either is off the graph, and to the ego's own position when no
+    /// enemy is alive. Uses true enemy positions: for scripted teachers and shaping only.
+    pub fn ego_waypoints(&self, lookahead: usize, out: &mut [f32]) {
+        let nav = self.nav();
+        self.envs.par_iter().zip(out.par_chunks_mut(3)).for_each(|(e, o)| {
+            let ego = &e.players[0];
+            let mut goal: Option<V3> = None;
+            let mut best = f32::MAX;
+            for j in 1..e.n {
+                let q = &e.players[j];
+                if q.alive && q.team != ego.team {
+                    let d = (q.mv.pos - ego.mv.pos).len();
+                    if d < best {
+                        best = d;
+                        goal = Some(q.mv.pos);
+                    }
+                }
+            }
+            let w = match goal {
+                Some(g) => nav.waypoint(ego.mv.pos, g, lookahead).unwrap_or(g),
+                None => ego.mv.pos,
+            };
+            o.copy_from_slice(&w.to_array());
+        });
     }
 
     /// Rebuild the hitbox set from the extracted pose and the current `arm_radius_scale`.
@@ -514,6 +583,104 @@ impl BatchEnv {
     }
     pub fn obs_dim(&self) -> usize {
         obs_dim(self.pmax)
+    }
+
+    /// Build observations for externally supplied state (a live game snapshot) instead of
+    /// simulated state. `players` is `[B, P, PLAYER_FEATS]` in the same layout `step` writes
+    /// (slot 0 = ego; active, team, alive, health, armor, helmet, pos, vel, pitch, yaw,
+    /// grounded, duck, weapon, clip, reserve, reloading and shots-fired are read; the rest
+    /// is ignored). `meta` is `[B, 3]` = (episode step, step limit, 1 to start a new episode
+    /// and clear the team's last-seen memory). Line of sight, spotting and the last-seen
+    /// memory are computed with the simulator's own rules on its own map geometry.
+    pub fn observe_external(&mut self, players: &[f32], meta: &[f32], obs: &mut [f32]) {
+        let pmax = self.pmax;
+        let od = obs_dim(pmax);
+        let mut envs = std::mem::take(&mut self.envs);
+        {
+            let this = &*self;
+            (
+                envs.par_iter_mut(),
+                players.par_chunks(pmax * PLAYER_FEATS),
+                meta.par_chunks(3),
+                obs.par_chunks_mut(pmax * od),
+            )
+                .into_par_iter()
+                .with_min_len(8)
+                .for_each(|(e, rows, m, o)| {
+                    if m[2] != 0.0 {
+                        e.seen_time = [[-1.0; MAXP]; 2];
+                        e.seen_pos = [[V3::ZERO; MAXP]; 2];
+                        e.heard_time = [[-1.0; MAXP]; MAXP];
+                    }
+                    e.step = m[0].max(0.0) as u32;
+                    e.tick = e.step as u64 * this.sp.ticks_per_step as u64;
+                    e.ext_max_steps = m[1].max(1.0) as u32;
+                    let mut n = 0;
+                    for i in 0..pmax {
+                        let r = &rows[i * PLAYER_FEATS..(i + 1) * PLAYER_FEATS];
+                        let p = &mut e.players[i];
+                        *p = blank_player();
+                        if r[PF_ACTIVE] == 0.0 {
+                            continue;
+                        }
+                        n = i + 1;
+                        p.active = true;
+                        p.team = r[PF_TEAM] as u8;
+                        p.alive = r[PF_ALIVE] != 0.0;
+                        p.health = r[PF_HEALTH];
+                        p.armor = r[PF_ARMOR] as i32;
+                        p.helmet = r[PF_HELMET] != 0.0;
+                        p.mv.pos = v3(r[PF_POS], r[PF_POS + 1], r[PF_POS + 2]);
+                        p.mv.vel = v3(r[PF_VEL], r[PF_VEL + 1], r[PF_VEL + 2]);
+                        p.pitch = r[PF_PITCH];
+                        p.yaw = r[PF_YAW];
+                        p.mv.on_ground = r[PF_GROUNDED] != 0.0;
+                        p.mv.duck_amount = r[PF_DUCK].clamp(0.0, 1.0);
+                        // Unknown weapons fall back to the first registered rifle.
+                        p.wtab = this.weapon_ids.iter().position(|&w| w == r[PF_WEAPON] as u16).unwrap_or(0);
+                        p.ws.clip = r[PF_CLIP] as i32;
+                        p.ws.reserve = r[PF_RESERVE] as i32;
+                        p.ws.reloading = r[PF_RELOADING] != 0.0;
+                        p.shots_step = r[PF_SHOTS_FIRED] as u32;
+                        p.buttons[BTN_WALK] = r[PF_WALK_HELD] != 0.0;
+                        p.is_bot = i != 0;
+                    }
+                    e.n = n;
+                    this.update_visibility(e);
+                    this.update_heard(e);
+                    this.write_obs(e, o);
+                });
+        }
+        self.envs = envs;
+    }
+
+    /// Make `observe_external` resolve every standard item id to its own max speed and clip
+    /// size instead of the first scenario rifle. Appends to the weapon table, so the indices
+    /// of the scenario weapons do not move; nothing changes until this is called.
+    pub fn register_obs_weapons(&mut self) {
+        for def in combat::WEAPONS.iter().chain(combat::OBS_ONLY_WEAPONS.iter()) {
+            if !self.weapon_ids.contains(&def.item_id) {
+                self.weapon_ids.push(def.item_id);
+                self.weapons.push(WeaponEntry { def, table: combat::recoil_table(def) });
+            }
+        }
+    }
+
+    /// Item ids `observe_external` resolves exactly (others fall back to the first one).
+    pub fn weapon_ids(&self) -> &[u16] {
+        &self.weapon_ids
+    }
+
+    /// Per env and slot, the masks the last `step`/`observe_external` computed, flat
+    /// `[B, P, 2]`: (line-of-sight mask: bit j = this player has line of sight to slot j,
+    /// no view cone; spotted-by mask: bit i = slot i has this player in sight and in its cone).
+    pub fn visibility_masks(&self, out: &mut [i32]) {
+        for (e, o) in self.envs.iter().zip(out.chunks_mut(self.pmax * 2)) {
+            for i in 0..self.pmax {
+                o[i * 2] = e.players[i].los as i32;
+                o[i * 2 + 1] = e.players[i].spotted_by as i32;
+            }
+        }
     }
 
     /// Restart every env's episode counter from `seed` and reset all envs.
@@ -543,6 +710,7 @@ impl BatchEnv {
                 .with_min_len(8)
                 .for_each(|(e, players, globals, events, n_events, reward, term, trunc, obs)| {
                     this.reset_env(e);
+                    e.phi = if this.sp.nav_shaping_coef != 0.0 { this.potential(e) } else { 0.0 };
                     events.fill(0.0);
                     *n_events = 0;
                     reward.fill(0.0);
@@ -593,9 +761,21 @@ impl BatchEnv {
                         let truncated = !terminated && e.step >= this.scenarios[e.scenario].max_steps;
                         *term = terminated as u8;
                         *trunc = truncated as u8;
+                        if truncated {
+                            reward[0] += this.sp.timeout_penalty;
+                        }
+                        if this.sp.nav_shaping_coef != 0.0 {
+                            // Terminal states have potential 0; a time-limit cut is not terminal.
+                            let phi_next = if terminated { 0.0 } else { this.potential(e) };
+                            reward[0] += this.sp.nav_shaping_coef * (this.sp.nav_shaping_gamma * phi_next - e.phi);
+                            e.phi = phi_next;
+                        }
                         if (terminated || truncated) && this.sp.auto_reset {
                             let dropped = e.events_dropped;
                             this.reset_env(e);
+                            if this.sp.nav_shaping_coef != 0.0 {
+                                e.phi = this.potential(e);
+                            }
                             this.write_state(e, players, globals, obs);
                             globals[GF_EVENTS_DROPPED] = dropped as f32;
                         } else {
@@ -605,6 +785,33 @@ impl BatchEnv {
                 );
         }
         self.envs = envs;
+    }
+
+    fn nav(&self) -> &Nav {
+        self.nav.get_or_init(|| {
+            let seeds: Vec<V3> = self.scenarios.iter().flat_map(|s| s.spawns.iter().map(|sp| sp.pos)).collect();
+            Nav::build(&self.world, &seeds)
+        })
+    }
+
+    /// Shaping potential for the ego: minus the capped walking distance to the nearest living enemy.
+    fn potential(&self, e: &Env) -> f32 {
+        let ego = &e.players[0];
+        if !ego.alive {
+            return 0.0;
+        }
+        let cap = self.sp.nav_shaping_cap;
+        let mut best = cap;
+        let nav = self.nav();
+        for j in 1..e.n {
+            let q = &e.players[j];
+            if q.alive && q.team != ego.team {
+                // Off the graph (mid-jump, on a box): fall back to the straight-line distance.
+                let d = nav.distance(ego.mv.pos, q.mv.pos).unwrap_or_else(|| (q.mv.pos - ego.mv.pos).len());
+                best = best.min(d);
+            }
+        }
+        -best
     }
 
     fn uniform(&self, e: &mut Env, stream: u64) -> f32 {
@@ -626,9 +833,11 @@ impl BatchEnv {
         e.winner = 0;
         e.events.clear();
         e.events_dropped = 0;
+        e.ext_max_steps = 0;
         e.dmg = [[0.0; MAXP]; MAXP];
         e.seen_time = [[-1.0; MAXP]; 2];
         e.seen_pos = [[V3::ZERO; MAXP]; 2];
+        e.heard_time = [[-1.0; MAXP]; MAXP];
         for i in 0..MAXP {
             e.players[i] = blank_player();
         }
@@ -650,6 +859,23 @@ impl BatchEnv {
             p.health = s.health;
             p.armor = self.sp.spawn_armor;
             p.helmet = self.sp.spawn_helmet;
+            // A spawn point may graze a wall or clip brush (the hull is 32 wide). The game pushes
+            // the player out sideways; do the same rather than letting `settle` lift it over the
+            // obstacle: take the nearest free spot within 24 u horizontally.
+            let (mins, maxs) = movement::hull(&self.mp, 0.0);
+            let lift = v3(0.0, 0.0, 0.5);
+            if self.world.box_overlaps(pos + lift, mins, maxs, crate::world::BLOCK_PLAYER) {
+                'nudge: for r in [2.0f32, 4.0, 8.0, 12.0, 16.0, 24.0] {
+                    for k in 0..8 {
+                        let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                        let cand = pos + v3(a.cos() * r, a.sin() * r, 0.0);
+                        if !self.world.box_overlaps(cand + lift, mins, maxs, crate::world::BLOCK_PLAYER) {
+                            pos = cand;
+                            break 'nudge;
+                        }
+                    }
+                }
+            }
             p.mv = MoveState::spawn(pos);
             movement::settle(&self.world, &self.mp, &mut p.mv);
             p.pitch = s.pitch.clamp(-89.0, 89.0);
@@ -740,6 +966,44 @@ impl BatchEnv {
                     max_speed: self.weapons[p.wtab].def.max_speed,
                 };
                 movement::tick(&self.world, &self.mp, &mut p.mv, &cmd, dt);
+            }
+
+            // Players block each other: push overlapping hulls apart horizontally (each moves
+            // half the overlap, and only if its new spot is free of map geometry).
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if !e.players[i].alive || !e.players[j].alive {
+                        continue;
+                    }
+                    let (pi, pj) = (e.players[i].mv.pos, e.players[j].mv.pos);
+                    let hi = 72.0 - 18.0 * e.players[i].mv.duck_amount;
+                    let hj = 72.0 - 18.0 * e.players[j].mv.duck_amount;
+                    if pi.z >= pj.z + hj || pj.z >= pi.z + hi {
+                        continue;
+                    }
+                    let d = v3(pj.x - pi.x, pj.y - pi.y, 0.0);
+                    let dist = d.len2d();
+                    const MIN_SEP: f32 = 32.0;
+                    if dist >= MIN_SEP {
+                        continue;
+                    }
+                    let dir = if dist > 1e-3 { d * (1.0 / dist) } else { v3(1.0, 0.0, 0.0) };
+                    let push = dir * (0.5 * (MIN_SEP - dist));
+                    for (k, delta) in [(i, -push), (j, push)] {
+                        let p = &mut e.players[k];
+                        let (mins, maxs) = movement::hull(&self.mp, p.mv.duck_amount);
+                        let to = p.mv.pos + delta;
+                        if !self.world.box_overlaps(to, mins, maxs, crate::world::BLOCK_PLAYER) {
+                            p.mv.pos = to;
+                        }
+                        // Lose the velocity component that drives into the other player.
+                        let toward = if k == i { dir } else { -dir };
+                        let vn = p.mv.vel.dot(toward);
+                        if vn > 0.0 {
+                            p.mv.vel -= toward * vn;
+                        }
+                    }
+                }
             }
 
             // Weapons: everyone fires on the same tick state, then hits are applied.
@@ -838,6 +1102,7 @@ impl BatchEnv {
         }
         e.step += 1;
         self.update_visibility(e);
+        self.update_heard(e);
     }
 
     fn apply_hit(&self, e: &mut Env, i: usize, j: usize, hitgroup: u8, dist: f32) {
@@ -926,7 +1191,19 @@ impl BatchEnv {
                 if dist > self.sp.spot_max_dist {
                     continue;
                 }
-                let clear = pts.iter().any(|&pt| !self.world.occluded(eye, pt, BLOCK_VISION));
+                let mut clear = pts.iter().any(|&pt| !self.world.occluded(eye, pt, BLOCK_VISION));
+                if !clear && dist > 1.0 {
+                    // Partial exposure at a wall edge: a shoulder or the side of the head shows
+                    // although the body's centre line is hidden. In live duels 97% of the cases
+                    // the game called visible and the centre line missed had such a point clear.
+                    let side = v3(-to.y, to.x, 0.0).normalized();
+                    'edge: for &(k, off) in &[(1usize, 12.0f32), (1, -12.0), (0, 8.0), (0, -8.0), (2, 12.0), (2, -12.0)] {
+                        if !self.world.occluded(eye, pts[k] + side * off, BLOCK_VISION) {
+                            clear = true;
+                            break 'edge;
+                        }
+                    }
+                }
                 if !clear {
                     continue;
                 }
@@ -937,6 +1214,52 @@ impl BatchEnv {
                     e.seen_time[t][j] = now;
                     e.seen_pos[t][j] = e.players[j].mv.pos;
                 }
+            }
+        }
+    }
+
+    /// Sound cue from enemy `q` as heard by `me`: (bearing sector, footsteps range band,
+    /// gunfire range band). Footsteps need a running player on the ground inside the step
+    /// radius; gunfire needs a shot this step inside the shot radius.
+    fn sound_cue(&self, me: &Player, q: &Player) -> (usize, Option<usize>, Option<usize>) {
+        let to = q.mv.pos - me.mv.pos;
+        let d = to.len();
+        let b = wrap_deg(to.y.atan2(to.x).to_degrees() - me.yaw) + 180.0;
+        let sector = ((b / (360.0 / SOUND_SECTORS as f32)) as usize).min(SOUND_SECTORS - 1);
+        let qw = self.weapons[q.wtab].def;
+        let running = q.mv.on_ground && q.mv.vel.len2d() > 0.52 * qw.max_speed + 1.0 && !q.buttons[BTN_WALK];
+        let band = |r: f32| ((d / r * SOUND_RANGES as f32) as usize).min(SOUND_RANGES - 1);
+        let steps = (running && d <= self.sp.hear_step_radius).then(|| band(self.sp.hear_step_radius));
+        let shots = (q.shots_step > 0 && d <= self.sp.hear_shot_radius).then(|| band(self.sp.hear_shot_radius));
+        (sector, steps, shots)
+    }
+
+    /// Record where each living player last heard each enemy, from this step's cues. The
+    /// stored position is what the quantised cue says (sector centre, range band centre),
+    /// not the enemy's true position.
+    fn update_heard(&self, e: &mut Env) {
+        let now = e.tick as f32 * self.sp.tick_dt;
+        for k in 0..e.n {
+            if !e.players[k].alive {
+                continue;
+            }
+            for j in 0..e.n {
+                let (me, q) = (&e.players[k], &e.players[j]);
+                if j == k || !q.alive || q.team == me.team {
+                    continue;
+                }
+                let (sector, steps, shots) = self.sound_cue(me, q);
+                // Prefer the footstep cue: its range bands are finer.
+                let range = match (steps, shots) {
+                    (Some(b), _) => (b as f32 + 0.5) / SOUND_RANGES as f32 * self.sp.hear_step_radius,
+                    (None, Some(b)) => (b as f32 + 0.5) / SOUND_RANGES as f32 * self.sp.hear_shot_radius,
+                    (None, None) => continue,
+                };
+                let bearing = (sector as f32 + 0.5) * (360.0 / SOUND_SECTORS as f32) - 180.0 + me.yaw;
+                let (sb, cb) = bearing.to_radians().sin_cos();
+                let pos = me.mv.pos + v3(cb * range, sb * range, 0.0);
+                e.heard_time[k][j] = now;
+                e.heard_pos[k][j] = pos;
             }
         }
     }
@@ -983,7 +1306,9 @@ impl BatchEnv {
                         break;
                     }
                 }
-                let to = q.mv.pos + v3(0.0, 0.0, h) - eye;
+                // Lead the target and allow for the bot's own motion over the coming step.
+                let lead = (q.mv.vel - me.mv.vel) * (bp.aim_lead * step_dt);
+                let to = q.mv.pos + lead + v3(0.0, 0.0, h) - eye;
                 let want_yaw = to.y.atan2(to.x).to_degrees();
                 let want_pitch = -(to.z.atan2(to.len2d())).to_degrees();
                 let nz = [self.uniform(e, STREAM_BOT) * 2.0 - 1.0, self.uniform(e, STREAM_BOT) * 2.0 - 1.0];
@@ -1055,11 +1380,7 @@ impl BatchEnv {
                         // Follow the walk graph around cover; replan twice a second. Off the
                         // graph (or no path), fall back to walking straight at the goal.
                         if !me.bot.has_waypoint || now >= me.bot.replan_at || (me.bot.waypoint - me.mv.pos).len2d() < 24.0 {
-                            let nav = self.nav.get_or_init(|| {
-                                let seeds: Vec<V3> = self.scenarios.iter().flat_map(|s| s.spawns.iter().map(|sp| sp.pos)).collect();
-                                Nav::build(&self.world, &seeds)
-                            });
-                            let w = nav.waypoint(me.mv.pos, g, 3).unwrap_or(g);
+                            let w = self.nav().waypoint(me.mv.pos, g, 3).unwrap_or(g);
                             let b = &mut e.players[i].bot;
                             b.waypoint = w;
                             b.has_waypoint = true;
@@ -1230,11 +1551,16 @@ impl BatchEnv {
             o[15] = me.mv.duck_amount;
             o[16] = me.ws.clip as f32 / w.clip_size.max(1) as f32;
             o[17] = me.ws.reloading as u8 as f32;
-            o[18] = (me.inaccuracy * 20.0).min(1.0);
-            o[19] = me.mv.vel_modifier;
-            o[20] = me.ws.punch_pitch / 5.0;
-            o[21] = me.ws.punch_yaw / 5.0;
-            o[22] = e.step as f32 / sc.max_steps.max(1) as f32;
+            if self.sp.obs_live_compat {
+                o[19] = 1.0;
+            } else {
+                o[18] = (me.inaccuracy * 20.0).min(1.0);
+                o[19] = me.mv.vel_modifier;
+                o[20] = me.ws.punch_pitch / 5.0;
+                o[21] = me.ws.punch_yaw / 5.0;
+            }
+            let max_steps = if e.ext_max_steps > 0 { e.ext_max_steps } else { sc.max_steps };
+            o[22] = e.step as f32 / max_steps.max(1) as f32;
             o[23] = w.max_speed / 250.0;
 
             let eye = self.eye(me);
@@ -1286,6 +1612,28 @@ impl BatchEnv {
                 }
                 r[14] = (age / 10.0).min(1.0);
             }
+            // Last-heard memory of each enemy (both modes): where the cue placed it, in the
+            // view frame, and how long ago.
+            let mut slot = 0;
+            for j in 0..e.n {
+                if j == k {
+                    continue;
+                }
+                let q = &e.players[j];
+                let r = &mut o[OBS_SELF + slot * OBS_OTHER..OBS_SELF + (slot + 1) * OBS_OTHER];
+                slot += 1;
+                if q.team == me.team || !q.alive {
+                    continue;
+                }
+                if e.heard_time[k][j] < 0.0 {
+                    r[19] = 1.0;
+                    continue;
+                }
+                let to = e.heard_pos[k][j] - me.mv.pos;
+                r[16] = (to.x * cy + to.y * sy) / 2048.0;
+                r[17] = (-to.x * sy + to.y * cy) / 2048.0;
+                r[18] = ((now - e.heard_time[k][j]) / 10.0).min(1.0);
+            }
 
             // Sound cues from enemies: footsteps (running on the ground) and gunfire.
             let base = OBS_SELF + (self.pmax - 1) * OBS_OTHER;
@@ -1294,20 +1642,11 @@ impl BatchEnv {
                 if j == k || !q.alive || q.team == me.team {
                     continue;
                 }
-                let to = q.mv.pos - me.mv.pos;
-                let d = to.len();
-                let sector = {
-                    let b = wrap_deg(to.y.atan2(to.x).to_degrees() - me.yaw) + 180.0;
-                    ((b / (360.0 / SOUND_SECTORS as f32)) as usize).min(SOUND_SECTORS - 1)
-                };
-                let qw = self.weapons[q.wtab].def;
-                let running = q.mv.on_ground && q.mv.vel.len2d() > 0.52 * qw.max_speed + 1.0 && !q.buttons[BTN_WALK];
-                if running && d <= self.sp.hear_step_radius {
-                    let band = ((d / self.sp.hear_step_radius * SOUND_RANGES as f32) as usize).min(SOUND_RANGES - 1);
+                let (sector, steps, shots) = self.sound_cue(me, q);
+                if let Some(band) = steps {
                     o[base + sector * SOUND_RANGES + band] = 1.0;
                 }
-                if q.shots_step > 0 && d <= self.sp.hear_shot_radius {
-                    let band = ((d / self.sp.hear_shot_radius * SOUND_RANGES as f32) as usize).min(SOUND_RANGES - 1);
+                if let Some(band) = shots {
                     o[base + SOUND_SECTORS * SOUND_RANGES + sector * SOUND_RANGES + band] = 1.0;
                 }
             }
@@ -1456,7 +1795,8 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     ticks_per_step, tick_dt, mouse_count_deg, mouse_delay_ticks, key_delay_ticks, spawn_armor,
     spawn_helmet, ff_damage_scale, spot_fov_half_deg, spot_max_dist, terminate_on_ego_death,
     spawn_jitter_pos, spawn_jitter_yaw, obs_mode, hear_step_radius, hear_shot_radius,
-    assist_damage, auto_reset, spawn_deploy, arm_radius_scale,
+    assist_damage, auto_reset, spawn_deploy, arm_radius_scale, obs_live_compat,
+    nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
@@ -1467,7 +1807,7 @@ named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef
 
 named_params!(set_bot_param, get_bot_param, bot_param_names, BotParams, [
     reaction_time, turn_rate, aim_gain, aim_noise, fire_cone, burst_shots, burst_pause,
-    move_mode, strafe_period, aim_head, fov_half_deg, recoil_comp, aim_z,
+    move_mode, strafe_period, aim_head, fov_half_deg, recoil_comp, aim_z, aim_lead,
 ]);
 
 named_params!(set_combat_param, get_combat_param, combat_param_names, CombatParams, [
