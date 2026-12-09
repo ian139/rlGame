@@ -108,6 +108,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--policy", action="append", default=[], metavar="NAME=CHECKPOINT")
     ap.add_argument("--decoder", action="append", default=[], choices=("greedy", "mean", "sampled"), help="default: mean and sampled")
+    ap.add_argument(
+        "--extra", action="append", default=[], choices=("keys", "start", "keys+start"),
+        help="more mean-decoder rows: 'keys' draws the direction keys from their probabilities, 'start' forces forward for the first --start-steps steps of each episode",
+    )
+    ap.add_argument("--start-steps", type=int, default=8)
     ap.add_argument("--out", required=True)
     ap.add_argument("--name", default="movement")
     ap.add_argument("--num-envs", type=int, default=512)
@@ -153,6 +158,9 @@ def main() -> None:
         for dec in args.decoder or ("mean", "sampled"):
             kw = {"aim_temperature": 0.5} if dec == "sampled" else {}
             go(f"{name}/{dec}", ev.policy_actor(policy, history, dec, device, n, env.obs_dim, args.seed, **kw))
+        for extra in args.extra:
+            kw = {"sample_keys": "keys" in extra, "force_forward_steps": args.start_steps if "start" in extra else 0}
+            go(f"{name}/mean {extra}", ev.policy_actor(policy, history, "mean", device, n, env.obs_dim, args.seed, **kw))
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{args.name}.json").write_text(json.dumps(res, indent=1))

@@ -28,6 +28,7 @@ from cs2rl.sim.human_prior_policy import (
 
 OBS_CLAMP = 5.0
 FIRE = TRAINABLE_BUTTON_NAMES.index("fire")
+MOVE_KEYS = 4  # forward, back, left, right come first
 STEPS_PER_SECOND = 16
 
 
@@ -164,7 +165,7 @@ def load_policy(path: str, device: torch.device) -> tuple[torch.nn.Module, bool]
         policy = HumanPriorHistoryPolicy(cfg["hidden"], cfg["embed"], cfg["dim"], cfg["layers"], cfg["heads"], offsets=tuple(cfg["history_offsets"]),
                                          relative=not cfg.get("no_relative", False))  # fmt: skip
     else:
-        policy = HumanPriorPolicy(hidden=cfg["hidden"], embed=cfg["embed"])
+        policy = HumanPriorPolicy(hidden=cfg["hidden"], embed=cfg["embed"], mask_self=tuple(cfg.get("mask_self") or ()))
     policy.load_state_dict(ckpt["state_dict"])
     return policy.to(device).eval(), "history_offsets" in cfg
 
@@ -204,17 +205,22 @@ Actor = Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray, np.ndar
 
 
 def policy_actor(policy: torch.nn.Module, history: bool, mode: str, device: torch.device, num_envs: int, obs_dim: int, seed: int = 0,
-                 aim_temperature: float = 1.0, fire_threshold: float = 0.5) -> Actor:  # fmt: skip
+                 aim_temperature: float = 1.0, fire_threshold: float = 0.5, sample_keys: bool = False, force_forward_steps: int = 0) -> Actor:  # fmt: skip
     """An actor `(obs [B, D], done [B]) -> (d_pitch deg, d_yaw deg, buttons [B, 9] bool)`.
     `mode`: "greedy" (most likely bins and buttons), "mean" (expected turn, most likely
     buttons) or "sampled" (turn sampled at `aim_temperature`, buttons sampled). In the
     greedy and mean modes fire is pressed when its probability exceeds `fire_threshold`.
+    `sample_keys`: the four direction keys (forward, back, left, right) are drawn
+    from their probabilities each step whatever the mode; a key held 40% of the time is never
+    pressed by a 0.5 threshold. `force_forward_steps`: for that many steps at the start of each
+    episode the keys are replaced by forward alone, so the episode starts already moving.
     Observations are rounded to float16, as the training data is."""
     if mode not in ("greedy", "mean", "sampled"):
         raise ValueError(mode)
     space = ActionSpace()
     buf = ObsHistory(num_envs, obs_dim, policy.offsets, device) if history else None
     gen = torch.Generator().manual_seed(seed)
+    age = np.zeros(num_envs, dtype=np.int64)
 
     @torch.no_grad()
     def act(obs: np.ndarray, done: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -228,7 +234,16 @@ def policy_actor(policy: torch.nn.Module, history: bool, mode: str, device: torc
         if mode != "sampled" and fire_threshold != 0.5:
             btn = btn.clone()
             btn[:, FIRE] = d["button_prob"][:, FIRE] > fire_threshold
-        return d[f"{mode}_pitch"].cpu().numpy(), d[f"{mode}_yaw"].cpu().numpy(), btn.cpu().numpy()
+        btn = btn.cpu().numpy().copy()
+        if sample_keys:
+            btn[:, :MOVE_KEYS] = d["sampled_buttons"][:, :MOVE_KEYS].cpu().numpy()
+        if force_forward_steps:
+            age[done.astype(bool)] = 0
+            early = age < force_forward_steps
+            btn[early, :MOVE_KEYS] = False
+            btn[early, 0] = True
+            age[:] += 1
+        return d[f"{mode}_pitch"].cpu().numpy(), d[f"{mode}_yaw"].cpu().numpy(), btn
 
     return act
 

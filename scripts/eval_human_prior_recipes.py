@@ -128,6 +128,11 @@ def main() -> None:
     ap.add_argument("--policy", action="append", default=[], metavar="NAME=CHECKPOINT")
     ap.add_argument("--sweep", action="append", default=[], metavar="NAME", help="also run the mean decoder at fire thresholds 0.2, 0.3, 0.4")
     ap.add_argument("--decoder", action="append", default=[], choices=tuple(DECODERS), help="closed-loop decoders to run (default: all three)")
+    ap.add_argument(
+        "--extra", action="append", default=[], choices=("keys", "start", "keys+start"),
+        help="more mean-decoder rows: 'keys' draws the direction keys from their probabilities, 'start' forces forward for the first --start-steps steps of each episode",
+    )
+    ap.add_argument("--start-steps", type=int, default=8)
     ap.add_argument("--opponent", choices=("fitted_bot", "scripted_v2"), default="fitted_bot")
     ap.add_argument("--out", required=True)
     ap.add_argument("--name", default="recipes_eval", help="file stem of the JSON and the table")
@@ -186,6 +191,9 @@ def main() -> None:
             if args.decoder and dec not in args.decoder:
                 continue
             run(f"{name}/{dec}", ev.policy_actor(policy, history, device=device, num_envs=args.num_envs, obs_dim=env.obs_dim, seed=args.seed, **cfg))
+        for extra in args.extra:
+            kw = {"sample_keys": "keys" in extra, "force_forward_steps": args.start_steps if "start" in extra else 0}
+            run(f"{name}/mean {extra}", ev.policy_actor(policy, history, "mean", device, args.num_envs, env.obs_dim, args.seed, **kw))
         if name in args.sweep:
             for thr in SWEEP:
                 run(f"{name}/mean fire>{thr}", ev.policy_actor(policy, history, "mean", device, args.num_envs, env.obs_dim, args.seed, fire_threshold=thr))

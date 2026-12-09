@@ -42,8 +42,13 @@ def _pool_others(other_enc: nn.Module, me: torch.Tensor, others: torch.Tensor) -
 
 
 class HumanPriorPolicy(nn.Module):
-    def __init__(self, hidden: int = 512, embed: int = 192, dropout: float = 0.0) -> None:
+    def __init__(self, hidden: int = 512, embed: int = 192, dropout: float = 0.0, mask_self: tuple[int, ...] = ()) -> None:
         super().__init__()
+        # Own features the policy must not read, zeroed in training and at play (for example the
+        # ego's velocity, which gives away the keys it held the step before).
+        keep = torch.ones(OBS_SELF)
+        keep[list(mask_self)] = 0.0
+        self.register_buffer("keep_self", keep, persistent=False)
         self.self_enc = _mlp(OBS_SELF, embed, embed)
         # Each other player is encoded together with the ego's own features, so the shared
         # network can relate the two (an enemy's bearing against the ego's weapon and speed).
@@ -63,7 +68,7 @@ class HumanPriorPolicy(nn.Module):
         n, rem = divmod(obs.shape[-1] - OBS_SELF - OBS_SOUND, OBS_OTHER)
         if rem or n < 1:
             raise ValueError(f"observation width {obs.shape[-1]} is not 24 + n*20 + 48 with n >= 1")
-        me = obs[:, :OBS_SELF]
+        me = obs[:, :OBS_SELF] * self.keep_self
         others = obs[:, OBS_SELF : OBS_SELF + n * OBS_OTHER].reshape(-1, n, OBS_OTHER)
         sound = obs[:, OBS_SELF + n * OBS_OTHER :]
         mean, peak = _pool_others(self.other_enc, me, others)

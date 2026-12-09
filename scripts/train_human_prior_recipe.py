@@ -15,6 +15,8 @@ Recipes (flags; none = base), see `cs2rl.sim.human_prior_recipes`:
                        damage on an enemy within --outcome-window (1.5 s) in a fight the ego
                        does not lose.
   --onset-weight W     combat steps whose label starts a turn or starts firing weigh W.
+  --move-onset-weight W  steps whose label presses or releases a direction key weigh W.
+  --mask-self I,J,..   own features hidden from the policy in training and at play.
 
 Outputs under `--out`: policy.pt (state dict + config), config.json, log.jsonl.
 
@@ -46,7 +48,7 @@ def recipe_samples(data: Path, labels: str, match_ids: list[str], args: argparse
     """Targets of the given matches under the recipe in `args`: obs, pitch/yaw bins, the 9
     buttons and the weight of every target row, plus counts."""
     cols: dict[str, list[np.ndarray]] = {k: [] for k in ("obs", "pitch_bin", "yaw_bin", "buttons", "weight")}
-    count = {k: 0 for k in ("stored", "clean", "combat", "horizon_valid", "outcome_kept", "turn_onset", "fire_onset", "onset_weighted", "targets")}
+    count = {k: 0 for k in ("stored", "clean", "combat", "horizon_valid", "outcome_kept", "turn_onset", "fire_onset", "onset_weighted", "move_onset", "targets")}
     for match_id in match_ids:
         with np.load(data / "shards" / f"match={match_id}.npz") as z:
             d = {k: z[k] for k in ("obs", "pitch_bin", "yaw_bin", "d_pitch", "d_yaw", "buttons", "mask", "round", "player_id", "tick", "enemy_visible", "fired_recent")}
@@ -81,6 +83,13 @@ def recipe_samples(data: Path, labels: str, match_ids: list[str], args: argparse
             count["fire_onset"] += int((fire_onset & combat & target).sum())
             count["onset_weighted"] += int((onset & target).sum())
             weight = np.where(onset, args.onset_weight, weight).astype(np.float32)
+        if args.move_onset_weight > 0:
+            # Steps whose label presses or releases a direction key (it differs from the step before).
+            prev = recipes.step_index(*key, (-1,))[:, 0]
+            keys = d["buttons"][:, TRAINABLE_BUTTONS][:, :4]
+            change = (prev >= 0) & (keys != keys[np.maximum(prev, 0)]).any(axis=1)
+            count["move_onset"] += int((change & target).sum())
+            weight = np.where(change, np.maximum(weight, args.move_onset_weight), weight).astype(np.float32)
         count["targets"] += int(target.sum())
         for k, v in (("obs", d["obs"]), ("pitch_bin", pitch_bin), ("yaw_bin", yaw_bin), ("buttons", buttons), ("weight", weight)):
             cols[k].append(v[target])
@@ -107,6 +116,8 @@ def main() -> None:
     ap.add_argument("--outcome-weight", type=float, default=40.0)
     ap.add_argument("--outcome-window", type=float, default=1.5, help="seconds within which the step must lead to gun damage on an enemy")
     ap.add_argument("--onset-weight", type=float, default=0.0, help="0 = off")
+    ap.add_argument("--move-onset-weight", type=float, default=0.0, help="weight of steps whose label presses or releases a direction key; 0 = off")
+    ap.add_argument("--mask-self", default="", help="comma-separated own-feature indices the policy does not read, e.g. 8,9,10,14,15 (velocity, on ground, duck)")
     ap.add_argument("--steps", type=int, default=12000)
     ap.add_argument("--batch", type=int, default=8192)
     ap.add_argument("--lr", type=float, default=5e-4)
@@ -149,7 +160,8 @@ def main() -> None:
     del fit_np, val_np
     print(f"fit on {len(fit_ids)} matches: {json.dumps(fit_count)}; validate on {val_ids}: {n_val:,} of {val_count['targets']:,} targets", flush=True)
 
-    policy = HumanPriorPolicy(hidden=args.hidden, embed=args.embed, dropout=args.dropout).to(device)
+    args.mask_self = [int(v) for v in args.mask_self.split(",") if v]
+    policy = HumanPriorPolicy(hidden=args.hidden, embed=args.embed, dropout=args.dropout, mask_self=tuple(args.mask_self)).to(device)
     config = {**vars(args), "obs_clamp": OBS_CLAMP, "fit_matches": fit_ids, "val_matches_ids": val_ids, "fit_counts": fit_count, "val_counts": val_count,
               "fit_weight": weight_mass, "params": sum(p.numel() for p in policy.parameters())}  # fmt: skip
     (out / "config.json").write_text(json.dumps(config, indent=1))
