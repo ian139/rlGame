@@ -63,6 +63,12 @@ Make training measurably work. Produce a pixel policy that beats `live_dagger_v6
 - [ ] Step-rate headroom: lower `fps_max` for clients, consider putting clients on one GPU, reserve trainer cores.
 - [ ] The roadmap's "Verify before relying on" list (`docs/gamesense_roadmap.md`): recoil cvars, server-side player_footstep, smoke/flash spotted state, multi-client sv_lan join, DreamedCS2Env review.
 - [ ] Roadmap stages 2–5 (game-sense features, utility, 2v2 retakes) after v7/v8.
+- [ ] Candidate after v7: mix CounterStrike-1K human full-round chunks into DAgger as a small-weight BC term.
+  - Today the 1K data only reaches live training indirectly: it pretrained the Stage 2b start checkpoint, and DAgger's replay buffer holds only live chunks.
+  - Use Dust2 POVs to start.
+  - It's real long-horizon play: positioning, rotations, holding angles.
+  - Risks: render and HUD domain gap vs the live clients, and the earlier copycat / zero-damage imitation results on human data.
+  - One change vs v7, judged with `eval_ab`, long-round scenarios reported separately.
 - [ ] PPO, only if rule 4 is met. Suspects: critic quality (vf_loss ~0.35, negative-leaning advantages) and actor steps that are too small to matter (approx_kl ~0.001).
 
 ## Sim thread: priority order
