@@ -32,6 +32,10 @@ The single list of goals for all agent threads. Read it at the start of every tu
 - Before stopping or destroying: no job of any thread running on it (check `/root/fastsim_rec` and ask the Sim thread if unsure), every run directory and checkpoint worth keeping synced to the Mac and verified by size or checksum, and the result noted here.
 - Keep a one-command provisioning path (CS2 install, repo, venv, Rust extension, collision mesh, Steam auth restore per the `vast-cs2-box` memory) so a new box is routine. Record the measured setup time here.
 - Unity is free; pretraining and packing stay there.
+- Speed plan approved by the user 2026-12-09 ("fastest for a reasonable price": when cost per unit of work is the same, run wider and finish sooner). Weekly rental cap about $150 across all threads; each thread records what it rents here with $/hour, start and end. Anything beyond the list below needs the user.
+  - Data thread: free Unity items first (fix the loader bottleneck: GPUs were 42–55% busy on 4 CPUs; fast cards with 24 h limits and requeue; 4-GPU training for big runs; 12–16 idle GPUs for seeds and variants). A rented 4x RTX 5090 box for the big runs is NOT yet approved.
+  - Main thread: from the next session, one larger fleet box (4x RTX 4090 class, ~128 vCPUs, 20–24 clients) instead of 2x 4090 with 10, and a reusable image or equivalent so setup takes ~5 minutes rather than ~25. Later, after the first good DAgger result: a dedicated inference GPU and a faster loop.
+  - Sim thread: a rented 96–128 core CPU box (about $1–2/hour) for training runs and parallel seeds, destroyed when idle under the same rules.
 
 ## Audit 2026-12-08: findings and revised order (coordinator)
 
