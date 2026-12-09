@@ -23,15 +23,17 @@ def _mlp(inp: int, hidden: int, out: int) -> nn.Sequential:
 
 
 class HumanPriorPolicy(nn.Module):
-    def __init__(self, hidden: int = 512, embed: int = 192) -> None:
+    def __init__(self, hidden: int = 512, embed: int = 192, dropout: float = 0.0) -> None:
         super().__init__()
         self.self_enc = _mlp(OBS_SELF, embed, embed)
         # Each other player is encoded together with the ego's own features, so the shared
         # network can relate the two (an enemy's bearing against the ego's weapon and speed).
         self.other_enc = _mlp(OBS_OTHER + OBS_SELF, embed, embed)
         self.trunk = nn.Sequential(
-            nn.Linear(3 * embed + OBS_SOUND, hidden), nn.GELU(), nn.Linear(hidden, hidden), nn.GELU(), nn.Linear(hidden, hidden), nn.GELU()
-        )
+            nn.Dropout(dropout), nn.Linear(3 * embed + OBS_SOUND, hidden), nn.GELU(),
+            nn.Dropout(dropout), nn.Linear(hidden, hidden), nn.GELU(),
+            nn.Dropout(dropout), nn.Linear(hidden, hidden), nn.GELU(),
+        )  # fmt: skip
         self.pitch = nn.Linear(hidden, 65)
         self.yaw = nn.Linear(hidden, 65)
         self.buttons = nn.Linear(hidden, len(TRAINABLE_BUTTONS))
