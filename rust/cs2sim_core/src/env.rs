@@ -150,6 +150,9 @@ pub struct SimParams {
     pub assist_damage: f32,
     /// Reset finished envs inside `step` and return the new episode's first state.
     pub auto_reset: bool,
+    /// Weapons are drawn at spawn: no shot before the weapon's deploy time. Live duels show
+    /// no shot from either side in the first second (2026-12-09 recording).
+    pub spawn_deploy: bool,
 }
 
 impl Default for SimParams {
@@ -173,6 +176,7 @@ impl Default for SimParams {
             hear_shot_radius: 3000.0,
             assist_damage: 41.0,
             auto_reset: true,
+            spawn_deploy: true,
         }
     }
 }
@@ -624,6 +628,10 @@ impl BatchEnv {
             p.yaw = wrap_deg(yaw);
             p.wtab = wtab;
             p.ws = WeaponState::new(self.weapons[wtab].def);
+            if self.sp.spawn_deploy {
+                // The scenario hands out the weapon at reset, so it is still being drawn.
+                combat::deploy(self.weapons[wtab].def, &mut p.ws, 0.0);
+            }
             p.is_bot = i != 0;
         }
         self.update_visibility(e);
@@ -1396,7 +1404,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     ticks_per_step, tick_dt, mouse_count_deg, mouse_delay_ticks, key_delay_ticks, spawn_armor,
     spawn_helmet, ff_damage_scale, spot_fov_half_deg, spot_max_dist, terminate_on_ego_death,
     spawn_jitter_pos, spawn_jitter_yaw, obs_mode, hear_step_radius, hear_shot_radius,
-    assist_damage, auto_reset,
+    assist_damage, auto_reset, spawn_deploy,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
@@ -1412,5 +1420,5 @@ named_params!(set_bot_param, get_bot_param, bot_param_names, BotParams, [
 
 named_params!(set_combat_param, get_combat_param, combat_param_names, CombatParams, [
     arms_armored, neck_needs_helmet, damage_round_bias, air_spread_scale, jump_impulse,
-    recoil_scale, tagging_scale, flinch_recovery_rate,
+    recoil_scale, tagging_scale, flinch_recovery_rate, fire_subtick_lead,
 ]);

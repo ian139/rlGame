@@ -423,6 +423,10 @@ pub struct CombatParams {
     pub tagging_scale: f32,
     /// Flinch stack recovery toward 1 (1/s).
     pub flinch_recovery_rate: f32,
+    /// A shot fires on the tick whose interval contains its due time when this is 1
+    /// (the game times shots within a tick), or on the first tick at or after the due
+    /// time when 0. FIT: 1.0 matches live burst and spray kill timing (set from Python).
+    pub fire_subtick_lead: f32,
 }
 
 impl Default for CombatParams {
@@ -439,6 +443,7 @@ impl Default for CombatParams {
 
             tagging_scale: 1.0,         // CVAR mp_tagging_scale
             flinch_recovery_rate: 0.35, // EXTRACT (0x15a21b0; its 0.1 threshold branch not decoded)
+            fire_subtick_lead: 0.0,     // GUESS default; see the field doc
         }
     }
 }
@@ -939,7 +944,12 @@ pub fn weapon_tick(
     update_accuracy_penalty(def, params, st, ctx);
 
     // 4. Fire.
-    if !idle || st.reloading || st.clip <= 0 || !ctx.want_fire || (!def.full_auto && !pressed) {
+    let lead = params.fire_subtick_lead * ctx.dt;
+    let can_fire = !def.melee
+        && !st.reloading
+        && now + eps >= st.deploy_end_time
+        && now + lead + eps >= st.next_attack_time;
+    if !can_fire || st.clip <= 0 || !ctx.want_fire || (!def.full_auto && !pressed) {
         return None;
     }
     let shot = Shot {

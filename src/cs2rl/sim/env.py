@@ -76,6 +76,9 @@ FITTED_PARAMS: dict[tuple[str, str], float] = {
     ("sim", "key_delay_ticks"): 2.0,
     ("sim", "spawn_armor"): 0.0,
     ("sim", "spawn_helmet"): 0.0,
+    # Live sprays and bursts on frozen bots (2026-12-09): shots fire on the tick containing
+    # their due time; with this the M4A4 kill timing matches (see validate_live.sim_spray).
+    ("combat", "fire_subtick_lead"): 1.0,
 }
 
 

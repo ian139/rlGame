@@ -345,3 +345,157 @@ def run_live_validation(train_paths: Sequence[str | Path], heldout_paths: Sequen
         for n, v, k in rows
     ]
     return report
+
+
+# ---------------------------------------------------------------------------------------
+# Combat: stationary sprays and stock-bot duels
+# ---------------------------------------------------------------------------------------
+
+FIRE = BUTTONS.index("fire")
+
+
+def _ego_and_enemy(sn: dict[str, Any], ego_slot: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    ego = next(p for p in sn["players"] if p["slot"] == ego_slot)
+    foes = [p for p in sn["players"] if p["team_num"] in (2, 3) and p["team_num"] != ego["team_num"] and p["health"] > 0]
+    return ego, (foes[0] if foes else None)
+
+
+def spray_summary(ep: LiveEpisode) -> dict[str, Any]:
+    """Shots, hits, damage and kill timing of one recorded spray/burst/tap episode."""
+    clip = np.array([next(p for p in sn["players"] if p["slot"] == ep.ego_slot)["ammo_clip"] for sn in ep.snapshots])
+    shots_per_step = np.clip(-np.diff(clip), 0, None)
+    fire_steps = np.flatnonzero(ep.keys[:, FIRE])
+    if fire_steps.size == 0:
+        raise ValueError(f"{ep.path}: no fire input")
+    first = int(fire_steps[0])
+    ego0, foe0 = _ego_and_enemy(ep.snapshots[first], ep.ego_slot)
+    if foe0 is None:
+        raise ValueError(f"{ep.path}: no living enemy when firing starts")
+    dist = float(np.linalg.norm([foe0["pos_x"] - ego0["pos_x"], foe0["pos_y"] - ego0["pos_y"], foe0["pos_z"] - ego0["pos_z"]]))
+    hits: list[dict[str, Any]] = []
+    kill_step = None
+    for s, sn in enumerate(ep.snapshots[1:]):
+        for ev in sn["events"]:
+            if ev.get("event") == "player_hurt" and ev.get("attacker_slot") == ep.ego_slot:
+                hits.append({"step": s, "dmg": int(ev["dmg_health"]), "hitgroup": int(ev.get("hitgroup", 0))})
+            if ev.get("event") == "player_death" and ev.get("attacker_slot") == ep.ego_slot and kill_step is None:
+                kill_step = s
+    end = kill_step if kill_step is not None else len(ep.keys) - 1
+    return {
+        "label": ep.label,
+        "weapon_id": ep.weapon_id,
+        "distance": dist,
+        "shots_until_kill_or_end": int(shots_per_step[first : end + 1].sum()),
+        "hits": len(hits),
+        "hit_list": hits,
+        "kill_steps_after_first_fire": None if kill_step is None else kill_step - first,
+        "enemy_armor": float(foe0["armor_value"]),
+        # Does the reported view angle move while no mouse input is sent (aim punch visible)?
+        "pitch_range_during_fire": float(np.ptp(ep.pitch[first + 1 : end + 2])) if end > first else 0.0,
+        "yaw_range_during_fire": float(np.ptp(ep.yaw[first + 1 : end + 2])) if end > first else 0.0,
+    }
+
+
+def live_damage_check(env: FastSimVecEnv, sprays: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Recorded damage of each hit on the frozen bot against the sim's damage formula."""
+    exact = within1 = n = 0
+    mism: list[dict[str, Any]] = []
+    for s in sprays:
+        health = 100
+        for h in s["hit_list"]:
+            if h["hitgroup"] == 0:
+                continue
+            sim, _ = env.core.damage(s["weapon_id"], s["distance"], h["hitgroup"], int(s["enemy_armor"]), False)
+            lethal = h["dmg"] >= health
+            health -= h["dmg"]
+            if lethal:
+                continue  # the event value of a killing hit is not comparable across builds
+            n += 1
+            exact += sim == h["dmg"]
+            within1 += abs(sim - h["dmg"]) <= 1
+            if sim != h["dmg"] and len(mism) < 10:
+                mism.append({"label": s["label"], "sim": sim, "live": h["dmg"], "hitgroup": h["hitgroup"], "distance": round(s["distance"])})
+    if n == 0:
+        raise ValueError("no non-lethal hits with a known hitgroup in the spray traces")
+    return {"n": n, "exact_rate": exact / n, "within_1_rate": within1 / n, "mismatches": mism}
+
+
+def sim_spray(scenario: Any, mode: str, n_envs: int = 256, seed: int = 0) -> dict[str, Any]:
+    """The recorder's spray policy run in the sim against a frozen bot at the same spawns."""
+    from cs2rl.sim.env import PF, FastSimConfig
+
+    env = FastSimVecEnv(
+        FastSimConfig(num_envs=n_envs, scenarios=(scenario,), auto_reset=False, seed=seed, params={("bot", "reaction_time"): 1e9, ("bot", "move_mode"): 0})
+    )
+    env.reset(seed)
+    shots = np.zeros(n_envs)
+    hits = np.zeros(n_envs)
+    kill = np.full(n_envs, -1)
+    hitgroups: list[int] = []
+    alive = np.ones(n_envs, dtype=bool)
+    for step in range(220):
+        me, foe = env.players[:, 0], env.players[:, 1]
+        dp = np.zeros(n_envs, np.float32)
+        dy = np.zeros(n_envs, np.float32)
+        buttons = np.zeros((n_envs, 12), np.float32)
+        t = step - 28
+        if step < 20:
+            to = foe[:, PF["pos"] : PF["pos"] + 3] + [0, 0, 46.0] - (me[:, PF["pos"] : PF["pos"] + 3] + [0, 0, 64.0])
+            dy = ((np.degrees(np.arctan2(to[:, 1], to[:, 0])) - me[:, PF["yaw"]] + 180.0) % 360.0 - 180.0).astype(np.float32)
+            dp = (-np.degrees(np.arctan2(to[:, 2], np.hypot(to[:, 0], to[:, 1]))) - me[:, PF["pitch"]]).astype(np.float32)
+        elif t >= 0:
+            fire = t < 64 if mode == "spray" else (t % 15 < 3 and t < 150) if mode == "burst" else (t % 12 == 0 and t < 150)
+            buttons[:, 7] = float(fire)
+        env.step({"delta_pitch": dp, "delta_yaw": dy, "buttons": buttons})
+        shots += env.players[:, 0, PF["shots_fired"]] * alive
+        for b in np.flatnonzero(alive):
+            for row in env.events[b, : env.n_events[b]]:
+                if int(row[0]) == 1 and int(row[3]) == 0:
+                    hits[b] += 1
+                    hitgroups.append(int(row[5]))
+                if int(row[0]) == 2 and int(row[3]) == 0:
+                    kill[b] = step - 28
+                    alive[b] = False
+        if not alive.any():
+            break
+    killed = kill >= 0
+    if shots.sum() == 0:
+        raise ValueError("sim spray fired no shots")
+    return {
+        "n": n_envs,
+        "kill_rate": float(killed.mean()),
+        "shots_until_kill_or_end_mean": float(shots.mean()),
+        "hits_mean": float(hits.mean()),
+        "kill_steps_median": float(np.median(kill[killed])) if killed.any() else None,
+        "kill_steps_p10_p90": [float(np.percentile(kill[killed], 10)), float(np.percentile(kill[killed], 90))] if killed.any() else None,
+        "hitgroup_share": {int(g): float(np.mean(np.array(hitgroups) == g)) for g in sorted(set(hitgroups))},
+    }
+
+
+def duel_summary(ep: LiveEpisode) -> dict[str, Any]:
+    """Outcome and timing of one recorded duel against a stock bot."""
+    first_hurt = death = kill = None
+    dmg_taken = dmg_dealt = 0
+    for s, sn in enumerate(ep.snapshots[1:]):
+        for ev in sn["events"]:
+            name = ev.get("event")
+            if name == "player_hurt" and ev.get("player_slot") == ep.ego_slot:
+                dmg_taken += int(ev["dmg_health"])
+                first_hurt = s if first_hurt is None else first_hurt
+            if name == "player_hurt" and ev.get("attacker_slot") == ep.ego_slot and ev.get("player_slot") != ep.ego_slot:
+                dmg_dealt += int(ev["dmg_health"])
+            if name == "player_death" and ev.get("player_slot") == ep.ego_slot and death is None:
+                death = s
+            if name == "player_death" and ev.get("attacker_slot") == ep.ego_slot and ev.get("player_slot") != ep.ego_slot and kill is None:
+                kill = s
+    ego0, foe0 = _ego_and_enemy(ep.snapshots[0], ep.ego_slot)
+    return {
+        "label": ep.label,
+        "steps": len(ep.keys),
+        "first_hurt_step": first_hurt,
+        "death_step": death,
+        "kill_step": kill,
+        "damage_taken": dmg_taken,
+        "damage_dealt": dmg_dealt,
+        "enemy_start_dist": None if foe0 is None else float(np.hypot(foe0["pos_x"] - ego0["pos_x"], foe0["pos_y"] - ego0["pos_y"])),
+    }

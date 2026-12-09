@@ -348,7 +348,7 @@ def fire_timing(fire: Mapping[str, np.ndarray], split: str, scenario: str, weapo
 
     # Sim: a lone ego holds fire through a full magazine and the reload that follows.
     env = FastSimVecEnv(
-        FastSimConfig(num_envs=1, scenario_names=(scenario,), auto_reset=False, params={("bot", "reaction_time"): 1e9, ("bot", "move_mode"): 0})
+        FastSimConfig(num_envs=1, scenario_names=(scenario,), auto_reset=False, params={("bot", "reaction_time"): 1e9, ("bot", "move_mode"): 0, ("sim", "spawn_deploy"): 0})
     )
     env.reset(0)
     if int(env.players[0, 0, PF["weapon"]]) != weapon_id:
