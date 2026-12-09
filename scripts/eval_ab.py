@@ -312,9 +312,8 @@ class TeacherEvalRunner:
     """Beta=1 scripted DAgger teacher runner with the same `evaluate_fast_slice` API as PPO."""
 
     def __init__(self, vec_env: Any, *, allow_occluded_oracle: bool = False) -> None:
-        from cs2rl.data.action_space import ActionSpace
-
         from cs2rl.live.dagger import LiveDAggerConfig
+        from cs2rl.models.action_space import ActionSpace
 
         self.vec_env = vec_env
         self.num_envs = len(vec_env.envs)
