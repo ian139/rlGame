@@ -351,6 +351,48 @@ def _aggregate_scores(win_stats: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _amp_dtype(device: torch.device) -> torch.dtype:
+    if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8:
+        return torch.bfloat16
+    return torch.float16
+
+
+def _forward_window_chunks(
+    pol: Any,
+    rgb: torch.Tensor,
+    vf: np.ndarray,
+    *,
+    device: torch.device,
+    chunk_steps: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run policy over non-overlapping `chunk_steps` chunks of one window (batched when divisible)."""
+    t_len = int(rgb.shape[0])
+    use_amp = device.type == "cuda"
+    amp_dtype = _amp_dtype(device)
+    if t_len >= chunk_steps and t_len % chunk_steps == 0:
+        n_chunks = t_len // chunk_steps
+        rgb_b = rgb.view(n_chunks, chunk_steps, *rgb.shape[1:]).to(device=device, non_blocking=True)
+        vf_b = torch.from_numpy(vf.reshape(n_chunks, chunk_steps)).to(device=device, non_blocking=True)
+        with torch.amp.autocast("cuda", dtype=amp_dtype) if use_amp else torch.no_grad():
+            out = pol(rgb_b, prev_action=None, valid_frames=vf_b, return_aux=False)
+        p_log = out["pitch_logits"].reshape(t_len, -1).float().cpu()
+        y_log = out["yaw_logits"].reshape(t_len, -1).float().cpu()
+        b_log = out["button_logits"].reshape(t_len, -1).float().cpu()
+        return p_log, y_log, b_log
+
+    p_parts, y_parts, b_parts = [], [], []
+    for t0 in range(0, t_len, chunk_steps):
+        t1 = min(t_len, t0 + chunk_steps)
+        rgb_chunk = rgb[t0:t1].unsqueeze(0).to(device=device)
+        vf_chunk = torch.from_numpy(vf[t0:t1]).unsqueeze(0).to(device=device)
+        with torch.amp.autocast("cuda", dtype=amp_dtype) if use_amp else torch.no_grad():
+            out = pol(rgb_chunk, prev_action=None, valid_frames=vf_chunk, return_aux=False)
+        p_parts.append(out["pitch_logits"][0].float().cpu())
+        y_parts.append(out["yaw_logits"][0].float().cpu())
+        b_parts.append(out["button_logits"][0].float().cpu())
+    return torch.cat(p_parts, dim=0), torch.cat(y_parts, dim=0), torch.cat(b_parts, dim=0)
+
+
 @torch.no_grad()
 def _select_fire_threshold_on_val(
     pol: Any,
@@ -361,7 +403,6 @@ def _select_fire_threshold_on_val(
     candidates: tuple[float, ...] = (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55),
 ) -> tuple[float, float]:
     """Sweep fire threshold on a separate validation shard set to maximize duel fire F1."""
-    use_amp = device.type == "cuda"
     tp = np.zeros(len(candidates), dtype=np.float64)
     fp = np.zeros(len(candidates), dtype=np.float64)
     fn = np.zeros(len(candidates), dtype=np.float64)
@@ -388,14 +429,8 @@ def _select_fire_threshold_on_val(
         if not duel_mask.any():
             continue
 
-        fire_probs = np.zeros(t_len, dtype=np.float32)
-        for t0 in range(0, t_len, chunk_steps):
-            t1 = min(t_len, t0 + chunk_steps)
-            rgb_chunk = rgb[t0:t1].unsqueeze(0).to(device=device)
-            vf_chunk = torch.from_numpy(vf[t0:t1]).unsqueeze(0).to(device=device)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else torch.no_grad():
-                out = pol(rgb_chunk, prev_action=None, valid_frames=vf_chunk, return_aux=False)
-            fire_probs[t0:t1] = torch.sigmoid(out["button_logits"][0, :, FIRE_IDX].float()).cpu().numpy()
+        _, _, b_log = _forward_window_chunks(pol, rgb, vf, device=device, chunk_steps=chunk_steps)
+        fire_probs = torch.sigmoid(b_log[:, FIRE_IDX]).numpy()
 
         fp_m = fire_probs[duel_mask][:, None] >= thr_arr[None, :]
         gt_m = gt_fire[duel_mask][:, None]
@@ -529,37 +564,24 @@ def evaluate_yardstick(
 
         # Policies (always prev_action=None, matching live deployment; single forward pass scored under all decoders)
         for name, (pol, action_space) in loaded.items():
-            dp_exp = np.zeros(t_len, dtype=np.float32)
-            dy_exp = np.zeros(t_len, dtype=np.float32)
-            dp_arg = np.zeros(t_len, dtype=np.float32)
-            dy_arg = np.zeros(t_len, dtype=np.float32)
+            p_log, y_log, b_log = _forward_window_chunks(pol, rgb, vf, device=dev, chunk_steps=chunk_steps)
+            p_probs = torch.softmax(p_log, dim=-1).numpy()
+            y_probs = torch.softmax(y_log, dim=-1).numpy()
+            p_probs_t = torch.softmax(p_log / 0.25, dim=-1).numpy()
+            y_probs_t = torch.softmax(y_log / 0.25, dim=-1).numpy()
+            b_probs_all = torch.sigmoid(b_log).numpy()
+
+            dp_exp = (p_probs @ action_space.pitch_centers).astype(np.float32)
+            dy_exp = (y_probs @ action_space.yaw_centers).astype(np.float32)
+            dp_arg = action_space.pitch_centers[np.argmax(p_probs, axis=-1)].astype(np.float32)
+            dy_arg = action_space.yaw_centers[np.argmax(y_probs, axis=-1)].astype(np.float32)
             dp_smp = np.zeros(t_len, dtype=np.float32)
             dy_smp = np.zeros(t_len, dtype=np.float32)
-            b_probs_all = np.zeros((t_len, 12), dtype=np.float32)
-            for t0 in range(0, t_len, chunk_steps):
-                t1 = min(t_len, t0 + chunk_steps)
-                rgb_chunk = rgb[t0:t1].unsqueeze(0).to(device=dev)
-                vf_chunk = torch.from_numpy(vf[t0:t1]).unsqueeze(0).to(device=dev)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else torch.no_grad():
-                    out = pol(rgb_chunk, prev_action=None, valid_frames=vf_chunk, return_aux=False)
-                p_log = out["pitch_logits"][0].float()
-                y_log = out["yaw_logits"][0].float()
-                p_probs = torch.softmax(p_log, dim=-1).cpu().numpy()
-                y_probs = torch.softmax(y_log, dim=-1).cpu().numpy()
-                p_probs_t = torch.softmax(p_log / 0.25, dim=-1).cpu().numpy()
-                y_probs_t = torch.softmax(y_log / 0.25, dim=-1).cpu().numpy()
-                b_probs = torch.sigmoid(out["button_logits"][0].float()).cpu().numpy()
-
-                dp_exp[t0:t1] = p_probs @ action_space.pitch_centers
-                dy_exp[t0:t1] = y_probs @ action_space.yaw_centers
-                dp_arg[t0:t1] = action_space.pitch_centers[np.argmax(p_probs, axis=-1)]
-                dy_arg[t0:t1] = action_space.yaw_centers[np.argmax(y_probs, axis=-1)]
-                for k in range(t1 - t0):
-                    pp = p_probs_t[k] / max(float(p_probs_t[k].sum()), 1e-12)
-                    yp = y_probs_t[k] / max(float(y_probs_t[k].sum()), 1e-12)
-                    dp_smp[t0 + k] = action_space.pitch_centers[int(sample_rng.choice(len(pp), p=pp))]
-                    dy_smp[t0 + k] = action_space.yaw_centers[int(sample_rng.choice(len(yp), p=yp))]
-                b_probs_all[t0:t1] = b_probs
+            for k in range(t_len):
+                pp = p_probs_t[k] / max(float(p_probs_t[k].sum()), 1e-12)
+                yp = y_probs_t[k] / max(float(y_probs_t[k].sum()), 1e-12)
+                dp_smp[k] = action_space.pitch_centers[int(sample_rng.choice(len(pp), p=pp))]
+                dy_smp[k] = action_space.yaw_centers[int(sample_rng.choice(len(yp), p=yp))]
 
             aim_map = {
                 "expected": (dp_exp, dy_exp),
