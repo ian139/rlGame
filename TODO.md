@@ -160,7 +160,7 @@ Why: the policy pretraining used very little data. Observed on Unity 2026-12-08:
    - [ ] Merge main into fast-sim once the current runs finish; report what landing fast-sim on main would take (do not land while main has uncommitted work).
    - [x] Control arm for the trial: `ScriptedSimTeacherPolicy` (`262e0aa`), the scripted sim teacher on live snapshots through the bridge with the Python walk graph. Test: over 720 steps of a 2v2 in the sim, snapshot -> bridge -> scripted action equals the in-sim scripted action on every fire decision and every aim step with an enemy in sight.
    - [x] Teammate probe in the acceptance check: a teammate placed in front of the ego at four ranges and five view offsets on A long, enemies out of sight; 14,287 teammate-in-front steps. The scripted teacher and v9-at-395 both fire 0 times.
-   - [ ] Main thread wires `SimTeacherPolicy` and `ScriptedSimTeacherPolicy` into `eval_ab` (see Handoffs).
+   - [x] Main thread synced the sim tree from `262e0aa`, rebuilt the crate on the Mac (12/12 bridge, fingerprint and nav tests pass, fingerprint matches), and wired `--ckpt-a sim_scripted` and `--ckpt-a sim_teacher:<path>` into `eval_ab`, with the fingerprint check in `provision_vast_fleet.sh` (`9ff5e1a` on main). The Linux fingerprint is still unchecked until the next box.
 7. [ ] Self-play: the teacher against copies of itself via the controlled-opponent slot.
 
 ## Sim thread: open fidelity issues
