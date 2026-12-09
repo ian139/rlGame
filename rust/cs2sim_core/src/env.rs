@@ -859,6 +859,23 @@ impl BatchEnv {
             p.health = s.health;
             p.armor = self.sp.spawn_armor;
             p.helmet = self.sp.spawn_helmet;
+            // A spawn point may graze a wall or clip brush (the hull is 32 wide). The game pushes
+            // the player out sideways; do the same rather than letting `settle` lift it over the
+            // obstacle: take the nearest free spot within 24 u horizontally.
+            let (mins, maxs) = movement::hull(&self.mp, 0.0);
+            let lift = v3(0.0, 0.0, 0.5);
+            if self.world.box_overlaps(pos + lift, mins, maxs, crate::world::BLOCK_PLAYER) {
+                'nudge: for r in [2.0f32, 4.0, 8.0, 12.0, 16.0, 24.0] {
+                    for k in 0..8 {
+                        let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                        let cand = pos + v3(a.cos() * r, a.sin() * r, 0.0);
+                        if !self.world.box_overlaps(cand + lift, mins, maxs, crate::world::BLOCK_PLAYER) {
+                            pos = cand;
+                            break 'nudge;
+                        }
+                    }
+                }
+            }
             p.mv = MoveState::spawn(pos);
             movement::settle(&self.world, &self.mp, &mut p.mv);
             p.pitch = s.pitch.clamp(-89.0, 89.0);
