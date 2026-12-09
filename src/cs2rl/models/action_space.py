@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -87,6 +88,65 @@ def make_mu_law_bins(num_bins: int = 65, max_deg: float = 90.0, mu: float = 80.0
     centers = np.sign(u) * (np.expm1(np.abs(u) * np.log1p(mu)) / mu) * max_deg
     centers[num_bins // 2] = 0.0
     return centers.astype(np.float32)
+
+
+def hl_gauss_aim_targets(
+    delta_deg: torch.Tensor,
+    *,
+    num_bins: int = 65,
+    max_deg: float = 90.0,
+    mu: float = 80.0,
+    sigma_bins: float = 0.75,
+) -> torch.Tensor:
+    """Histogram-loss Gaussian (HL-Gauss) target distribution in mu-law bin-index space.
+
+    Maps continuous angle `delta_deg` `(...,)` via inverse mu-law to continuous bin coordinate
+    `c in [0, num_bins - 1]` and integrates `Normal(c, sigma_bins)` across unit bin intervals
+    `[-inf, 0.5, 1.5, ..., num_bins - 1.5, +inf]` so target probabilities always sum to `1.0`.
+    """
+    if num_bins < 3 or num_bins % 2 == 0:
+        raise ValueError(f"num_bins must be odd and >= 3, got {num_bins}")
+    if sigma_bins <= 0.0:
+        raise ValueError(f"sigma_bins must be > 0, got {sigma_bins}")
+    clamped = torch.nan_to_num(delta_deg.float(), nan=0.0).clamp(-float(max_deg), float(max_deg))
+    u = torch.sign(clamped) * torch.log1p(float(mu) * (clamped.abs() / float(max_deg))) / math.log1p(
+        float(mu)
+    )
+    c = 0.5 * (u + 1.0) * float(num_bins - 1)
+    interior_edges = torch.arange(
+        0.5,
+        float(num_bins - 1),
+        1.0,
+        device=clamped.device,
+        dtype=torch.float32,
+    )
+    inv_denom = 1.0 / (float(sigma_bins) * math.sqrt(2.0))
+    cdf = 0.5 * (1.0 + torch.erf((interior_edges - c.unsqueeze(-1)) * inv_denom))
+    return torch.cat(
+        (cdf[..., :1], cdf[..., 1:] - cdf[..., :-1], 1.0 - cdf[..., -1:]),
+        dim=-1,
+    ).clamp_min(0.0)
+
+
+def hl_gauss_aim_cross_entropy(
+    logits: torch.Tensor,
+    delta_deg: torch.Tensor,
+    *,
+    num_bins: int = 65,
+    max_deg: float = 90.0,
+    mu: float = 80.0,
+    sigma_bins: float = 0.75,
+) -> torch.Tensor:
+    """Per-element HL-Gauss cross-entropy `-(p_target * log_softmax(logits)).sum(-1)`."""
+    targets = hl_gauss_aim_targets(
+        delta_deg,
+        num_bins=num_bins,
+        max_deg=max_deg,
+        mu=mu,
+        sigma_bins=sigma_bins,
+    )
+    log_probs = F.log_softmax(logits.float(), dim=-1)
+    return -(targets * log_probs).sum(dim=-1)
 
 
 @dataclass(frozen=True)

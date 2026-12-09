@@ -123,6 +123,8 @@ class LiveCS2EnvConfig:
     combat_death_scale: float = 1.0
     stall_timeout_penalty: float = 0.0
     shaping_gamma: float = 0.995
+    # Post-reset render settle time (s) for real X11 bridges so step-0 captures the teleported view.
+    reset_settle_sec: float = 0.12
 
 
     def __post_init__(self) -> None:
@@ -165,6 +167,7 @@ class LiveCS2Env:
         self._last_step_t: float | None = None
         self._next_step_deadline: float | None = None
         self._episode_step = 0
+        self._last_tick = -1
         self._round_idx = -1
         self._ego_slot = -1
         self._ego_is_ct = True
@@ -355,9 +358,13 @@ class LiveCS2Env:
                 self.bridge.refresh_window()
             except Exception:
                 pass
+            if float(self.cfg.reset_settle_sec) > 0.0:
+                time.sleep(float(self.cfg.reset_settle_sec))
+                snap = self.server.get_state(drain=True)
 
         ego = self._require_human_ego(select_ego_player(snap, ego_name=self.cfg.ego_name), snap)
         self._last_snapshot = snap
+        self._last_tick = int(snap.tick)
         vis_targets = project_visible_enemies(snap, ego_player=ego, aim_height=self.cfg.aim_height)
         self._last_vis_targets = vis_targets
         critic_state = encode_live_critic_state(
@@ -367,7 +374,9 @@ class LiveCS2Env:
             action_space=self.action_space,
             mask_dead_players=self.cfg.mask_dead_players,
         )
+        capture_wall_ts = time.time()
         rgb = self.bridge.capture_rgb()
+        server_wall_ts = time.time()
 
         self._episode_step = 0
         self._round_idx = snap.round_idx
@@ -399,6 +408,10 @@ class LiveCS2Env:
         obs = self._build_obs(rgb, critic_state)
         info = {
             "tick": snap.tick,
+            "tick_delta": 0,
+            "capture_wall_ts": capture_wall_ts,
+            "server_wall_ts": server_wall_ts,
+            "capture_to_snapshot_ms": (server_wall_ts - capture_wall_ts) * 1000.0,
             "round_idx": snap.round_idx,
             "round_phase": snap.round_phase,
             "map_name": snap.map_name,
@@ -430,12 +443,17 @@ class LiveCS2Env:
     ) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
         """Capture RGB + server state and compute rewards after pacing."""
         t_cap0 = time.perf_counter()
+        capture_wall_ts = time.time()
         rgb = self.bridge.capture_rgb()
         capture_ms = (time.perf_counter() - t_cap0) * 1000.0
 
         t_srv0 = time.perf_counter()
         snap = self.server.get_state(drain=True)
+        server_wall_ts = time.time()
         server_ms = (time.perf_counter() - t_srv0) * 1000.0
+        tick_delta = int(snap.tick) - int(self._last_tick) if self._last_tick >= 0 else 0
+        self._last_tick = int(snap.tick)
+        capture_to_snapshot_ms = (server_wall_ts - capture_wall_ts) * 1000.0
 
         now = time.perf_counter()
         dt_actual = (now - self._last_step_t) if self._last_step_t is not None else (now - t0)
@@ -600,6 +618,10 @@ class LiveCS2Env:
         obs = self._build_obs(rgb, critic_state)
         info = {
             "tick": snap.tick,
+            "tick_delta": tick_delta,
+            "capture_wall_ts": capture_wall_ts,
+            "server_wall_ts": server_wall_ts,
+            "capture_to_snapshot_ms": capture_to_snapshot_ms,
             "round_idx": snap.round_idx,
             "round_phase": snap.round_phase,
             "map_name": snap.map_name,

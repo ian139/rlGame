@@ -35,7 +35,11 @@ from cs2rl.live.protocol import (
 )
 from cs2rl.live.scenarios import FAST_EVAL_SCENARIO_NAMES, CombatScenario, resolve_scenarios
 from cs2rl.live.vec_live_env import VectorizedLiveCS2Env
-from cs2rl.models.action_space import BUTTON_NAMES, ActionSpace
+from cs2rl.models.action_space import (
+    BUTTON_NAMES,
+    ActionSpace,
+    hl_gauss_aim_cross_entropy,
+)
 from cs2rl.models.policy import (
     VisualActionPolicy,
     build_policy_from_config,
@@ -75,9 +79,12 @@ class LiveDAggerConfig:
 
     # R1 visual-only student architecture & regularization controls.
     freeze_backbone: bool = True
+    backbone_unfreeze_blocks: int = 0
     cache_backbone_tokens: bool = True
-    compile_backbone: bool = True
+    compile_backbone: bool = False
     use_spatial_aim_readout: bool = True
+    spatial_aim_local_radius: int = 0
+    use_crosshair_fovea: bool = False
     use_prev_action_norm: bool = True
     prev_action_scale: float = 0.5
     prev_action_dropout: float = 0.35
@@ -88,7 +95,9 @@ class LiveDAggerConfig:
     beta_start: float = 0.7
     beta_min: float = 0.1
     beta_decay: float = 0.96
+    beta_segment_steps: int = 1
     temperature: float = 1.0
+    combat_action_mask: bool = True
 
     # Privileged visible-enemy teacher parameters.
     teacher_aim_kp: float = 0.85
@@ -100,20 +109,32 @@ class LiveDAggerConfig:
     teacher_crouch_max_dist: float = 1200.0
     teacher_engage_min_dist: float = 450.0
     teacher_strafe_period_steps: int = 8
+    teacher_pre_brake_deg: float = 0.0
+    teacher_max_fire_speed: float = 0.0
+    teacher_counter_strafe_min_dist: float = 300.0
+    teacher_use_peek_waypoints: bool = False
+    teacher_allow_occluded_oracle: bool = False
     # Burst-fire & pitch recoil compensation (disabled when burst_on_steps <= 0).
     teacher_burst_on_steps: int = 0
     teacher_burst_off_steps: int = 0
     teacher_recoil_pitch_per_step: float = 0.0
 
-    # DAgger visible-chunk replay buffer (disabled when replay_max_chunks <= 0).
+    # DAgger replay aggregation (persists labeled chunks to disk across updates and versions).
     replay_max_chunks: int = 0
     replay_mix_ratio: float = 0.5
     replay_novis_keep_prob: float = 0.25
+    replay_persist: bool = True
+    replay_persist_dir: str | None = None
+    replay_load_dirs: tuple[str, ...] = ()
+    replay_vis_balance_prob: float = 0.5
 
     # Action & auxiliary supervision weights.
     aim_novis_weight: float = 0.1
+    aim_hl_gauss_sigma_bins: float = 0.0
+    btn_novis_move_weight: float = 1.0
     vis_sample_weight: float = 2.0
     fire_pos_weight: float | None = 6.0
+    teammate_fire_neg_weight: float = 1.0
     weapon_noop_weight: float = 0.25
     action_loss_weight: float = 1.0
     aux_heatmap_weight: float = 1.0
@@ -128,6 +149,7 @@ class LiveDAggerConfig:
     eval_every_updates: int = 10
     eval_repeats: int = 2
     eval_seed: int = 12345
+    select_best_by_in_run_eval: bool = False
     seed: int = 42
 
     def __post_init__(self) -> None:
@@ -171,6 +193,8 @@ def load_policy_for_dagger(
             {
                 "freeze_backbone": bool(cfg.freeze_backbone if freeze_backbone is None else freeze_backbone),
                 "use_spatial_aim_readout": bool(cfg.use_spatial_aim_readout),
+                "spatial_aim_local_radius": int(cfg.spatial_aim_local_radius),
+                "use_crosshair_fovea": bool(cfg.use_crosshair_fovea),
                 "use_prev_action_norm": bool(cfg.use_prev_action_norm),
                 "prev_action_scale": float(cfg.prev_action_scale),
                 "prev_action_dropout": float(cfg.prev_action_dropout),
@@ -224,6 +248,200 @@ def load_policy_for_dagger(
     return policy, _materialize_policy_config(policy, raw_cfg)
 
 
+def _wrap_angle_180(deg: float) -> float:
+    return ((float(deg) + 180.0) % 360.0) - 180.0
+
+
+_DUST2_NAV_UNSET = object()
+_DUST2_NAV_CACHE: Any = _DUST2_NAV_UNSET
+
+
+def _get_dust2_nav() -> Any | None:
+    """Return cached Dust2 walk-graph Navigator when available, else None."""
+    global _DUST2_NAV_CACHE
+    if _DUST2_NAV_CACHE is not _DUST2_NAV_UNSET:
+        return _DUST2_NAV_CACHE
+    try:
+        from cs2rl.sim.nav import get_navigator
+
+        _DUST2_NAV_CACHE = get_navigator()
+    except Exception:
+        _DUST2_NAV_CACHE = None
+    return _DUST2_NAV_CACHE
+
+
+def _nav_route_to_goal(
+    ego: LivePlayerState,
+    goal: tuple[float, float, float],
+    *,
+    move_lookahead: int = 3,
+    aim_lookahead: int = 8,
+) -> tuple[float, float, float, float] | None:
+    """Route along the Dust2 walk-graph toward `goal` and pre-aim the next corner along the path.
+
+    Returns `(move_x, move_y, look_x, look_y)` or `None` if off-graph / unreachable.
+    Never looks straight through walls at `goal` when intermediate path corners exist.
+    """
+    nav = _get_dust2_nav()
+    if nav is None:
+        return None
+    start = (float(ego.pos_x), float(ego.pos_y), float(ego.pos_z))
+    wp_move = nav.waypoint(start, goal, lookahead=move_lookahead)
+    if wp_move is None:
+        return None
+    wp_look = nav.waypoint(start, goal, lookahead=aim_lookahead)
+    if (
+        wp_look is None
+        or math.hypot(wp_look[0] - start[0], wp_look[1] - start[1]) < 32.0
+    ):
+        wp_look = wp_move
+    return (float(wp_move[0]), float(wp_move[1]), float(wp_look[0]), float(wp_look[1]))
+
+
+def _select_dust2_ego_peek_target(
+    ego: LivePlayerState,
+) -> tuple[float, float, float, float] | None:
+    """Return `(move_x, move_y, look_x, look_y)` using ONLY ego position/team (zero occluded oracle).
+
+    Uses the collision-mesh walk-graph (`cs2rl.sim.nav`) for full-round legal routing when
+    available, with validated angle-slicing waypoints and angle holds.
+    """
+    ex, ey, ez = float(ego.pos_x), float(ego.pos_y), float(ego.pos_z)
+    is_ct = int(ego.team_num) == 3
+
+    # --- A Site Hold (elevated z > 40): hold angle cleanly without wide-swinging ---
+    if 850.0 <= ex <= 1550.0 and 2350.0 <= ey <= 3050.0 and ez > 40.0:
+        if is_ct:
+            if ex > 1220.0:
+                return (ex, ey, 1320.0, 1800.0)
+            return (ex, ey, 550.0, 2150.0)
+        return (ex, ey, 1240.0, 2240.0)
+
+    # --- Validated CT Spawn -> A Site Retake angle-slicing ---
+    if 200.0 < ex < 1420.0 and ey > 1950.0:
+        if ex < 1000.0 and ez < -20.0:
+            return (1040.0, 2135.0, 1323.0, 2152.0)
+        if ex < 1260.0:
+            return (1240.0, 2240.0, 1150.0, 2650.0)
+        return (1180.0, 2550.0, 1150.0, 2800.0)
+
+    # --- Validated CT Mid -> B Doors Retake angle-slicing ---
+    if -1300.0 <= ex < -700.0 and ey > 2050.0:
+        if ex > -1170.0:
+            return (-1170.0, 2310.0, -1560.0, 2120.0)
+        return (-1300.0, 2295.0, -1634.0, 2600.0)
+
+    # --- B Site / Upper B Tunnels (route via walk-graph when available) ---
+    if ex < -1300.0:
+        if is_ct:
+            if ex >= -1500.0 and ey >= 2150.0:
+                return (-1380.0, 2340.0, -1680.0, 2650.0)
+            if 2120.0 < ey <= 2360.0 and math.hypot(ex - (-1559.0), ey - 2054.0) > 120.0:
+                return (-1559.0, 2054.0, -1760.0, 1820.0)
+            nav_res = _nav_route_to_goal(ego, (-1896.0, 1375.0, 44.0))
+            if nav_res is not None:
+                return nav_res
+            if ey > 2360.0 and ex < -1500.0:
+                return (-1460.0, 2320.0, -1559.0, 2054.0)
+            if ey > 2120.0:
+                return (-1559.0, 2054.0, -1760.0, 1820.0)
+            if ey >= 1840.0:
+                return (-1760.0, 1820.0, -1880.0, 1480.0)
+            return (-1860.0, 1520.0, -1896.0, 1375.0)
+        nav_res = _nav_route_to_goal(ego, (-1634.0, 2600.0, 12.0))
+        if nav_res is not None:
+            return nav_res
+        if ey < 1780.0:
+            return (-1760.0, 1820.0, -1559.0, 2054.0)
+        if ey <= 2150.0:
+            return (-1559.0, 2054.0, -1634.0, 2600.0)
+        return (-1580.0, 2280.0, -1634.0, 2600.0)
+
+    # --- A Short / Catwalk (elevated z > 0) ---
+    if 250.0 < ex < 750.0 and 1550.0 < ey < 2300.0 and ez > 0.0:
+        dest = (325.0, 1630.0, 22.0) if is_ct else (460.0, 2100.0, 102.0)
+        nav_res = _nav_route_to_goal(ego, dest)
+        if nav_res is not None:
+            return nav_res
+        if is_ct:
+            return (430.0, 1980.0, 325.0, 1630.0)
+        return (360.0, 1780.0, 460.0, 2100.0)
+
+    # --- CT Mid Doors / Lower Mid / Top Mid ---
+    if -700.0 <= ex < -100.0 and 1800.0 <= ey <= 2350.0:
+        nav_res = _nav_route_to_goal(ego, (-450.0, 950.0, -28.0))
+        return nav_res if nav_res is not None else (-380.0, 1850.0, -450.0, 1200.0)
+    if -650.0 < ex < -120.0 and 850.0 < ey < 1800.0:
+        dest = (-430.0, 1980.0, -118.0) if not is_ct else (-450.0, 950.0, -28.0)
+        nav_res = _nav_route_to_goal(ego, dest)
+        return nav_res if nav_res is not None else (-395.0, 1180.0, -250.0, 1450.0)
+    if -650.0 <= ex <= -120.0 and -200.0 <= ey <= 850.0:
+        nav_res = _nav_route_to_goal(ego, (-360.0, 1320.0, -116.0))
+        return nav_res if nav_res is not None else (-450.0, 820.0, -430.0, 1850.0)
+
+    # --- Outside B Tunnels / T-Side West ---
+    if -1700.0 < ex < -650.0 and -200.0 <= ey < 1100.0:
+        nav_res = _nav_route_to_goal(ego, (-1896.0, 1375.0, 44.0))
+        return nav_res if nav_res is not None else (-1760.0, 1380.0, -1760.0, 1820.0)
+
+    # --- Lower A Long / Upper A Long ---
+    if ey < 900.0 and ex > 300.0:
+        nav_res = _nav_route_to_goal(ego, (1420.0, 1280.0, -4.0))
+        if nav_res is not None:
+            return nav_res
+        if ex < 900.0 and ey < 520.0:
+            return (1120.0, 560.0, 1320.0, 920.0)
+        return (1320.0, 920.0, 1450.0, 1600.0)
+    if ey > 1050.0 and ex > 1250.0:
+        nav_res = _nav_route_to_goal(ego, (1120.0, 560.0, 14.0))
+        return nav_res if nav_res is not None else (1320.0, 920.0, 1250.0, 750.0)
+
+    # --- T Spawn (ey < -200) ---
+    if ey < -200.0:
+        dest = (-450.0, 950.0, -28.0) if ex > -300.0 else (-1896.0, 1375.0, 44.0)
+        nav_res = _nav_route_to_goal(ego, dest)
+        if nav_res is not None:
+            return nav_res
+        if ex > -300.0:
+            return (-450.0, 150.0, -450.0, 1200.0)
+        return (-1100.0, 350.0, -1650.0, 950.0)
+
+    return None
+
+
+def _select_dust2_peek_target(
+    ego: LivePlayerState,
+    opp: LivePlayerState,
+) -> tuple[float, float, float, float]:
+    """Return `(move_x, move_y, look_x, look_y)` routing legally along the Dust2 walk-graph.
+
+    Uses `cs2rl.sim.nav.get_navigator()` when available: walks toward `waypoint(..., lookahead=3)`
+    and pre-aims the next corner along the path (`lookahead=8`), never straight at an occluded
+    enemy through geometry. If off-graph or no walking path exists, holds position at `(ex, ey)`.
+    """
+    ex, ey = float(ego.pos_x), float(ego.pos_y)
+    ox, oy, oz = float(opp.pos_x), float(opp.pos_y), float(opp.pos_z)
+
+    nav = _get_dust2_nav()
+    if nav is not None:
+        nav_res = _nav_route_to_goal(ego, (ox, oy, oz))
+        if nav_res is not None:
+            mx, my, lx, ly = nav_res
+            # If move target collapsed onto the occluded enemy itself (same cell, still no LOS),
+            # hold current position instead of walking straight into the wall/occluder.
+            if math.hypot(mx - ox, my - oy) < 32.0:
+                return (ex, ey, lx, ly)
+            return (mx, my, lx, ly)
+        # Off-graph or unreachable: hold current position and angle; never walk straight at opp.
+        return (ex, ey, ox, oy)
+
+    # Fallback when Rust nav crate is unavailable: use legal ego-only waypoints or hold angle.
+    ego_wp = _select_dust2_ego_peek_target(ego)
+    if ego_wp is not None:
+        return ego_wp
+    return (ex, ey, ox, oy)
+
+
 def compute_privileged_teacher_action(
     snap: LiveServerSnapshot | None,
     vis: LiveVisibilityTargets | None,
@@ -233,6 +451,7 @@ def compute_privileged_teacher_action(
     ego_slot: int | None = None,
     ego_name: str | None = None,
     step_idx: int = 0,
+    burst_counter: int | None = None,
 ) -> dict[str, Any]:
     """Compute a visible-enemy-only, speed-capped privileged teacher action for frame `t`."""
     center_pitch_bin = action_space.config.pitch_bins // 2
@@ -243,8 +462,11 @@ def compute_privileged_teacher_action(
         return {
             "pitch_bin": int(center_pitch_bin),
             "yaw_bin": int(center_yaw_bin),
+            "delta_pitch": 0.0,
+            "delta_yaw": 0.0,
             "buttons": np.zeros((n_btn,), dtype=np.float32),
             "weapon_class": 0,
+            "next_burst_counter": 0,
         }
 
     ego: LivePlayerState | None = None
@@ -259,6 +481,9 @@ def compute_privileged_teacher_action(
         return _neutral()
 
     buttons = np.zeros((n_btn,), dtype=np.float32)
+    dp = 0.0
+    dy = 0.0
+    next_burst_counter = 0
 
     if vis.enemy_los:
         kp = float(cfg.teacher_aim_kp)
@@ -276,8 +501,6 @@ def compute_privileged_teacher_action(
                 float(cfg.teacher_max_yaw_deg),
             )
         )
-        pitch_bin = int(action_space.quantize_pitch(np.array([dp], dtype=np.float32))[0])
-        yaw_bin = int(action_space.quantize_yaw(np.array([dy], dtype=np.float32))[0])
 
         ang_err = math.hypot(float(vis.target_delta_pitch), float(vis.target_delta_yaw))
         if cfg.teacher_fire_require_box:
@@ -288,12 +511,47 @@ def compute_privileged_teacher_action(
             )
         reloading = bool(ego is not None and ego.is_reloading)
 
-        fire_now = on_target and (not reloading)
+        max_fire_speed = float(cfg.teacher_max_fire_speed)
+        horiz_speed = (
+            math.hypot(float(ego.vel_x), float(ego.vel_y)) if ego is not None else 0.0
+        )
+        need_counter_strafe = (
+            ego is not None
+            and max_fire_speed > 0.0
+            and float(vis.nearest_visible_dist) >= float(cfg.teacher_counter_strafe_min_dist)
+            and horiz_speed > max_fire_speed
+            and (on_target or ang_err <= 2.0 * float(cfg.teacher_fire_max_deg))
+        )
+
+        teammate_blocking = False
+        if on_target and snap is not None and ego is not None:
+            tm_vis = project_visible_enemies(
+                snap,
+                ego_player=ego,
+                teammates=True,
+                require_spotted=False,
+            )
+            if tm_vis.crosshair_on_enemy and float(tm_vis.nearest_visible_dist) < float(
+                vis.nearest_visible_dist
+            ):
+                teammate_blocking = True
+
+        fire_now = (
+            on_target
+            and (not reloading)
+            and (not need_counter_strafe)
+            and (not teammate_blocking)
+        )
         burst_on = int(cfg.teacher_burst_on_steps)
         burst_off = int(cfg.teacher_burst_off_steps)
         if fire_now and burst_on > 0 and burst_off > 0:
             cycle = burst_on + burst_off
-            phase = int(step_idx) % cycle
+            phase = (
+                int(burst_counter) % cycle
+                if burst_counter is not None
+                else int(step_idx) % cycle
+            )
+            next_burst_counter = phase + 1
             if phase >= burst_on:
                 fire_now = False
             elif phase > 0 and float(cfg.teacher_recoil_pitch_per_step) != 0.0:
@@ -304,11 +562,36 @@ def compute_privileged_teacher_action(
                         float(cfg.teacher_max_pitch_deg),
                     )
                 )
-                pitch_bin = int(action_space.quantize_pitch(np.array([dp], dtype=np.float32))[0])
+        elif fire_now:
+            next_burst_counter = (int(burst_counter) + 1) if burst_counter is not None else 1
 
+        pitch_bin = int(action_space.quantize_pitch(np.array([dp], dtype=np.float32))[0])
+        yaw_bin = int(action_space.quantize_yaw(np.array([dy], dtype=np.float32))[0])
         buttons[_FIRE_BTN_INDEX] = 1.0 if fire_now else 0.0
 
-        if on_target:
+        if need_counter_strafe and ego is not None:
+            yaw_rad = math.radians(float(ego.yaw))
+            v_fwd = float(ego.vel_x) * math.cos(yaw_rad) + float(ego.vel_y) * math.sin(yaw_rad)
+            v_right = float(ego.vel_x) * math.sin(yaw_rad) - float(ego.vel_y) * math.cos(yaw_rad)
+            brake_thresh = 0.35 * max_fire_speed
+            if v_fwd > brake_thresh:
+                buttons[_BACK_BTN_INDEX] = 1.0
+            elif v_fwd < -brake_thresh:
+                buttons[_FWD_BTN_INDEX] = 1.0
+            if v_right > brake_thresh:
+                buttons[_LEFT_BTN_INDEX] = 1.0
+            elif v_right < -brake_thresh:
+                buttons[_RIGHT_BTN_INDEX] = 1.0
+        elif teammate_blocking:
+            # Deterministic visual clearance: step toward the side the enemy is offset to, never step_idx-clocked.
+            if float(vis.target_delta_yaw) < 0.0:
+                buttons[_RIGHT_BTN_INDEX] = 1.0
+            else:
+                buttons[_LEFT_BTN_INDEX] = 1.0
+        elif on_target or (
+            float(cfg.teacher_pre_brake_deg) > 0.0
+            and ang_err <= float(cfg.teacher_pre_brake_deg)
+        ):
             if (
                 cfg.teacher_crouch_fire
                 and float(vis.nearest_visible_dist) <= float(cfg.teacher_crouch_max_dist)
@@ -317,13 +600,13 @@ def compute_privileged_teacher_action(
         elif float(vis.nearest_visible_dist) > float(cfg.teacher_engage_min_dist):
             buttons[_FWD_BTN_INDEX] = 1.0
         else:
-            period = max(1, int(cfg.teacher_strafe_period_steps))
-            if (int(step_idx) // period) % 2 == 0:
+            # Pixel-inferable micro-adjustment: hold steady when near target instead of step_idx-clocked strafing.
+            if float(vis.target_delta_yaw) > 4.0:
                 buttons[_LEFT_BTN_INDEX] = 1.0
-            else:
+            elif float(vis.target_delta_yaw) < -4.0:
                 buttons[_RIGHT_BTN_INDEX] = 1.0
     else:
-        # Occluded enemies are strictly ignored for aim and firing.
+        # Occluded enemies are strictly ignored for firing.
         pitch_bin = int(center_pitch_bin)
         yaw_bin = int(center_yaw_bin)
         buttons[_FIRE_BTN_INDEX] = 0.0
@@ -335,39 +618,119 @@ def compute_privileged_teacher_action(
             and int(ego.team_num) in (2, 3)
         ):
             nearest_opp: LivePlayerState | None = None
-            best_dist = float("inf")
-            for p in snap.players:
-                if (
-                    not p.player_alive
-                    or int(p.team_num) not in (2, 3)
-                    or int(p.team_num) == int(ego.team_num)
-                ):
-                    continue
-                d = math.hypot(float(p.pos_x) - float(ego.pos_x), float(p.pos_y) - float(ego.pos_y))
-                if d < best_dist:
-                    best_dist = d
-                    nearest_opp = p
-            if nearest_opp is not None and best_dist > 1e-3:
-                dx_w = float(nearest_opp.pos_x) - float(ego.pos_x)
-                dy_w = float(nearest_opp.pos_y) - float(ego.pos_y)
-                yaw_rad = math.radians(float(ego.yaw))
-                fwd_comp = dx_w * math.cos(yaw_rad) + dy_w * math.sin(yaw_rad)
-                right_comp = dx_w * math.sin(yaw_rad) - dy_w * math.cos(yaw_rad)
-                thresh = 0.35 * best_dist
-                if fwd_comp > thresh:
-                    buttons[_FWD_BTN_INDEX] = 1.0
-                elif fwd_comp < -thresh:
-                    buttons[_BACK_BTN_INDEX] = 1.0
-                if right_comp > thresh:
-                    buttons[_RIGHT_BTN_INDEX] = 1.0
-                elif right_comp < -thresh:
-                    buttons[_LEFT_BTN_INDEX] = 1.0
+            best_score = float("inf")
+            if cfg.teacher_allow_occluded_oracle:
+                for p in snap.players:
+                    if (
+                        not p.player_alive
+                        or int(p.team_num) not in (2, 3)
+                        or int(p.team_num) == int(ego.team_num)
+                    ):
+                        continue
+                    d_xy = math.hypot(
+                        float(p.pos_x) - float(ego.pos_x), float(p.pos_y) - float(ego.pos_y)
+                    )
+                    score = d_xy
+                    if cfg.teacher_use_peek_waypoints:
+                        dz = abs(float(p.pos_z) - float(ego.pos_z))
+                        score = d_xy + 4.0 * max(0.0, dz - 72.0)
+                    if score < best_score:
+                        best_score = score
+                        nearest_opp = p
+
+            move_look: tuple[float, float, float, float] | None = None
+            if nearest_opp is not None:
+                if cfg.teacher_use_peek_waypoints:
+                    move_look = _select_dust2_peek_target(ego, nearest_opp)
+                else:
+                    # Without peek waypoints, hold current angle toward threat; never walk through walls.
+                    move_look = (
+                        float(ego.pos_x),
+                        float(ego.pos_y),
+                        float(nearest_opp.pos_x),
+                        float(nearest_opp.pos_y),
+                    )
+            elif cfg.teacher_use_peek_waypoints:
+                move_look = _select_dust2_ego_peek_target(ego)
+
+            if move_look is not None:
+                move_x, move_y, look_x, look_y = move_look
+                dx_w = move_x - float(ego.pos_x)
+                dy_w = move_y - float(ego.pos_y)
+                move_dist = math.hypot(dx_w, dy_w)
+                if move_dist > 1e-3:
+                    yaw_rad = math.radians(float(ego.yaw))
+                    fwd_comp = dx_w * math.cos(yaw_rad) + dy_w * math.sin(yaw_rad)
+                    right_comp = dx_w * math.sin(yaw_rad) - dy_w * math.cos(yaw_rad)
+                    thresh = 0.35 * move_dist
+                    if fwd_comp > thresh:
+                        buttons[_FWD_BTN_INDEX] = 1.0
+                    elif fwd_comp < -thresh:
+                        buttons[_BACK_BTN_INDEX] = 1.0
+                    if right_comp > thresh:
+                        buttons[_RIGHT_BTN_INDEX] = 1.0
+                    elif right_comp < -thresh:
+                        buttons[_LEFT_BTN_INDEX] = 1.0
+
+                if cfg.teacher_use_peek_waypoints:
+                    look_dx = look_x - float(ego.pos_x)
+                    look_dy = look_y - float(ego.pos_y)
+                    if math.hypot(look_dx, look_dy) > 16.0:
+                        tgt_yaw = math.degrees(math.atan2(look_dy, look_dx))
+                        yaw_err = _wrap_angle_180(tgt_yaw - float(ego.yaw))
+                        turn_kp = 0.5 * float(cfg.teacher_aim_kp)
+                        dy = float(
+                            np.clip(
+                                yaw_err * turn_kp,
+                                -float(cfg.teacher_max_yaw_deg),
+                                float(cfg.teacher_max_yaw_deg),
+                            )
+                        )
+                        yaw_bin = int(
+                            action_space.quantize_yaw(np.array([dy], dtype=np.float32))[0]
+                        )
+                        if nearest_opp is not None:
+                            dz_opp = float(nearest_opp.pos_z) - float(ego.pos_z)
+                            d_opp_xy = max(
+                                math.hypot(
+                                    float(nearest_opp.pos_x) - float(ego.pos_x),
+                                    float(nearest_opp.pos_y) - float(ego.pos_y),
+                                ),
+                                120.0,
+                            )
+                            tgt_pitch = (
+                                math.degrees(math.atan2(-dz_opp, d_opp_xy))
+                                if abs(dz_opp) > 48.0
+                                else 0.0
+                            )
+                        elif look_x > 1050.0 and look_y > 2350.0 and float(ego.pos_z) < 40.0:
+                            # Pre-aim elevated A Site head height (z ~ 102) from CT Ramp.
+                            dz_site = 102.0 - float(ego.pos_z)
+                            d_site_xy = max(math.hypot(look_dx, look_dy), 120.0)
+                            tgt_pitch = math.degrees(math.atan2(-dz_site, d_site_xy))
+                        else:
+                            tgt_pitch = 0.0
+                        pitch_err = tgt_pitch - float(ego.pitch)
+                        if abs(pitch_err) > 0.5:
+                            dp = float(
+                                np.clip(
+                                    pitch_err * turn_kp,
+                                    -float(cfg.teacher_max_pitch_deg),
+                                    float(cfg.teacher_max_pitch_deg),
+                                )
+                            )
+                            pitch_bin = int(
+                                action_space.quantize_pitch(np.array([dp], dtype=np.float32))[0]
+                            )
 
     return {
         "pitch_bin": pitch_bin,
         "yaw_bin": yaw_bin,
+        "delta_pitch": dp,
+        "delta_yaw": dy,
         "buttons": buttons,
         "weapon_class": 0,
+        "next_burst_counter": next_burst_counter,
     }
 
 
@@ -470,6 +833,23 @@ class DAggerRolloutBuffer:
         self.grid_w = int(grid_w)
         self._allocate(self.capacity)
         self.size = 0
+        self._prefix: dict[str, np.ndarray] = {}
+        self.prefix_len = 0
+
+    @property
+    def _visual_field(self) -> str:
+        return "backbone_tokens" if self.cache_mode == "backbone_tokens" else "rgb"
+
+    def context_slice(self, name: str, lo: int, hi: int) -> np.ndarray:
+        """Return `name[lo:hi]` where negative `lo` reaches into the carried prefix."""
+        arr = getattr(self, name)
+        if lo >= 0:
+            return arr[lo:hi]
+        pre = self._prefix[name]
+        pre_part = pre[self.prefix_len + lo :]
+        if hi <= 0:
+            return pre_part[: hi - lo]
+        return np.concatenate([pre_part, arr[0:hi]], axis=0)
 
     def _allocate(self, cap: int) -> None:
         if self.cache_mode == "backbone_tokens":
@@ -483,6 +863,8 @@ class DAggerRolloutBuffer:
 
         self.target_pitch_bin = np.zeros((cap,), dtype=np.int64)
         self.target_yaw_bin = np.zeros((cap,), dtype=np.int64)
+        self.target_delta_pitch = np.zeros((cap,), dtype=np.float32)
+        self.target_delta_yaw = np.zeros((cap,), dtype=np.float32)
         self.target_buttons = np.zeros((cap, self.num_buttons), dtype=np.float32)
         self.target_weapon_class = np.zeros((cap,), dtype=np.int64)
 
@@ -495,6 +877,7 @@ class DAggerRolloutBuffer:
         self.aux_valid = np.zeros((cap,), dtype=bool)
         self.aux_heatmap = np.zeros((cap, self.grid_h, self.grid_w), dtype=np.float32)
         self.aux_enemy_los = np.zeros((cap,), dtype=np.float32)
+        self.aux_teammate_vis = np.zeros((cap,), dtype=np.float32)
         self.aux_crosshair_enemy = np.zeros((cap,), dtype=np.float32)
         self.target_dx_norm = np.zeros((cap,), dtype=np.float32)
         self.target_dy_norm = np.zeros((cap,), dtype=np.float32)
@@ -511,6 +894,8 @@ class DAggerRolloutBuffer:
             vis_field,
             "target_pitch_bin",
             "target_yaw_bin",
+            "target_delta_pitch",
+            "target_delta_yaw",
             "target_buttons",
             "target_weapon_class",
             "prev_valid",
@@ -521,6 +906,7 @@ class DAggerRolloutBuffer:
             "aux_valid",
             "aux_heatmap",
             "aux_enemy_los",
+            "aux_teammate_vis",
             "aux_crosshair_enemy",
             "target_dx_norm",
             "target_dy_norm",
@@ -534,7 +920,28 @@ class DAggerRolloutBuffer:
         for name in fields:
             getattr(self, name)[:old_size] = old_arrays[name][:old_size]
 
-    def reset(self) -> None:
+    def reset(self, *, carry_prefix: int = 0) -> None:
+        keep = 0
+        if carry_prefix > 0 and self.size > 0 and not self.done[self.size - 1]:
+            starts = np.flatnonzero(self.episode_start[: self.size])
+            ep_lo = int(starts[-1]) if starts.size else -self.prefix_len
+            keep = min(int(carry_prefix), self.size - ep_lo)
+        if keep > 0:
+            ctx_fields = (
+                self._visual_field,
+                "prev_valid",
+                "prev_pitch_bin",
+                "prev_yaw_bin",
+                "prev_buttons",
+                "prev_weapon_class",
+            )
+            self._prefix = {
+                name: self.context_slice(name, self.size - keep, self.size).copy()
+                for name in ctx_fields
+            }
+        else:
+            self._prefix = {}
+        self.prefix_len = keep
         self.size = 0
 
     def add(
@@ -547,6 +954,7 @@ class DAggerRolloutBuffer:
         done: bool,
         episode_start: bool,
         used_teacher: bool,
+        teammate_vis: bool = False,
         backbone_tokens: np.ndarray | None = None,
     ) -> None:
         if self.size >= self.capacity:
@@ -561,6 +969,8 @@ class DAggerRolloutBuffer:
 
         self.target_pitch_bin[i] = int(teacher_action["pitch_bin"])
         self.target_yaw_bin[i] = int(teacher_action["yaw_bin"])
+        self.target_delta_pitch[i] = float(teacher_action.get("delta_pitch", 0.0))
+        self.target_delta_yaw[i] = float(teacher_action.get("delta_yaw", 0.0))
         self.target_buttons[i] = np.asarray(teacher_action["buttons"], dtype=np.float32)
         self.target_weapon_class[i] = int(teacher_action["weapon_class"])
 
@@ -592,6 +1002,7 @@ class DAggerRolloutBuffer:
             self.target_dx_norm[i] = 0.0
             self.target_dy_norm[i] = 0.0
 
+        self.aux_teammate_vis[i] = 1.0 if teammate_vis else 0.0
         self.done[i] = bool(done)
         self.episode_start[i] = bool(episode_start)
         self.used_teacher[i] = bool(used_teacher)
@@ -610,6 +1021,103 @@ class DAggerRolloutBuffer:
             chunks.append((start, end))
             start = end
         return chunks
+
+    def build_context_chunks(self, chunk_len: int, context_len: int) -> list[tuple[int, int, int]]:
+        """Return `(ctx_start, target_start, end)` with up to `context_len - 1` in-episode context frames."""
+        burnin = max(0, int(context_len) - 1)
+        ep_starts = np.zeros((self.size,), dtype=np.int64)
+        cur_ep = -self.prefix_len
+        for i in range(self.size):
+            if self.episode_start[i]:
+                cur_ep = i
+            ep_starts[i] = cur_ep
+        out: list[tuple[int, int, int]] = []
+        for s, e in self.build_chunks(chunk_len):
+            ctx_s = max(int(ep_starts[s]), s - burnin)
+            out.append((ctx_s, s, e))
+        return out
+
+
+class DiskChunkStore:
+    """Persistent disk-backed DAgger chunk store for real dataset aggregation across versions.
+
+    Saves every labeled chunk as a compressed `.npz` file (tagged `_vis` or `_novis`) and indexes
+    existing chunks from `persist_dir` plus any `extra_load_dirs` so training aggregates across
+    runs instead of evicting via a small in-memory FIFO.
+    """
+
+    def __init__(
+        self,
+        persist_dir: Path,
+        extra_load_dirs: Sequence[str | Path] = (),
+    ) -> None:
+        self.persist_dir = Path(persist_dir)
+        self.persist_dir.mkdir(parents=True, exist_ok=True)
+        self.vis_paths: list[Path] = []
+        self.novis_paths: list[Path] = []
+        self._seq = 0
+        seen: set[Path] = set()
+        for d in (*[Path(p) for p in extra_load_dirs], self.persist_dir):
+            if not d.is_dir():
+                continue
+            for fp in sorted(d.glob("chunk_*.npz")):
+                rp = fp.resolve()
+                if rp in seen:
+                    continue
+                seen.add(rp)
+                if fp.stem.endswith("_vis"):
+                    self.vis_paths.append(fp)
+                else:
+                    self.novis_paths.append(fp)
+        self._seq = len(seen)
+
+    def __len__(self) -> int:
+        return len(self.vis_paths) + len(self.novis_paths)
+
+    def add(self, chunk: Mapping[str, np.ndarray], *, has_vis: bool, update_idx: int = 0) -> Path:
+        tag = "vis" if has_vis else "novis"
+        fp = self.persist_dir / f"chunk_u{int(update_idx):04d}_{self._seq:06d}_{tag}.npz"
+        self._seq += 1
+        np.savez_compressed(fp, **{k: np.asarray(v) for k, v in chunk.items()})
+        if has_vis:
+            self.vis_paths.append(fp)
+        else:
+            self.novis_paths.append(fp)
+        return fp
+
+    def sample(
+        self,
+        n: int,
+        rng: np.random.Generator,
+        *,
+        vis_balance_prob: float = 0.5,
+    ) -> list[dict[str, np.ndarray]]:
+        total = len(self)
+        if n <= 0 or total == 0:
+            return []
+        n = min(int(n), total)
+        n_vis_avail = len(self.vis_paths)
+        n_novis_avail = len(self.novis_paths)
+        target_vis = int(round(n * max(0.0, min(1.0, float(vis_balance_prob)))))
+        n_vis = min(n_vis_avail, target_vis)
+        n_novis = min(n_novis_avail, n - n_vis)
+        if n_vis + n_novis < n:
+            if n_vis < n_vis_avail:
+                n_vis = min(n_vis_avail, n - n_novis)
+            elif n_novis < n_novis_avail:
+                n_novis = min(n_novis_avail, n - n_vis)
+        chosen: list[Path] = []
+        if n_vis > 0:
+            for idx in rng.choice(n_vis_avail, size=n_vis, replace=False):
+                chosen.append(self.vis_paths[int(idx)])
+        if n_novis > 0:
+            for idx in rng.choice(n_novis_avail, size=n_novis, replace=False):
+                chosen.append(self.novis_paths[int(idx)])
+        out: list[dict[str, np.ndarray]] = []
+        for fp in chosen:
+            with np.load(fp) as npz:
+                out.append({k: npz[k] for k in npz.files})
+        return out
 
 
 class LiveDAggerTrainer:
@@ -647,7 +1155,7 @@ class LiveDAggerTrainer:
 
         if policy is not None:
             self.policy = policy.to(self.device)
-            if self.cfg.freeze_backbone:
+            if self.cfg.freeze_backbone and int(self.cfg.backbone_unfreeze_blocks) <= 0:
                 object.__setattr__(self.policy.cfg, "freeze_backbone", True)
                 for p in self.policy.backbone.parameters():
                     p.requires_grad_(False)
@@ -659,6 +1167,38 @@ class LiveDAggerTrainer:
                 device=self.device,
                 cfg=self.cfg,
             )
+
+        self._unfreeze_backbone_blocks = max(0, int(self.cfg.backbone_unfreeze_blocks))
+        self._frozen_backbone_submodules: list[nn.Module] = []
+        if self._unfreeze_backbone_blocks > 0:
+            # Partial unfreeze: keep lower backbone frozen in eval(), train only top N blocks + norm.
+            object.__setattr__(self.policy.cfg, "freeze_backbone", False)
+            for p in self.policy.backbone.parameters():
+                p.requires_grad_(False)
+            blocks = getattr(self.policy.backbone, "blocks", None)
+            if blocks is not None and len(blocks) > 0:
+                n_total = len(blocks)
+                n_unfreeze = min(self._unfreeze_backbone_blocks, n_total)
+                for idx, blk in enumerate(blocks):
+                    if idx >= n_total - n_unfreeze:
+                        for p in blk.parameters():
+                            p.requires_grad_(True)
+                    else:
+                        blk.eval()
+                        self._frozen_backbone_submodules.append(blk)
+                for sub_name in ("patch_embed", "pos_drop", "patch_drop", "norm_pre"):
+                    sub = getattr(self.policy.backbone, sub_name, None)
+                    if isinstance(sub, nn.Module):
+                        sub.eval()
+                        self._frozen_backbone_submodules.append(sub)
+                norm_mod = getattr(self.policy.backbone, "norm", None)
+                if isinstance(norm_mod, nn.Module):
+                    for p in norm_mod.parameters():
+                        p.requires_grad_(True)
+            else:
+                # Fallback for non-ViT / test backbones: unfreeze all backbone parameters.
+                for p in self.policy.backbone.parameters():
+                    p.requires_grad_(True)
 
         self.action_space = ActionSpace(self.policy.cfg.action_space)
         self.vec_env.set_action_space(self.action_space)
@@ -704,7 +1244,12 @@ class LiveDAggerTrainer:
         self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.opt, lr_lambda=_lr_lambda)
 
         # Never use "frame_features" because aux_heatmap_head requires spatial_map from tokens.
-        if self.cfg.freeze_backbone and self.cfg.cache_backbone_tokens:
+        # Partial or full backbone unfreezing requires raw RGB frames so backbone grads flow.
+        if (
+            self.cfg.freeze_backbone
+            and self._unfreeze_backbone_blocks <= 0
+            and self.cfg.cache_backbone_tokens
+        ):
             self.cache_mode = "backbone_tokens"
         else:
             self.cache_mode = "rgb"
@@ -737,7 +1282,17 @@ class LiveDAggerTrainer:
             if int(self.cfg.replay_max_chunks) > 0
             else 1
         )
-        self._replay_enabled = int(self.cfg.replay_max_chunks) > 0
+        self._disk_replay: DiskChunkStore | None = None
+        if bool(self.cfg.replay_persist):
+            pdir = (
+                Path(self.cfg.replay_persist_dir)
+                if self.cfg.replay_persist_dir
+                else (self.output_dir / "replay_chunks")
+            )
+            self._disk_replay = DiskChunkStore(pdir, extra_load_dirs=self.cfg.replay_load_dirs)
+        self._replay_enabled = (int(self.cfg.replay_max_chunks) > 0) or (
+            self._disk_replay is not None
+        )
 
         self._rgb_host_buf = torch.empty(
             (self.num_envs, img_h, img_w, 3),
@@ -767,6 +1322,15 @@ class LiveDAggerTrainer:
                     mode="reduce-overhead",
                 )
                 logger.info("Compiled frozen vision backbone with torch.compile(reduce-overhead)")
+                ac_dt = self._autocast_dtype()
+                dummy_rgb = torch.zeros(
+                    (self.num_envs, 3, img_h, img_w), dtype=torch.uint8, device=self.device
+                )
+                with torch.no_grad(), torch.autocast(
+                    device_type=self.device.type, dtype=ac_dt, enabled=ac_dt is not None
+                ):
+                    for _ in range(2):
+                        _ = self._compiled_extract_tokens(dummy_rgb)
             except Exception as exc:
                 logger.warning("torch.compile unavailable for vision backbone (%s); using eager", exc)
 
@@ -798,6 +1362,9 @@ class LiveDAggerTrainer:
         ]
         self._last_actions: list[dict[str, Any] | None] = [None] * self.num_envs
         self._worker_step_counts: list[int] = [0] * self.num_envs
+        self._teacher_burst_counters: list[int] = [0] * self.num_envs
+        self._beta_use_teacher: list[bool] = [False] * self.num_envs
+        self._beta_steps_left: list[int] = [0] * self.num_envs
         self._initialized = False
 
         if self.cfg.resume_checkpoint:
@@ -829,6 +1396,8 @@ class LiveDAggerTrainer:
         self._prev_action_windows[worker_idx].clear()
         self._last_actions[worker_idx] = None
         self._worker_step_counts[worker_idx] = 0
+        self._teacher_burst_counters[worker_idx] = 0
+        self._beta_steps_left[worker_idx] = 0
 
     def _build_prev_action_batch_multi(
         self,
@@ -897,7 +1466,11 @@ class LiveDAggerTrainer:
         host_np = host_slice.numpy()
         for bi, obs in enumerate(obs_list):
             host_np[bi] = obs["rgb"]
-        rgb_t = host_slice.to(device=self.device, non_blocking=True).permute(0, 3, 1, 2)
+        rgb_t = (
+            host_slice.to(device=self.device, non_blocking=True)
+            .permute(0, 3, 1, 2)
+            .contiguous()
+        )
 
         ac_dtype = self._autocast_dtype()
         spatial_tokens: torch.Tensor | None = None
@@ -942,7 +1515,11 @@ class LiveDAggerTrainer:
         if eval_mode:
             act_t = decode_eval_action(last_out)
         else:
-            act_t, _ = sample_factorized_action(last_out, temperature=self.cfg.temperature)
+            act_t, _ = sample_factorized_action(
+                last_out,
+                temperature=self.cfg.temperature,
+                combat_action_mask=bool(self.cfg.combat_action_mask),
+            )
 
         scalars_cpu = (
             torch.stack(
@@ -971,8 +1548,9 @@ class LiveDAggerTrainer:
 
     def collect_rollout(self) -> dict[str, float]:
         """Collect `cfg.rollout_steps` transitions with beta mixing and pre-step teacher labels."""
+        carry_prefix = max(0, int(self.cfg.context_len) - 1)
         for buf in self.buffers:
-            buf.reset()
+            buf.reset(carry_prefix=carry_prefix)
 
         if not self._initialized:
             self.vec_env.reset_all()
@@ -1001,6 +1579,7 @@ class LiveDAggerTrainer:
             obs_batch: list[dict[str, Any]] = []
             ep_starts: list[bool] = []
             vis_batch: list[LiveVisibilityTargets | None] = []
+            tm_vis_batch: list[bool] = []
             teacher_actions: list[dict[str, Any]] = []
 
             for w in ready:
@@ -1024,17 +1603,27 @@ class LiveDAggerTrainer:
                         ego_slot=ego_slot_w if ego_slot_w >= 0 else None,
                     )
                 vis_batch.append(vis_t)
-                teacher_actions.append(
-                    compute_privileged_teacher_action(
+                tm_in_view = False
+                if snap_t is not None and float(self.cfg.teammate_fire_neg_weight) > 1.0:
+                    tm_t = project_visible_enemies(
                         snap_t,
-                        vis_t,
-                        self.action_space,
-                        self.cfg,
                         ego_slot=ego_slot_w if ego_slot_w >= 0 else None,
-                        ego_name=env_w.cfg.ego_name,
-                        step_idx=self._worker_step_counts[w],
+                        teammates=True,
+                        require_spotted=False,
                     )
+                    tm_in_view = bool(tm_t.enemy_los)
+                tm_vis_batch.append(tm_in_view)
+                t_act = compute_privileged_teacher_action(
+                    snap_t,
+                    vis_t,
+                    self.action_space,
+                    self.cfg,
+                    ego_slot=ego_slot_w if ego_slot_w >= 0 else None,
+                    ego_name=env_w.cfg.ego_name,
+                    step_idx=self._worker_step_counts[w],
+                    burst_counter=self._teacher_burst_counters[w],
                 )
+                teacher_actions.append(t_act)
 
             student_actions, cached_np = self._act_batched(
                 ready,
@@ -1044,10 +1633,35 @@ class LiveDAggerTrainer:
 
             exec_actions: list[dict[str, Any]] = []
             use_teacher_flags: list[bool] = []
-            for bi in range(len(ready)):
-                use_t = bool(np.random.random() < beta)
+            seg_len = max(1, int(self.cfg.beta_segment_steps))
+            burst_on = max(0, int(self.cfg.teacher_burst_on_steps))
+            burst_off = max(0, int(self.cfg.teacher_burst_off_steps))
+            burst_cycle = burst_on + burst_off
+            for bi, w in enumerate(ready):
+                if self._beta_steps_left[w] <= 0:
+                    self._beta_use_teacher[w] = bool(np.random.random() < beta)
+                    self._beta_steps_left[w] = seg_len
+                use_t = self._beta_use_teacher[w]
+                self._beta_steps_left[w] -= 1
                 use_teacher_flags.append(use_t)
-                exec_actions.append(teacher_actions[bi] if use_t else student_actions[bi])
+                act_exec = teacher_actions[bi] if use_t else student_actions[bi]
+                exec_actions.append(act_exec)
+
+                # Drive burst phase from shots actually executed (pixel-inferable), not the teacher's unexecuted counter.
+                exec_btns = act_exec.get("buttons")
+                actually_fired = bool(
+                    exec_btns is not None and float(exec_btns[_FIRE_BTN_INDEX]) >= 0.5
+                )
+                cur_bc = int(self._teacher_burst_counters[w])
+                if burst_on > 0 and burst_off > 0:
+                    if actually_fired:
+                        self._teacher_burst_counters[w] = (cur_bc + 1) % burst_cycle
+                    elif cur_bc >= burst_on:
+                        self._teacher_burst_counters[w] = (cur_bc + 1) % burst_cycle
+                    else:
+                        self._teacher_burst_counters[w] = 0
+                else:
+                    self._teacher_burst_counters[w] = (cur_bc + 1) if actually_fired else 0
 
             step_results = self.vec_env.step_active(ready, exec_actions)
             for bi, (w, _next_obs, _reward, terminated, truncated, info) in enumerate(step_results):
@@ -1061,6 +1675,7 @@ class LiveDAggerTrainer:
                     done=done,
                     episode_start=ep_starts[bi],
                     used_teacher=use_teacher_flags[bi],
+                    teammate_vis=tm_vis_batch[bi],
                     backbone_tokens=(
                         cached_np[bi]
                         if (cached_np is not None and self.cache_mode == "backbone_tokens")
@@ -1150,30 +1765,65 @@ class LiveDAggerTrainer:
                 return_aux=True,
             )
 
+    def _forward_windows(
+        self,
+        *,
+        tok_b: torch.Tensor | None,
+        rgb_b: torch.Tensor | None,
+        prev_action_d: dict[str, torch.Tensor],
+        valid_d: torch.Tensor,
+        ac_dtype: torch.dtype | None,
+    ) -> dict[str, torch.Tensor]:
+        """Run `policy.forward_windows` so each target frame sees its exact `context_len` window."""
+        if self.cache_mode == "backbone_tokens":
+            assert tok_b is not None
+            tok_dtype = ac_dtype if ac_dtype is not None else torch.float32
+            vis_d = tok_b.to(device=self.device, dtype=tok_dtype, non_blocking=True)
+        else:
+            assert rgb_b is not None
+            vis_d = rgb_b.to(self.device, non_blocking=True)
+        with torch.autocast(
+            device_type=self.device.type,
+            dtype=ac_dtype,
+            enabled=ac_dtype is not None,
+        ):
+            return self.policy.forward_windows(
+                vis_d,
+                prev_action=prev_action_d,
+                visual_kind=self.cache_mode,
+                window=int(self.cfg.context_len),
+                valid_frames=valid_d,
+                return_aux=True,
+            )
+
     def _extract_chunk_dict(
-        self, buf: DAggerRolloutBuffer, s: int, e: int
+        self, buf: DAggerRolloutBuffer, ctx_s: int, ts: int, e: int
     ) -> dict[str, np.ndarray]:
         out: dict[str, np.ndarray] = {
-            "target_pitch_bin": buf.target_pitch_bin[s:e].copy(),
-            "target_yaw_bin": buf.target_yaw_bin[s:e].copy(),
-            "target_buttons": buf.target_buttons[s:e].copy(),
-            "target_weapon_class": buf.target_weapon_class[s:e].copy(),
-            "prev_valid": buf.prev_valid[s:e].copy(),
-            "prev_pitch_bin": buf.prev_pitch_bin[s:e].copy(),
-            "prev_yaw_bin": buf.prev_yaw_bin[s:e].copy(),
-            "prev_buttons": buf.prev_buttons[s:e].copy(),
-            "prev_weapon_class": buf.prev_weapon_class[s:e].copy(),
-            "aux_valid": buf.aux_valid[s:e].copy(),
-            "aux_heatmap": buf.aux_heatmap[s:e].copy(),
-            "aux_enemy_los": buf.aux_enemy_los[s:e].copy(),
-            "aux_crosshair_enemy": buf.aux_crosshair_enemy[s:e].copy(),
-            "target_dx_norm": buf.target_dx_norm[s:e].copy(),
-            "target_dy_norm": buf.target_dy_norm[s:e].copy(),
+            "ctx_len": np.int64(ts - ctx_s),
+            "target_pitch_bin": buf.target_pitch_bin[ts:e].copy(),
+            "target_yaw_bin": buf.target_yaw_bin[ts:e].copy(),
+            "target_delta_pitch": buf.target_delta_pitch[ts:e].copy(),
+            "target_delta_yaw": buf.target_delta_yaw[ts:e].copy(),
+            "target_buttons": buf.target_buttons[ts:e].copy(),
+            "target_weapon_class": buf.target_weapon_class[ts:e].copy(),
+            "prev_valid": buf.context_slice("prev_valid", ctx_s, e).copy(),
+            "prev_pitch_bin": buf.context_slice("prev_pitch_bin", ctx_s, e).copy(),
+            "prev_yaw_bin": buf.context_slice("prev_yaw_bin", ctx_s, e).copy(),
+            "prev_buttons": buf.context_slice("prev_buttons", ctx_s, e).copy(),
+            "prev_weapon_class": buf.context_slice("prev_weapon_class", ctx_s, e).copy(),
+            "aux_valid": buf.aux_valid[ts:e].copy(),
+            "aux_heatmap": buf.aux_heatmap[ts:e].copy(),
+            "aux_enemy_los": buf.aux_enemy_los[ts:e].copy(),
+            "aux_teammate_vis": buf.aux_teammate_vis[ts:e].copy(),
+            "aux_crosshair_enemy": buf.aux_crosshair_enemy[ts:e].copy(),
+            "target_dx_norm": buf.target_dx_norm[ts:e].copy(),
+            "target_dy_norm": buf.target_dy_norm[ts:e].copy(),
         }
         if self.cache_mode == "backbone_tokens":
-            out["backbone_tokens"] = buf.backbone_tokens[s:e].copy()
+            out["backbone_tokens"] = buf.context_slice("backbone_tokens", ctx_s, e).copy()
         else:
-            out["rgb"] = buf.rgb[s:e].copy()
+            out["rgb"] = buf.context_slice("rgb", ctx_s, e).copy()
         return out
 
     def dagger_update(self) -> dict[str, float]:
@@ -1182,8 +1832,8 @@ class LiveDAggerTrainer:
         for buf in self.buffers:
             if buf.size == 0:
                 continue
-            for s, e in buf.build_chunks(self.cfg.chunk_len):
-                cur_chunks.append(self._extract_chunk_dict(buf, s, e))
+            for ctx_s, ts, e in buf.build_context_chunks(self.cfg.chunk_len, self.cfg.context_len):
+                cur_chunks.append(self._extract_chunk_dict(buf, ctx_s, ts, e))
 
         if not cur_chunks:
             return {}
@@ -1211,9 +1861,10 @@ class LiveDAggerTrainer:
             dtype=torch.float32,
         )
 
-        # Keep trainable heads in train() (so prev_action_dropout is active) while
-        # VisualActionPolicy.train() preserves frozen backbone in eval() when freeze_backbone=True.
+        # Keep trainable heads in train() while preserving frozen backbone submodules in eval().
         self.policy.train()
+        for sub in self._frozen_backbone_submodules:
+            sub.eval()
         rng = np.random.default_rng(self.cfg.seed + self.update_idx)
 
         img_h = self.buffers[0].img_height
@@ -1255,14 +1906,27 @@ class LiveDAggerTrainer:
         rep_ratio = max(0.0, min(0.85, float(self.cfg.replay_mix_ratio)))
         for epoch_idx in range(num_epochs):
             epoch_chunks = list(cur_chunks)
-            if self._replay_enabled and len(self._replay_chunks) > 0 and rep_ratio > 0.0:
-                n_rep = min(
-                    len(self._replay_chunks),
-                    max(1, int(round(len(cur_chunks) * rep_ratio / max(1e-6, 1.0 - rep_ratio)))),
-                )
-                rep_idxs = rng.choice(len(self._replay_chunks), size=n_rep, replace=False)
-                for ri in rep_idxs:
-                    epoch_chunks.append(self._replay_chunks[int(ri)])
+            if self._replay_enabled and rep_ratio > 0.0:
+                if self._disk_replay is not None and len(self._disk_replay) > 0:
+                    n_rep = min(
+                        len(self._disk_replay),
+                        max(1, int(round(len(cur_chunks) * rep_ratio / max(1e-6, 1.0 - rep_ratio)))),
+                    )
+                    epoch_chunks.extend(
+                        self._disk_replay.sample(
+                            n_rep,
+                            rng,
+                            vis_balance_prob=float(self.cfg.replay_vis_balance_prob),
+                        )
+                    )
+                elif len(self._replay_chunks) > 0:
+                    n_rep = min(
+                        len(self._replay_chunks),
+                        max(1, int(round(len(cur_chunks) * rep_ratio / max(1e-6, 1.0 - rep_ratio)))),
+                    )
+                    rep_idxs = rng.choice(len(self._replay_chunks), size=n_rep, replace=False)
+                    for ri in rep_idxs:
+                        epoch_chunks.append(self._replay_chunks[int(ri)])
 
             order = rng.permutation(len(epoch_chunks))
             is_last_epoch = epoch_idx == num_epochs - 1
@@ -1271,62 +1935,79 @@ class LiveDAggerTrainer:
                 mb_indices = order[mb_start : mb_start + self.cfg.minibatch_chunks]
                 mb_chunks = [epoch_chunks[int(i)] for i in mb_indices]
                 max_t = max(int(c["target_pitch_bin"].shape[0]) for c in mb_chunks)
+                burn = max(0, int(self.cfg.context_len) - 1)
+                seq_len = burn + max_t
                 bsz = len(mb_chunks)
 
                 tok_b = (
-                    torch.zeros((bsz, max_t, n_tok, b_dim), dtype=torch.float16)
+                    torch.zeros((bsz, seq_len, n_tok, b_dim), dtype=torch.float16)
                     if self.cache_mode == "backbone_tokens"
                     else None
                 )
                 rgb_b = (
-                    torch.zeros((bsz, max_t, 3, img_h, img_w), dtype=torch.uint8)
+                    torch.zeros((bsz, seq_len, 3, img_h, img_w), dtype=torch.uint8)
                     if self.cache_mode == "rgb"
                     else None
                 )
+                ctx_valid_b = torch.zeros((bsz, seq_len), dtype=torch.bool)
                 valid_b = torch.zeros((bsz, max_t), dtype=torch.bool)
                 tgt_p_b = torch.zeros((bsz, max_t), dtype=torch.long)
                 tgt_y_b = torch.zeros((bsz, max_t), dtype=torch.long)
+                tgt_dp_b = torch.zeros((bsz, max_t), dtype=torch.float32)
+                tgt_dy_b = torch.zeros((bsz, max_t), dtype=torch.float32)
                 tgt_btns_b = torch.zeros((bsz, max_t, n_btn), dtype=torch.float32)
                 tgt_w_b = torch.zeros((bsz, max_t), dtype=torch.long)
 
-                prev_valid_b = torch.zeros((bsz, max_t), dtype=torch.bool)
-                prev_p_b = torch.zeros((bsz, max_t), dtype=torch.long)
-                prev_y_b = torch.zeros((bsz, max_t), dtype=torch.long)
-                prev_btns_b = torch.zeros((bsz, max_t, n_btn), dtype=torch.float32)
-                prev_w_b = torch.zeros((bsz, max_t), dtype=torch.long)
+                prev_valid_b = torch.zeros((bsz, seq_len), dtype=torch.bool)
+                prev_p_b = torch.zeros((bsz, seq_len), dtype=torch.long)
+                prev_y_b = torch.zeros((bsz, seq_len), dtype=torch.long)
+                prev_btns_b = torch.zeros((bsz, seq_len, n_btn), dtype=torch.float32)
+                prev_w_b = torch.zeros((bsz, seq_len), dtype=torch.long)
 
                 aux_valid_b = torch.zeros((bsz, max_t), dtype=torch.bool)
                 aux_hm_b = torch.zeros((bsz, max_t, grid_h, grid_w), dtype=torch.float32)
                 aux_los_b = torch.zeros((bsz, max_t), dtype=torch.float32)
+                aux_tm_b = torch.zeros((bsz, max_t), dtype=torch.float32)
                 aux_ch_b = torch.zeros((bsz, max_t), dtype=torch.float32)
                 dx_norm_b = torch.zeros((bsz, max_t), dtype=torch.float32)
                 dy_norm_b = torch.zeros((bsz, max_t), dtype=torch.float32)
 
                 for bi, ch in enumerate(mb_chunks):
                     ln = int(ch["target_pitch_bin"].shape[0])
+                    c_ctx = int(ch.get("ctx_len", 0))
+                    lo = burn - c_ctx
+                    hi = burn + ln
                     if tok_b is not None:
-                        tok_b[bi, :ln] = torch.from_numpy(ch["backbone_tokens"])
+                        tok_b[bi, lo:hi] = torch.from_numpy(ch["backbone_tokens"])
                     elif rgb_b is not None:
-                        rgb_b[bi, :ln] = torch.from_numpy(ch["rgb"]).permute(0, 3, 1, 2)
+                        rgb_b[bi, lo:hi] = torch.from_numpy(ch["rgb"]).permute(0, 3, 1, 2)
+                    ctx_valid_b[bi, lo:hi] = True
                     valid_b[bi, :ln] = True
                     tgt_p_b[bi, :ln] = torch.from_numpy(ch["target_pitch_bin"])
                     tgt_y_b[bi, :ln] = torch.from_numpy(ch["target_yaw_bin"])
+                    if "target_delta_pitch" in ch:
+                        tgt_dp_b[bi, :ln] = torch.from_numpy(ch["target_delta_pitch"])
+                    if "target_delta_yaw" in ch:
+                        tgt_dy_b[bi, :ln] = torch.from_numpy(ch["target_delta_yaw"])
                     tgt_btns_b[bi, :ln] = torch.from_numpy(ch["target_buttons"])
                     tgt_w_b[bi, :ln] = torch.from_numpy(ch["target_weapon_class"])
 
-                    prev_valid_b[bi, :ln] = torch.from_numpy(ch["prev_valid"])
-                    prev_p_b[bi, :ln] = torch.from_numpy(ch["prev_pitch_bin"])
-                    prev_y_b[bi, :ln] = torch.from_numpy(ch["prev_yaw_bin"])
-                    prev_btns_b[bi, :ln] = torch.from_numpy(ch["prev_buttons"])
-                    prev_w_b[bi, :ln] = torch.from_numpy(ch["prev_weapon_class"])
+                    prev_valid_b[bi, lo:hi] = torch.from_numpy(ch["prev_valid"])
+                    prev_p_b[bi, lo:hi] = torch.from_numpy(ch["prev_pitch_bin"])
+                    prev_y_b[bi, lo:hi] = torch.from_numpy(ch["prev_yaw_bin"])
+                    prev_btns_b[bi, lo:hi] = torch.from_numpy(ch["prev_buttons"])
+                    prev_w_b[bi, lo:hi] = torch.from_numpy(ch["prev_weapon_class"])
 
                     aux_valid_b[bi, :ln] = torch.from_numpy(ch["aux_valid"])
                     aux_hm_b[bi, :ln] = torch.from_numpy(ch["aux_heatmap"])
                     aux_los_b[bi, :ln] = torch.from_numpy(ch["aux_enemy_los"])
+                    if "aux_teammate_vis" in ch:
+                        aux_tm_b[bi, :ln] = torch.from_numpy(ch["aux_teammate_vis"])
                     aux_ch_b[bi, :ln] = torch.from_numpy(ch["aux_crosshair_enemy"])
                     dx_norm_b[bi, :ln] = torch.from_numpy(ch["target_dx_norm"])
                     dy_norm_b[bi, :ln] = torch.from_numpy(ch["target_dy_norm"])
 
+                ctx_valid_d = ctx_valid_b.to(self.device, non_blocking=True)
                 valid_d = valid_b.to(self.device, non_blocking=True)
                 prev_p_d = prev_p_b.to(self.device, non_blocking=True)
                 prev_y_d = prev_y_b.to(self.device, non_blocking=True)
@@ -1342,19 +2023,22 @@ class LiveDAggerTrainer:
 
                 tgt_p_d = tgt_p_b.to(self.device, non_blocking=True)
                 tgt_y_d = tgt_y_b.to(self.device, non_blocking=True)
+                tgt_dp_d = tgt_dp_b.to(self.device, non_blocking=True)
+                tgt_dy_d = tgt_dy_b.to(self.device, non_blocking=True)
                 tgt_btns_d = tgt_btns_b.to(self.device, non_blocking=True)
                 tgt_w_d = tgt_w_b.to(self.device, non_blocking=True)
 
                 aux_valid_d = aux_valid_b.to(self.device, non_blocking=True)
                 aux_hm_d = aux_hm_b.to(self.device, non_blocking=True)
                 aux_los_d = aux_los_b.to(self.device, non_blocking=True)
+                aux_tm_d = aux_tm_b.to(self.device, non_blocking=True)
                 aux_ch_d = aux_ch_b.to(self.device, non_blocking=True)
 
-                outputs = self._forward_policy_from_batch(
+                outputs = self._forward_windows(
                     tok_b=tok_b,
                     rgb_b=rgb_b,
                     prev_action_d=prev_action_d,
-                    valid_d=valid_d,
+                    valid_d=ctx_valid_d,
                     ac_dtype=ac_dtype,
                 )
 
@@ -1370,34 +2054,71 @@ class LiveDAggerTrainer:
                     float(self.cfg.aim_novis_weight),
                 )
                 aim_denom = aim_weights.sum().clamp_min(1.0)
-                pitch_raw = F.cross_entropy(
-                    outputs["pitch_logits"].reshape(-1, pitch_bins),
-                    tgt_p_d.reshape(-1),
-                    reduction="none",
-                ).reshape(bsz, max_t)
-                yaw_raw = F.cross_entropy(
-                    outputs["yaw_logits"].reshape(-1, yaw_bins),
-                    tgt_y_d.reshape(-1),
-                    reduction="none",
-                ).reshape(bsz, max_t)
+                hl_sigma = float(self.cfg.aim_hl_gauss_sigma_bins)
+                if hl_sigma > 0.0:
+                    as_cfg = self.action_space.config
+                    pitch_raw = hl_gauss_aim_cross_entropy(
+                        outputs["pitch_logits"],
+                        tgt_dp_d,
+                        num_bins=pitch_bins,
+                        max_deg=float(as_cfg.max_pitch_deg),
+                        mu=float(as_cfg.mu_pitch),
+                        sigma_bins=hl_sigma,
+                    )
+                    yaw_raw = hl_gauss_aim_cross_entropy(
+                        outputs["yaw_logits"],
+                        tgt_dy_d,
+                        num_bins=yaw_bins,
+                        max_deg=float(as_cfg.max_yaw_deg),
+                        mu=float(as_cfg.mu_yaw),
+                        sigma_bins=hl_sigma,
+                    )
+                else:
+                    pitch_raw = F.cross_entropy(
+                        outputs["pitch_logits"].reshape(-1, pitch_bins),
+                        tgt_p_d.reshape(-1),
+                        reduction="none",
+                    ).reshape(bsz, max_t)
+                    yaw_raw = F.cross_entropy(
+                        outputs["yaw_logits"].reshape(-1, yaw_bins),
+                        tgt_y_d.reshape(-1),
+                        reduction="none",
+                    ).reshape(bsz, max_t)
                 pitch_loss = (pitch_raw * aim_weights).sum() / aim_denom
                 yaw_loss = (yaw_raw * aim_weights).sum() / aim_denom
 
-                # Button loss: supervise fire=0.0 at >= 1.0 full weight on ALL valid frames.
+                # Button loss: supervise fire=0.0 at >= 1.0 full weight on ALL valid frames,
+                # while optionally downweighting non-fire buttons on occluded frames.
                 btn_raw = F.binary_cross_entropy_with_logits(
                     outputs["button_logits"],
                     tgt_btns_d,
                     pos_weight=btn_pos_w,
                     reduction="none",
                 )
-                btn_weights = valid_f * torch.where(
-                    vis_mask,
-                    max(1.0, float(self.cfg.vis_sample_weight)),
+                novis_fire_w = torch.where(
+                    aux_tm_d > 0.5,
+                    max(1.0, float(self.cfg.teammate_fire_neg_weight)),
                     1.0,
                 )
-                btn_denom = btn_weights.sum().clamp_min(1.0)
-                btn_loss = (btn_raw.mean(dim=-1) * btn_weights).sum() / btn_denom
-                fire_loss = (btn_raw[..., _FIRE_BTN_INDEX] * btn_weights).sum() / btn_denom
+                fire_weights = valid_f * torch.where(
+                    vis_mask,
+                    max(1.0, float(self.cfg.vis_sample_weight)),
+                    novis_fire_w,
+                )
+                fire_denom = fire_weights.sum().clamp_min(1.0)
+                novis_move_w = max(0.0, float(self.cfg.btn_novis_move_weight))
+                if abs(novis_move_w - 1.0) > 1e-6:
+                    non_fire_w = valid_f * torch.where(
+                        vis_mask,
+                        max(1.0, float(self.cfg.vis_sample_weight)),
+                        novis_move_w,
+                    )
+                    per_btn_w = non_fire_w.unsqueeze(-1).expand_as(btn_raw).clone()
+                    per_btn_w[..., _FIRE_BTN_INDEX] = fire_weights
+                    btn_loss = (btn_raw * per_btn_w).sum() / per_btn_w.sum().clamp_min(1.0)
+                else:
+                    btn_loss = (btn_raw.mean(dim=-1) * fire_weights).sum() / fire_denom
+                fire_loss = (btn_raw[..., _FIRE_BTN_INDEX] * fire_weights).sum() / fire_denom
 
                 weapon_raw = F.cross_entropy(
                     outputs["weapon_logits"].reshape(-1, self.action_space.config.num_weapon_classes),
@@ -1522,7 +2243,15 @@ class LiveDAggerTrainer:
             novis_p = float(self.cfg.replay_novis_keep_prob)
             for ch in cur_chunks:
                 has_vis = bool((ch["aux_enemy_los"] > 0.5).any())
-                if has_vis or (novis_p > 0.0 and float(rng.random()) < novis_p):
+                has_tm = bool(
+                    float(self.cfg.teammate_fire_neg_weight) > 1.0
+                    and "aux_teammate_vis" in ch
+                    and (ch["aux_teammate_vis"] > 0.5).any()
+                )
+                if self._disk_replay is not None:
+                    # Persist every labeled chunk for true dataset aggregation (balancing happens at sample time).
+                    self._disk_replay.add(ch, has_vis=(has_vis or has_tm), update_idx=self.update_idx)
+                elif has_vis or has_tm or (novis_p > 0.0 and float(rng.random()) < novis_p):
                     self._replay_chunks.append(ch)
 
         self.scheduler.step()
@@ -1610,6 +2339,7 @@ class LiveDAggerTrainer:
         try:
             self.vec_env._drain_pending_resets(wait=True)
             episodes: list[dict[str, Any]] = []
+            dropped_episodes = 0
             assigned: dict[int, CombatScenario] = {}
             q_idx = 0
 
@@ -1687,23 +2417,27 @@ class LiveDAggerTrainer:
                         sc_done = assigned.pop(w)
                         del obs_map[w]
                         self._reset_stream_context(w)
-                        episodes.append(
-                            {
-                                "scenario": sc_done.name,
-                                "kind": sc_done.kind,
-                                "ego_team": sc_done.ego_team,
-                                "steps": int(info.get("episode_step", 0)),
-                                "reward": float(info.get("episode_reward", 0.0)),
-                                "damage": float(info.get("episode_damage", 0.0)),
-                                "damage_taken": float(info.get("episode_damage_taken", 0.0)),
-                                "kills": int(info.get("episode_kills", 0)),
-                                "deaths": int(info.get("episode_deaths", 0)),
-                                "won": info.get("ego_won_round"),
-                                "win_score": episode_win_score(
-                                    info.get("ego_won_round"), int(info.get("episode_deaths", 0))
-                                ),
-                            }
-                        )
+                        if info.get("client_dropped") or info.get("client_disconnected"):
+                            queue.append(sc_done)
+                            dropped_episodes += 1
+                        else:
+                            episodes.append(
+                                {
+                                    "scenario": sc_done.name,
+                                    "kind": sc_done.kind,
+                                    "ego_team": sc_done.ego_team,
+                                    "steps": int(info.get("episode_step", 0)),
+                                    "reward": float(info.get("episode_reward", 0.0)),
+                                    "damage": float(info.get("episode_damage", 0.0)),
+                                    "damage_taken": float(info.get("episode_damage_taken", 0.0)),
+                                    "kills": int(info.get("episode_kills", 0)),
+                                    "deaths": int(info.get("episode_deaths", 0)),
+                                    "won": info.get("ego_won_round"),
+                                    "win_score": episode_win_score(
+                                        info.get("ego_won_round"), int(info.get("episode_deaths", 0))
+                                    ),
+                                }
+                            )
                         if q_idx < len(queue):
                             next_sc = queue[q_idx]
                             q_idx += 1
@@ -1725,6 +2459,7 @@ class LiveDAggerTrainer:
             return {
                 "host_timescale": ts,
                 "num_episodes": len(episodes),
+                "dropped_episodes": dropped_episodes,
                 "total_steps": total_steps,
                 "elapsed_sec": elapsed,
                 "aggregate_wall_hz": total_steps / elapsed,
@@ -1904,8 +2639,12 @@ class LiveDAggerTrainer:
             )
 
             if eval_stats:
+                fv = float(eval_stats.get("eval_fire_p_vis", float("nan")))
+                fn = float(eval_stats.get("eval_fire_p_novis", float("nan")))
+                hm_err = float(eval_stats.get("eval_hm_loc_err_patches", float("nan")))
+                win1v1 = float(eval_stats.get("eval_duel_1v1_win_rate", float("nan")))
                 logger.info(
-                    "[EVAL u=%d] eps=%d dmg=%.1f k=%.2f d=%.2f win=%.2f rew=%.3f steps=%.1f",
+                    "[EVAL u=%d] eps=%d dmg=%.1f k=%.2f d=%.2f win=%.2f win1v1=%.2f fv=%.3f fn=%.4f hm_err=%.2f rew=%.3f steps=%.1f",
                     self.update_idx,
                     int(ev["num_episodes"]),
                     eval_stats["eval_damage_per_ep"],
@@ -1914,21 +2653,35 @@ class LiveDAggerTrainer:
                     0.0
                     if math.isnan(eval_stats["eval_win_rate"])
                     else eval_stats["eval_win_rate"],
+                    0.0 if math.isnan(win1v1) else win1v1,
+                    0.0 if math.isnan(fv) else fv,
+                    0.0 if math.isnan(fn) else fn,
+                    0.0 if math.isnan(hm_err) else hm_err,
                     eval_stats["eval_mean_reward"],
                     eval_stats["eval_mean_steps"],
                 )
+                fire_thr = getattr(self.cfg, "eval_fire_threshold", None)
+                if fire_thr is not None and not math.isnan(fv) and fv < float(fire_thr):
+                    logger.warning(
+                        "[EVAL u=%d] eval_fire_p_vis (%.3f) < eval_fire_threshold (%.3f): threshold may suppress firing!",
+                        self.update_idx,
+                        fv,
+                        float(fire_thr),
+                    )
 
-            if self.cfg.eval_every_updates > 0 and self.env.cfg.use_combat_scenarios:
+            if (
+                self.cfg.select_best_by_in_run_eval
+                and self.cfg.eval_every_updates > 0
+                and self.env.cfg.use_combat_scenarios
+            ):
                 if eval_stats:
                     score = float(eval_stats["eval_mean_reward"])
                     if score > self.best_metric:
                         self.best_metric = score
                         self.save_checkpoint("best")
-            else:
-                score = -float(upd_stats.get("total_loss", float("inf")))
-                if score > self.best_metric:
-                    self.best_metric = score
-                    self.save_checkpoint("best")
+            elif self.update_idx % max(1, self.cfg.save_every_updates) == 0:
+                # Never pick best.pt as max over noisy 64-ep in-run evals; track latest (eval_ab selects winners).
+                self.save_checkpoint("best")
 
             if self.update_idx % max(1, self.cfg.save_every_updates) == 0:
                 self.save_checkpoint("latest")
@@ -1936,4 +2689,6 @@ class LiveDAggerTrainer:
                 self._prune_checkpoints()
 
         self.save_checkpoint("latest")
+        if not self.cfg.select_best_by_in_run_eval:
+            self.save_checkpoint("best")
         return history

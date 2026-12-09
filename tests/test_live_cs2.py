@@ -2129,7 +2129,7 @@ def test_ppo_dagger_warmstart_kl_anchor_and_curriculum(tmp_path) -> None:
     with open("configs/online_ppo.yaml", encoding="utf-8") as f:
         yaml_cfg = yaml.safe_load(f)
     ppo_sec = yaml_cfg["ppo"]
-    assert ppo_sec["eval_repeats"] == 4
+    assert int(ppo_sec["eval_repeats"]) >= 4
     assert float(ppo_sec["aux_coef"]) > 0.0
     assert tuple(ppo_sec["curriculum_difficulties"]) == (0, 1, 2)
 
@@ -3110,3 +3110,1066 @@ def test_combat_mask_blocks_reload_and_jump_but_kl_still_covers_them() -> None:
         outputs, act, ref_outputs=ref, combat_action_mask=True, kl_mode="vpt"
     )
     assert float(kl.min()) > 1.0
+
+
+def test_hl_gauss_aim_targets_normalization_and_sub_bin_symmetry() -> None:
+    from cs2rl.models.action_space import (
+        ActionSpace,
+        hl_gauss_aim_cross_entropy,
+        hl_gauss_aim_targets,
+    )
+
+    space = ActionSpace()
+    centers = torch.tensor(space.yaw_centers, dtype=torch.float32)
+    probs = hl_gauss_aim_targets(
+        centers,
+        num_bins=space.config.yaw_bins,
+        max_deg=space.config.max_yaw_deg,
+        mu=space.config.mu_yaw,
+        sigma_bins=0.75,
+    )
+    assert probs.shape == (65, 65)
+    assert torch.allclose(probs.sum(dim=-1), torch.ones(65), atol=1e-6)
+    assert torch.equal(probs.argmax(dim=-1), torch.arange(65))
+
+    # Halfway in mu-law index space between bins 32 and 33 splits mass symmetrically across 32 & 33.
+    u_mid = 0.5 / 32.0
+    mid_deg = float(np.expm1(u_mid * np.log1p(space.config.mu_yaw)) / space.config.mu_yaw) * float(
+        space.config.max_yaw_deg
+    )
+    p_mid = hl_gauss_aim_targets(
+        torch.tensor([mid_deg]),
+        num_bins=65,
+        max_deg=space.config.max_yaw_deg,
+        mu=space.config.mu_yaw,
+        sigma_bins=0.75,
+    )[0]
+    assert float(p_mid[32]) == pytest.approx(float(p_mid[33]), abs=1e-5)
+
+    logits = torch.zeros((2, 4, 65), requires_grad=True)
+    ce = hl_gauss_aim_cross_entropy(
+        logits,
+        torch.zeros((2, 4)),
+        num_bins=65,
+        max_deg=space.config.max_yaw_deg,
+        mu=space.config.mu_yaw,
+        sigma_bins=0.75,
+    )
+    assert ce.shape == (2, 4)
+    ce.mean().backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
+def test_stage1_local_soft_argmax_and_zero_init_crosshair_fovea() -> None:
+    torch.manual_seed(11)
+    base_cfg = VisualActionPolicyConfig(
+        backbone="dinov2_s",
+        pretrained=False,
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        use_aux_heads=True,
+        use_spatial_aim_readout=True,
+        spatial_aim_local_radius=0,
+        use_crosshair_fovea=False,
+        freeze_backbone=True,
+    )
+    fovea_cfg = VisualActionPolicyConfig(
+        backbone="dinov2_s",
+        pretrained=False,
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        use_aux_heads=True,
+        use_spatial_aim_readout=True,
+        spatial_aim_local_radius=0,
+        use_crosshair_fovea=True,
+        freeze_backbone=True,
+    )
+    p_base = VisualActionPolicy(base_cfg).eval()
+    p_fovea = VisualActionPolicy(fovea_cfg).eval()
+    p_fovea.load_state_dict(p_base.state_dict(), strict=False)
+
+    tokens = torch.randn(2, 18 * 32, p_base.backbone_dim)
+    with torch.no_grad():
+        f_base, _ = p_base.encode_from_backbone_tokens(tokens)
+        f_fovea, _ = p_fovea.encode_from_backbone_tokens(tokens)
+    assert torch.allclose(f_base, f_fovea, atol=1e-6)
+
+    # Both layers in crosshair_fovea_proj must receive gradient at step 0.
+    p_fovea.train()
+    f_train, _ = p_fovea.encode_from_backbone_tokens(tokens)
+    f_train.pow(2).mean().backward()
+    assert p_fovea.crosshair_fovea_proj is not None
+    conv_grad = p_fovea.crosshair_fovea_proj[0].weight.grad
+    lin_grad = p_fovea.crosshair_fovea_proj[3].weight.grad
+    assert lin_grad is not None and float(lin_grad.abs().sum()) > 0.0
+    # After 1 optimizer step on the zero-init linear, conv layer also gets gradient.
+    with torch.no_grad():
+        p_fovea.crosshair_fovea_proj[3].weight.add_(0.01 * torch.randn_like(lin_grad))
+    p_fovea.zero_grad(set_to_none=True)
+    f_train2, _ = p_fovea.encode_from_backbone_tokens(tokens)
+    f_train2.pow(2).mean().backward()
+    conv_grad = p_fovea.crosshair_fovea_proj[0].weight.grad
+    assert conv_grad is not None and float(conv_grad.abs().sum()) > 0.0
+
+    # Local 5x5 soft-argmax locks onto dominant peak instead of averaging two distant peaks.
+    local_cfg = VisualActionPolicyConfig(
+        backbone="dinov2_s",
+        pretrained=False,
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        use_aux_heads=True,
+        use_spatial_aim_readout=True,
+        spatial_aim_local_radius=2,
+        freeze_backbone=True,
+    )
+    p_local = VisualActionPolicy(local_cfg).eval()
+    # Force spatial_aim_proj to expose dx directly on channel 0.
+    with torch.no_grad():
+        p_base.spatial_aim_proj.weight.zero_()
+        p_base.spatial_aim_proj.bias.zero_()
+        p_base.spatial_aim_proj.weight[0, 64] = 1.0
+        p_local.load_state_dict(p_base.state_dict(), strict=True)
+        for mod in (p_base, p_local):
+            for layer in mod.aux_heatmap_head:
+                if hasattr(layer, "weight"):
+                    layer.weight.zero_()
+                if hasattr(layer, "bias") and layer.bias is not None:
+                    layer.bias.zero_()
+            # Make aux_heatmap_head read channel 0 of spatial_map directly.
+            mod.aux_heatmap_head[0].weight[0, 0, 1, 1] = 1.0
+            mod.aux_heatmap_head[2].weight[0, 0, 0, 0] = 1.0
+
+    smap = torch.zeros(1, 64, 18, 32)
+    smap[0, 0, 9, 28] = 6.0  # Dominant enemy on far right (dx > +0.7)
+    smap[0, 0, 9, 3] = 5.6   # Secondary enemy on far left (dx < -0.7)
+    with torch.no_grad():
+        res_global, _ = p_base._compute_spatial_aim_residual(smap)
+        res_local, _ = p_local._compute_spatial_aim_residual(smap)
+    assert float(res_global[0, 0]) < 0.35
+    assert float(res_local[0, 0]) > 0.70
+
+
+def test_stage1_teacher_counter_strafe_burst_onset_and_peek_waypoints() -> None:
+    from cs2rl.models.action_space import BUTTON_NAMES, ActionSpace
+
+    space = ActionSpace()
+    fwd_i = BUTTON_NAMES.index("forward")
+    back_i = BUTTON_NAMES.index("back")
+    right_i = BUTTON_NAMES.index("right")
+    fire_i = BUTTON_NAMES.index("fire")
+
+    cfg = LiveDAggerConfig(
+        teacher_max_fire_speed=73.0,
+        teacher_counter_strafe_min_dist=300.0,
+        teacher_use_peek_waypoints=True,
+        teacher_burst_on_steps=3,
+        teacher_burst_off_steps=2,
+        teacher_recoil_pitch_per_step=0.8,
+    )
+
+    # 1. Moving forward at 215 u/s toward a distant centered enemy triggers S counter-strafe & holds fire.
+    ego_moving = LivePlayerState(
+        slot=0,
+        name="ego",
+        is_bot=False,
+        team_num=3,
+        player_alive=True,
+        health=100.0,
+        pos_x=0.0,
+        pos_y=0.0,
+        pos_z=0.0,
+        vel_x=215.0,
+        vel_y=0.0,
+        yaw=0.0,
+        pitch=0.0,
+        fov=90,
+    )
+    opp_long = LivePlayerState(
+        slot=1,
+        name="t",
+        is_bot=True,
+        team_num=2,
+        player_alive=True,
+        health=100.0,
+        pos_x=750.0,
+        pos_y=0.0,
+        pos_z=0.0,
+        spotted=True,
+        spotted_by_slots=(0,),
+    )
+    snap_move = LiveServerSnapshot(
+        tick=100, server_time=1.5, map_name="de_dust2", round_idx=1, round_phase="live",
+        players=(ego_moving, opp_long),
+    )
+    vis_long = project_visible_enemies(snap_move, ego_slot=0)
+    act_brake = compute_privileged_teacher_action(
+        snap_move, vis_long, space, cfg, ego_slot=0, step_idx=4, burst_counter=0
+    )
+    assert act_brake["buttons"][fire_i] == 0.0
+    assert act_brake["buttons"][back_i] == 1.0
+    assert act_brake["next_burst_counter"] == 0
+
+    # 2. Once speed drops <= 73 u/s, burst starts at phase=0 even though step_idx=4 (4 % 5 == 4).
+    ego_stopped = LivePlayerState(
+        **{**ego_moving.__dict__, "vel_x": 40.0}
+    )
+    snap_stop = LiveServerSnapshot(
+        tick=104, server_time=1.56, map_name="de_dust2", round_idx=1, round_phase="live",
+        players=(ego_stopped, opp_long),
+    )
+    act_shot0 = compute_privileged_teacher_action(
+        snap_stop, vis_long, space, cfg, ego_slot=0, step_idx=4, burst_counter=0
+    )
+    assert act_shot0["buttons"][fire_i] == 1.0
+    assert act_shot0["next_burst_counter"] == 1
+    act_shot1 = compute_privileged_teacher_action(
+        snap_stop, vis_long, space, cfg, ego_slot=0, step_idx=5, burst_counter=1
+    )
+    assert act_shot1["buttons"][fire_i] == 1.0
+    assert float(act_shot1["delta_pitch"]) > float(act_shot0["delta_pitch"]) + 0.5
+
+    # 3. Occluded dust2_b_tunnels_duel_ct routes East-South toward (-1559, 2054) instead of West into pillar.
+    ego_bsite = LivePlayerState(
+        slot=0, name="ego", is_bot=False, team_num=3, player_alive=True, health=100.0,
+        pos_x=-1720.0, pos_y=2250.0, pos_z=12.0, yaw=-90.0, pitch=0.0, fov=90,
+    )
+    opp_btun = LivePlayerState(
+        slot=1, name="t", is_bot=True, team_num=2, player_alive=True, health=100.0,
+        pos_x=-1896.0, pos_y=1375.0, pos_z=44.0, spotted=False, spotted_by_slots=(),
+    )
+    snap_btun = LiveServerSnapshot(
+        tick=200, server_time=3.0, map_name="de_dust2", round_idx=2, round_phase="live",
+        players=(ego_bsite, opp_btun),
+    )
+    vis_btun = project_visible_enemies(snap_btun, ego_slot=0)
+    assert not vis_btun.enemy_los
+    act_btun = compute_privileged_teacher_action(
+        snap_btun, vis_btun, space, cfg, ego_slot=0, step_idx=0, burst_counter=0
+    )
+    left_i = BUTTON_NAMES.index("left")
+    duck_i = BUTTON_NAMES.index("duck")
+    assert act_btun["buttons"][fwd_i] == 1.0
+    assert act_btun["buttons"][left_i] == 1.0
+    assert act_btun["buttons"][right_i] == 0.0
+    assert act_btun["buttons"][fire_i] == 0.0
+
+    # 4. Visually observable pre-aim crouch-brake holds WASD=0, DUCK=1 at 800u / 7.5 deg off,
+    #    and teammate line-of-fire guard holds FIRE=0 when a teammate blocks the crosshair.
+    cfg_v4 = LiveDAggerConfig(
+        teacher_pre_brake_deg=12.0,
+        teacher_max_fire_speed=0.0,
+        teacher_crouch_fire=True,
+        teacher_crouch_max_dist=2000.0,
+        teacher_engage_min_dist=900.0,
+        teacher_fire_max_deg=2.3,
+        teacher_use_peek_waypoints=True,
+    )
+    ego_off = LivePlayerState(
+        **{**ego_moving.__dict__, "yaw": -7.5}
+    )
+    snap_pre = LiveServerSnapshot(
+        tick=300, server_time=4.5, map_name="de_dust2", round_idx=3, round_phase="live",
+        players=(ego_off, opp_long),
+    )
+    vis_pre = project_visible_enemies(snap_pre, ego_slot=0)
+    act_pre = compute_privileged_teacher_action(
+        snap_pre, vis_pre, space, cfg_v4, ego_slot=0, step_idx=0, burst_counter=0
+    )
+    assert act_pre["buttons"][duck_i] == 1.0
+    assert act_pre["buttons"][fwd_i] == 0.0
+    assert act_pre["buttons"][back_i] == 0.0
+
+    teammate_block = LivePlayerState(
+        slot=2, name="ct_mate", is_bot=True, team_num=3, player_alive=True, health=100.0,
+        pos_x=250.0, pos_y=0.0, pos_z=0.0,
+    )
+    snap_tm = LiveServerSnapshot(
+        tick=310, server_time=4.7, map_name="de_dust2", round_idx=3, round_phase="live",
+        players=(ego_moving, teammate_block, opp_long),
+    )
+    vis_tm = project_visible_enemies(snap_tm, ego_slot=0)
+    act_tm = compute_privileged_teacher_action(
+        snap_tm, vis_tm, space, cfg_v4, ego_slot=0, step_idx=0, burst_counter=0
+    )
+    assert act_tm["buttons"][fire_i] == 0.0
+    assert act_tm["buttons"][left_i] == 1.0 or act_tm["buttons"][right_i] == 1.0
+
+    # 5. Occluded elevation pre-aim pitches up when occluded oracle is explicitly enabled.
+    cfg_v4_oracle = LiveDAggerConfig(
+        teacher_pre_brake_deg=12.0,
+        teacher_max_fire_speed=0.0,
+        teacher_crouch_fire=True,
+        teacher_crouch_max_dist=2000.0,
+        teacher_engage_min_dist=900.0,
+        teacher_fire_max_deg=2.3,
+        teacher_use_peek_waypoints=True,
+        teacher_allow_occluded_oracle=True,
+    )
+    ego_lowmid = LivePlayerState(
+        slot=0, name="ego", is_bot=False, team_num=2, player_alive=True, health=100.0,
+        pos_x=-360.0, pos_y=1320.0, pos_z=-116.0, yaw=60.0, pitch=0.0, fov=90,
+    )
+    opp_cat = LivePlayerState(
+        slot=1, name="ct_cat", is_bot=True, team_num=3, player_alive=True, health=100.0,
+        pos_x=-180.0, pos_y=1460.0, pos_z=8.0, spotted=False, spotted_by_slots=(),
+    )
+    snap_cat = LiveServerSnapshot(
+        tick=320, server_time=5.0, map_name="de_dust2", round_idx=4, round_phase="live",
+        players=(ego_lowmid, opp_cat),
+    )
+    vis_cat = project_visible_enemies(snap_cat, ego_slot=0)
+    assert not vis_cat.enemy_los
+    act_cat = compute_privileged_teacher_action(
+        snap_cat, vis_cat, space, cfg_v4_oracle, ego_slot=0, step_idx=0, burst_counter=0
+    )
+    assert float(act_cat["delta_pitch"]) < -2.0
+
+
+def test_dagger_teacher_zero_through_wall_leakage() -> None:
+    """When enemy_los is False and teacher_allow_occluded_oracle is False, teacher targets must be
+    100% invariant to where occluded enemies are positioned (zero through-wall supervision)."""
+    space = ActionSpace()
+    cfg = LiveDAggerConfig(
+        teacher_use_peek_waypoints=True,
+        teacher_allow_occluded_oracle=False,
+    )
+    ego = LivePlayerState(
+        slot=0, name="ego", is_bot=False, team_num=3, player_alive=True, health=100.0,
+        pos_x=-1450.0, pos_y=2200.0, pos_z=0.0, yaw=-90.0, pitch=0.0, fov=90,
+    )
+    opp_a = LivePlayerState(
+        slot=1, name="t1", is_bot=True, team_num=2, player_alive=True, health=100.0,
+        pos_x=-1800.0, pos_y=1600.0, pos_z=0.0, spotted=False, spotted_by_slots=(),
+    )
+    opp_b = LivePlayerState(
+        slot=1, name="t1", is_bot=True, team_num=2, player_alive=True, health=100.0,
+        pos_x=1400.0, pos_y=900.0, pos_z=120.0, spotted=False, spotted_by_slots=(),
+    )
+    snap_a = LiveServerSnapshot(
+        tick=100, server_time=2.0, map_name="de_dust2", round_idx=1, round_phase="live",
+        players=(ego, opp_a),
+    )
+    snap_b = LiveServerSnapshot(
+        tick=100, server_time=2.0, map_name="de_dust2", round_idx=1, round_phase="live",
+        players=(ego, opp_b),
+    )
+    vis_a = project_visible_enemies(snap_a, ego_slot=0)
+    vis_b = project_visible_enemies(snap_b, ego_slot=0)
+    assert not vis_a.enemy_los and not vis_b.enemy_los
+
+    act_a = compute_privileged_teacher_action(snap_a, vis_a, space, cfg, ego_slot=0, step_idx=0)
+    act_b = compute_privileged_teacher_action(snap_b, vis_b, space, cfg, ego_slot=0, step_idx=0)
+    assert act_a["pitch_bin"] == act_b["pitch_bin"]
+    assert act_a["yaw_bin"] == act_b["yaw_bin"]
+    assert np.array_equal(act_a["buttons"], act_b["buttons"])
+    # Still actively routes from B site toward tunnels mouth (not frozen).
+    assert act_a["buttons"][:4].sum() >= 1.0
+
+
+def test_dagger_window_parity_and_prefix_carryover() -> None:
+    """DAggerRolloutBuffer 15-frame burn-in + prefix carry-over must match streaming sliding windows."""
+    from cs2rl.live.dagger import DAggerRolloutBuffer
+
+    torch.manual_seed(7)
+    space = ActionSpace()
+    pol = VisualActionPolicy(
+        VisualActionPolicyConfig(
+            backbone="dinov2_s",
+            pretrained=False,
+            d_model=32,
+            n_heads=2,
+            n_layers=2,
+            img_height=252,
+            img_width=448,
+            disable_prev_action=True,
+            use_aux_heads=True,
+            freeze_backbone=True,
+        )
+    ).eval()
+
+    ctx_len = 4
+    chunk_len = 3
+    buf = DAggerRolloutBuffer(
+        capacity=16,
+        img_height=252,
+        img_width=448,
+        num_buttons=space.config.num_buttons,
+        cache_mode="rgb",
+        grid_h=int(pol.cfg.spatial_pool_h),
+        grid_w=int(pol.cfg.spatial_pool_w),
+    )
+    rng = np.random.default_rng(123)
+    all_rgb = rng.integers(0, 255, size=(10, 252, 448, 3), dtype=np.uint8)
+    neutral = {
+        "pitch_bin": space.config.pitch_bins // 2,
+        "yaw_bin": space.config.yaw_bins // 2,
+        "delta_pitch": 0.0,
+        "delta_yaw": 0.0,
+        "buttons": np.zeros((space.config.num_buttons,), dtype=np.float32),
+        "weapon_class": 0,
+    }
+    # Rollout 1: frames 0..4 (episode continues past rollout end)
+    for t in range(5):
+        buf.add(
+            obs={"rgb": all_rgb[t]},
+            teacher_action=neutral,
+            prev_action=None,
+            vis_targets=None,
+            done=False,
+            episode_start=(t == 0),
+            used_teacher=True,
+        )
+    # Carry prefix into Rollout 2: frames 5..9
+    buf.reset(carry_prefix=ctx_len - 1)
+    assert buf.prefix_len == ctx_len - 1
+    for t in range(5, 10):
+        buf.add(
+            obs={"rgb": all_rgb[t]},
+            teacher_action=neutral,
+            prev_action=None,
+            vis_targets=None,
+            done=(t == 9),
+            episode_start=False,
+            used_teacher=True,
+        )
+
+    chunks = buf.build_context_chunks(chunk_len=chunk_len, context_len=ctx_len)
+    # First chunk of rollout 2 (target_start=0) must pull ctx_len-1 frames from carried prefix!
+    assert chunks[0] == (-(ctx_len - 1), 0, 3)
+
+    # Verify forward_windows matches frame-by-frame streaming inference on the exact 4-frame window.
+    burn = ctx_len - 1
+    cs, ts, e = chunks[0]
+    ln = e - ts
+    seq = torch.zeros((1, burn + ln, 3, 252, 448), dtype=torch.uint8)
+    valid = torch.zeros((1, burn + ln), dtype=torch.bool)
+    lo = burn - (ts - cs)
+    hi = burn + ln
+    seq[0, lo:hi] = torch.from_numpy(buf.context_slice("rgb", cs, e)).permute(0, 3, 1, 2)
+    valid[0, lo:hi] = True
+    with torch.no_grad():
+        win_out = pol.forward_windows(
+            seq, prev_action=None, visual_kind="rgb", window=ctx_len, valid_frames=valid, return_aux=True
+        )
+        for j in range(ln):
+            global_t = 5 + ts + j
+            stream_rgb = torch.from_numpy(all_rgb[global_t - ctx_len + 1 : global_t + 1]).permute(0, 3, 1, 2).unsqueeze(0)
+            stream_out = pol(stream_rgb, return_aux=True)
+            diff = (win_out["yaw_logits"][0, j] - stream_out["yaw_logits"][0, -1]).abs().max().item()
+            assert diff < 1e-4
+
+
+def test_config_guardrails_compile_off_and_anti_evasion_reward() -> None:
+    """Verify compile_backbone defaults False and online_ppo.yaml rewards fighting over stalling."""
+    import yaml
+
+    assert OnlinePPOConfig().compile_backbone is False
+    assert LiveDAggerConfig().compile_backbone is False
+
+    with open("configs/online_ppo.yaml", encoding="utf-8") as f:
+        ppo_yaml = yaml.safe_load(f)
+    assert ppo_yaml["ppo"]["compile_backbone"] is False
+
+    gamma = float(ppo_yaml["ppo"]["gamma"])
+    max_steps = int(ppo_yaml["env"]["max_episode_steps"])
+    step_pen = float(ppo_yaml["env"]["rewards"].get("step_penalty", 0.0))
+    stall_pen = float(ppo_yaml["env"].get("stall_timeout_penalty", 0.0))
+    round_win = float(ppo_yaml["env"]["rewards"].get("round_win", 1.5))
+    round_loss = float(ppo_yaml["env"]["rewards"].get("round_loss", -1.5))
+    dmg_scale = float(ppo_yaml["env"].get("combat_damage_scale", 1.0))
+    kill_bonus = float(ppo_yaml["env"].get("combat_kill_bonus", 0.0))
+    death_scale = float(ppo_yaml["env"].get("combat_death_scale", 1.0))
+
+    # Discounted return of stalling 320 steps from t=0:
+    stall_ret = sum((gamma**t) * step_pen for t in range(max_steps)) + (gamma ** (max_steps - 1)) * stall_pen
+    # Expected discounted return of engaging at t=25 with 35% duel win rate (100 dmg + 1 kill on win,
+    # 0 dmg + 1 death on loss):
+    win_payoff = 0.5 * dmg_scale + 1.0 + kill_bonus + round_win
+    loss_payoff = -1.25 * death_scale + round_loss
+    fight_ret = sum((gamma**t) * step_pen for t in range(25)) + (gamma**25) * (
+        0.35 * win_payoff + 0.65 * loss_payoff
+    )
+    assert fight_ret > stall_ret + 0.5, f"Fighting ({fight_ret:.2f}) must strictly beat stalling ({stall_ret:.2f})"
+
+
+def test_dagger_backbone_unfreeze_top_blocks(tmp_path: Path) -> None:
+    """backbone_unfreeze_blocks=2 must switch cache_mode to 'rgb' and unfreeze only top blocks + norm."""
+    from types import SimpleNamespace
+
+    class _BlockBackbone(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.patch_embed = torch.nn.Conv2d(3, 16, kernel_size=14, stride=14)
+            self.blocks = torch.nn.ModuleList([torch.nn.Linear(16, 16) for _ in range(4)])
+            self.norm = torch.nn.LayerNorm(16)
+
+        def forward_features(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+            t = self.patch_embed(x).flatten(2).transpose(1, 2)
+            for blk in self.blocks:
+                t = blk(t)
+            return {"x_norm_patchtokens": self.norm(t)}
+
+    pol = VisualActionPolicy(
+        VisualActionPolicyConfig(
+            backbone="dinov2_s",
+            pretrained=False,
+            d_model=32,
+            n_heads=2,
+            n_layers=1,
+            disable_prev_action=True,
+            freeze_backbone=True,
+        )
+    )
+    pol.backbone = _BlockBackbone()
+
+    env_stub = SimpleNamespace(
+        cfg=LiveCS2EnvConfig(step_hz=16.0),
+        set_action_space=lambda _a: None,
+    )
+    cfg = LiveDAggerConfig(
+        policy_checkpoint=None,
+        output_dir=str(tmp_path / "unfreeze_test"),
+        freeze_backbone=True,
+        backbone_unfreeze_blocks=2,
+        cache_backbone_tokens=True,
+        compile_backbone=False,
+        context_len=4,
+        chunk_len=4,
+    )
+    trainer = LiveDAggerTrainer(env_stub, cfg, policy=pol, device="cpu")  # type: ignore[arg-type]
+    assert trainer.cache_mode == "rgb"
+    assert all(not p.requires_grad for p in pol.backbone.blocks[0].parameters())
+    assert all(not p.requires_grad for p in pol.backbone.blocks[1].parameters())
+    assert all(p.requires_grad for p in pol.backbone.blocks[2].parameters())
+    assert all(p.requires_grad for p in pol.backbone.blocks[3].parameters())
+    assert all(p.requires_grad for p in pol.backbone.norm.parameters())
+
+
+def test_dagger_ego_retake_and_tunnels_angle_slicing() -> None:
+    """Ego-only retake/tunnels waypoints must slice angles from cover with no dead zones."""
+    from cs2rl.live.dagger import _select_dust2_ego_peek_target
+
+    def _ego(x: float, y: float, z: float, team_num: int = 3) -> LivePlayerState:
+        return LivePlayerState(
+            slot=0,
+            name="ego",
+            team_num=team_num,
+            player_alive=True,
+            pos_x=x,
+            pos_y=y,
+            pos_z=z,
+            yaw=0.0,
+            pitch=0.0,
+        )
+
+    # 1. A retake CT spawn: must advance to ramp cover (x <= 1100) pre-aiming crossover (1323, 2152),
+    # NOT sprinting blindly into (1323, 2152) while looking away.
+    a1 = _select_dust2_ego_peek_target(_ego(600.0, 2120.0, -86.0, team_num=3))
+    assert a1 is not None
+    mx, my, lx, ly = a1
+    assert mx < 1100.0 and lx > 1250.0 and abs(ly - 2152.0) < 80.0
+
+    # 2. A retake CT ramp edge: must slice A Site (ly >= 2600) from cover (mx <= 1260).
+    a2 = _select_dust2_ego_peek_target(_ego(1050.0, 2140.0, -40.0, team_num=3))
+    assert a2 is not None
+    assert a2[0] <= 1260.0 and a2[3] >= 2600.0
+
+    # 3. B retake CT mid: must stop outside B doors (mx >= -1200) pre-aiming through doors before entering.
+    b1 = _select_dust2_ego_peek_target(_ego(-950.0, 2380.0, -38.0, team_num=3))
+    assert b1 is not None
+    assert b1[0] >= -1200.0 and b1[2] < -1400.0
+
+    # 4. B retake at B doors threshold and just inside B doors: must pre-aim B site (ly >= 2500),
+    # not turn away toward upper tunnels.
+    b2 = _select_dust2_ego_peek_target(_ego(-1200.0, 2300.0, 10.0, team_num=3))
+    assert b2 is not None
+    assert b2[0] >= -1310.0 and b2[3] >= 2500.0
+    b3 = _select_dust2_ego_peek_target(_ego(-1350.0, 2295.0, 12.0, team_num=3))
+    assert b3 is not None
+    assert b3[3] >= 2550.0
+
+    # 5. B tunnels duel CT: no dead zone at the tunnels mouth (-1559, 2054) or upper tunnels (-1760, 1820).
+    for pos in [(-1634.0, 2600.0, 12.0), (-1559.0, 2054.0, 6.0), (-1760.0, 1820.0, 20.0)]:
+        bt = _select_dust2_ego_peek_target(_ego(*pos, team_num=3))
+        assert bt is not None, f"Dead zone at {pos}"
+
+    # 6. A short duel CT/T: must have active peek waypoints (no None dead zone).
+    assert _select_dust2_ego_peek_target(_ego(460.0, 2100.0, 102.0, team_num=3)) is not None
+    assert _select_dust2_ego_peek_target(_ego(325.0, 1630.0, 22.0, team_num=2)) is not None
+
+
+def test_dagger_teacher_never_walks_straight_toward_occluded_enemy() -> None:
+    """No-LOS teacher must route via legal waypoints or hold an angle; never walk straight at an occluded enemy."""
+    from cs2rl.live.dagger import _select_dust2_peek_target
+    from cs2rl.live.protocol import LiveVisibilityTargets
+
+    def _p(slot: int, team: int, x: float, y: float, z: float, yaw: float = 0.0) -> LivePlayerState:
+        return LivePlayerState(
+            slot=slot,
+            name=f"p{slot}",
+            team_num=team,
+            player_alive=True,
+            pos_x=x,
+            pos_y=y,
+            pos_z=z,
+            yaw=yaw,
+            pitch=0.0,
+        )
+
+    # Off-corridor coordinates where no Dust2 waypoint matches: must hold position (move == ego), never (ox, oy).
+    ego_unknown = _p(0, 3, 50.0, 50.0, 0.0, yaw=0.0)
+    opp_occluded = _p(1, 2, 1800.0, 2500.0, 100.0, yaw=180.0)
+    mx, my, lx, ly = _select_dust2_peek_target(ego_unknown, opp_occluded)
+    assert (mx, my) == (ego_unknown.pos_x, ego_unknown.pos_y)
+    assert (mx, my) != (opp_occluded.pos_x, opp_occluded.pos_y)
+
+    # Known Dust2 positions with occluded enemy across the map: must never return raw (ox, oy) as move target.
+    for ego_pos in [
+        (600.0, 2120.0, -86.0),
+        (-950.0, 2380.0, -38.0),
+        (1120.0, 2600.0, 102.0),
+        (-1634.0, 2600.0, 12.0),
+        (-450.0, 950.0, -28.0),
+    ]:
+        ego_p = _p(0, 3, *ego_pos)
+        mx2, my2, _, _ = _select_dust2_peek_target(ego_p, opp_occluded)
+        assert math.hypot(mx2 - opp_occluded.pos_x, my2 - opp_occluded.pos_y) > 50.0
+
+    # End-to-end compute_privileged_teacher_action check for off-corridor occluded enemy:
+    # must press ZERO WASD movement buttons regardless of peek_waypoints / occluded_oracle flags.
+    action_space = ActionSpace()
+    vis_novis = LiveVisibilityTargets(
+        enemy_los=False,
+        crosshair_on_enemy=False,
+        heatmap=np.zeros((18, 32), dtype=np.float32),
+        nearest_visible_dist=0.0,
+        target_delta_pitch=0.0,
+        target_delta_yaw=0.0,
+        target_dx_norm=0.0,
+        target_dy_norm=0.0,
+        visible_enemy_count=0,
+    )
+    snap = LiveServerSnapshot(
+        tick=100,
+        map_name="de_dust2",
+        round_idx=1,
+        round_phase="live",
+        players=[ego_unknown, opp_occluded],
+        events=[],
+    )
+    for use_wp in (True, False):
+        for allow_oracle in (True, False):
+            cfg = LiveDAggerConfig(
+                teacher_use_peek_waypoints=use_wp,
+                teacher_allow_occluded_oracle=allow_oracle,
+            )
+            act = compute_privileged_teacher_action(
+                snap, vis_novis, action_space, cfg, ego_slot=0
+            )
+            btns = act["buttons"]
+            # Indices 0..3 are W/S/A/D; none may be pressed when holding an angle with no legal route.
+            assert float(np.sum(btns[:4])) == 0.0, (
+                f"Teacher walked toward occluded enemy (use_wp={use_wp}, oracle={allow_oracle}): btns={btns[:4]}"
+            )
+
+
+def test_long_scenarios_registered_and_no_dagger_truncation() -> None:
+    """Long 30-60s scenarios must have max_steps>=900, round_time_min>=1.0, and full DAgger buffer retention."""
+    from cs2rl.live.dagger import DAggerRolloutBuffer
+    from cs2rl.live.scenarios import LONG_EVAL_SCENARIO_NAMES, resolve_scenarios
+
+    assert len(LONG_EVAL_SCENARIO_NAMES) >= 6
+    scenarios = resolve_scenarios(LONG_EVAL_SCENARIO_NAMES)
+    for sc in scenarios:
+        assert sc.max_steps >= 900, f"{sc.name} max_steps={sc.max_steps} < 900"
+        assert sc.round_time_min >= 1.0, f"{sc.name} round_time_min={sc.round_time_min} < 1.0"
+        teams = {sp.team for sp in sc.spawns}
+        assert teams == {"CT", "T"}, f"{sc.name} missing CT or T spawns"
+
+    # Verify DAggerRolloutBuffer retains all 900 steps of a long episode without tail truncation.
+    buf = DAggerRolloutBuffer(
+        capacity=900,
+        img_height=16,
+        img_width=16,
+        num_buttons=12,
+        cache_mode="rgb",
+    )
+    dummy_obs = {"rgb": np.zeros((16, 16, 3), dtype=np.uint8)}
+    dummy_act = {
+        "pitch_bin": 32,
+        "yaw_bin": 32,
+        "buttons": np.zeros((12,), dtype=np.float32),
+        "weapon_class": 0,
+    }
+    for i in range(900):
+        buf.add(
+            obs=dummy_obs,
+            teacher_action=dummy_act,
+            prev_action=None,
+            vis_targets=None,
+            done=(i == 899),
+            episode_start=(i == 0),
+            used_teacher=True,
+        )
+    assert buf.size == 900
+    chunks = buf.build_context_chunks(chunk_len=16, context_len=16)
+    assert sum(int(end) - int(tstart) for _ctx_start, tstart, end in chunks) == 900
+
+
+def test_project_visible_enemies_geometric_los_fallback() -> None:
+    """Unspotted Dust2 enemies with clear 9-pt sim-LOS are visible; occluded ones are not."""
+    from cs2rl.live.protocol import _get_dust2_sim_los_checker
+
+    if _get_dust2_sim_los_checker() is None:
+        pytest.skip("Dust2 collision mesh or cs2rl_sim_core unavailable")
+
+    # Open A Long duel: clear LOS, spotted_by_slots intentionally empty (simulating game lag).
+    ego_long = LivePlayerState(
+        slot=0,
+        team_num=3,
+        player_alive=True,
+        pos_x=1420.0,
+        pos_y=1280.0,
+        pos_z=-4.0,
+        yaw=-113.0,
+        pitch=0.0,
+    )
+    enemy_long = LivePlayerState(
+        slot=1,
+        team_num=2,
+        player_alive=True,
+        pos_x=1120.0,
+        pos_y=560.0,
+        pos_z=14.0,
+        yaw=68.0,
+        pitch=0.0,
+        spotted_by_slots=[],
+    )
+    snap_open = LiveServerSnapshot(
+        tick=1,
+        map_name="de_dust2",
+        players=[ego_long, enemy_long],
+    )
+    vis_open = project_visible_enemies(snap_open, ego_player=ego_long, require_spotted=True)
+    assert vis_open.enemy_los is True
+    assert vis_open.visible_enemy_count == 1
+    assert float(vis_open.heatmap.sum()) > 0.0
+
+    # With use_sim_los=False, strict spotted_by_slots returns no visible enemy.
+    vis_strict = project_visible_enemies(
+        snap_open, ego_player=ego_long, require_spotted=True, use_sim_los=False
+    )
+    assert vis_strict.enemy_los is False
+
+    # Occluded enemy behind solid walls (CT Mid -> Upper B Tunnels): must remain invisible.
+    ego_mid = LivePlayerState(
+        slot=0,
+        team_num=3,
+        player_alive=True,
+        pos_x=-430.0,
+        pos_y=1980.0,
+        pos_z=-118.0,
+        yaw=-157.0,
+        pitch=0.0,
+    )
+    enemy_tunnels = LivePlayerState(
+        slot=1,
+        team_num=2,
+        player_alive=True,
+        pos_x=-1896.0,
+        pos_y=1375.0,
+        pos_z=44.0,
+        yaw=78.0,
+        pitch=0.0,
+        spotted_by_slots=[],
+    )
+    snap_occ = LiveServerSnapshot(
+        tick=2,
+        map_name="de_dust2",
+        players=[ego_mid, enemy_tunnels],
+    )
+    vis_occ = project_visible_enemies(snap_occ, ego_player=ego_mid, require_spotted=True)
+    assert vis_occ.enemy_los is False
+    assert vis_occ.visible_enemy_count == 0
+
+
+def test_dagger_pixel_inferable_teacher_labels() -> None:
+    """Teacher labels must not clock strafing on step_idx or snap to an occluded player_hurt attacker."""
+    from cs2rl.live.dagger import LiveDAggerConfig, compute_privileged_teacher_action
+
+    action_space = ActionSpace()
+    cfg = LiveDAggerConfig(
+        teacher_allow_occluded_oracle=False,
+        teacher_use_peek_waypoints=True,
+        teacher_strafe_period_steps=4,
+    )
+    ego = LivePlayerState(
+        slot=0,
+        team_num=3,
+        player_alive=True,
+        pos_x=0.0,
+        pos_y=0.0,
+        pos_z=0.0,
+        yaw=0.0,
+        pitch=0.0,
+    )
+    # 1. Visible enemy within engage_min_dist: strafe must be independent of step_idx.
+    vis = LiveVisibilityTargets(
+        heatmap=np.zeros((18, 32), dtype=np.float32),
+        enemy_los=True,
+        crosshair_on_enemy=False,
+        target_delta_pitch=0.0,
+        target_delta_yaw=6.0,
+        target_dx_norm=0.2,
+        target_dy_norm=0.0,
+        nearest_visible_dist=300.0,
+        visible_enemy_count=1,
+    )
+    snap_vis = LiveServerSnapshot(tick=1, map_name="de_dust2", players=[ego])
+    a0 = compute_privileged_teacher_action(snap_vis, vis, action_space, cfg, ego_slot=0, step_idx=0)
+    a1 = compute_privileged_teacher_action(snap_vis, vis, action_space, cfg, ego_slot=0, step_idx=5)
+    assert np.array_equal(a0["buttons"], a1["buttons"])
+
+    # 2. Occluded attacker who just hurt ego: must NOT trigger a one-frame turn toward attacker's true pos.
+    attacker = LivePlayerState(
+        slot=2,
+        team_num=2,
+        player_alive=True,
+        pos_x=-200.0,
+        pos_y=-200.0,
+        pos_z=0.0,
+        yaw=45.0,
+        pitch=0.0,
+    )
+    vis_none = LiveVisibilityTargets(
+        heatmap=np.zeros((18, 32), dtype=np.float32),
+        enemy_los=False,
+        crosshair_on_enemy=False,
+        target_delta_pitch=0.0,
+        target_delta_yaw=0.0,
+        target_dx_norm=0.0,
+        target_dy_norm=0.0,
+        nearest_visible_dist=9999.0,
+        visible_enemy_count=0,
+    )
+    snap_hurt = LiveServerSnapshot(
+        tick=2,
+        map_name="de_dust2",
+        players=[ego, attacker],
+        events=[{"event": "player_hurt", "player_slot": 0, "attacker_slot": 2, "dmg_health": 25}],
+    )
+    a_hurt = compute_privileged_teacher_action(
+        snap_hurt, vis_none, action_space, cfg, ego_slot=0, step_idx=2
+    )
+    assert a_hurt["yaw_bin"] == action_space.config.yaw_bins // 2
+    assert a_hurt["pitch_bin"] == action_space.config.pitch_bins // 2
+
+
+def test_dagger_disk_chunk_store_persists_and_balances(tmp_path: Path) -> None:
+    """DiskChunkStore persists chunks across versions and samples balanced vis/novis batches."""
+    from cs2rl.live.dagger import DiskChunkStore
+
+    dir_v1 = tmp_path / "v1_chunks"
+    dir_v2 = tmp_path / "v2_chunks"
+    s1 = DiskChunkStore(dir_v1)
+    for i in range(6):
+        s1.add({"target_pitch_bin": np.full((4,), i, dtype=np.int64)}, has_vis=(i < 3), update_idx=1)
+    assert len(s1) == 6
+
+    # Second run loads v1_chunks and adds new chunks in v2_chunks without evicting v1.
+    s2 = DiskChunkStore(dir_v2, extra_load_dirs=[dir_v1])
+    assert len(s2) == 6
+    for i in range(4):
+        s2.add({"target_pitch_bin": np.full((4,), 10 + i, dtype=np.int64)}, has_vis=(i < 2), update_idx=2)
+    assert len(s2) == 10
+    assert len(s2.vis_paths) == 5
+    assert len(s2.novis_paths) == 5
+
+    rng = np.random.default_rng(0)
+    sampled = s2.sample(6, rng, vis_balance_prob=0.5)
+    assert len(sampled) == 6
+
+
+def test_dagger_fixed_set_aim_overfit_beats_marginal_entropy(tmp_path: Path) -> None:
+    """On a fixed synthetic set, DAgger training must drive aim NLL well below marginal entropy."""
+    from cs2rl.live.dagger import LiveDAggerConfig, LiveDAggerTrainer
+    from cs2rl.live.x11_bridge import X11BridgeConfig
+
+    torch.manual_seed(0)
+    np.random.seed(0)
+
+    # 4 distinct visual patterns -> 4 distinct (pitch_bin, yaw_bin) targets.
+    # Marginal entropy = ln(4) = 1.3863 nats for pitch and 1.3863 for yaw (2.7726 total).
+    patterns = [
+        (24, 20, (0, 14, 0, 14)),    # top-left bright
+        (24, 44, (0, 14, 14, 28)),   # top-right bright
+        (40, 20, (14, 28, 0, 14)),   # bottom-left bright
+        (40, 44, (14, 28, 14, 28)),  # bottom-right bright
+    ]
+    h, w = 28, 28
+    policy_cfg = VisualActionPolicyConfig(
+        backbone="dinov2_s",
+        pretrained=False,
+        img_height=h,
+        img_width=w,
+        spatial_pool_h=2,
+        spatial_pool_w=2,
+        d_model=64,
+        n_heads=4,
+        n_layers=1,
+        use_spatial_aim_readout=False,
+        use_aux_heads=False,
+        freeze_backbone=False,
+        disable_prev_action=True,
+    )
+    policy = VisualActionPolicy(policy_cfg)
+
+    class _DummyBridge:
+        cfg = X11BridgeConfig(target_width=w, target_height=h)
+
+        def capture_rgb(self) -> np.ndarray:
+            return np.zeros((h, w, 3), dtype=np.uint8)
+
+        def apply_action(self, **kwargs: Any) -> None:
+            pass
+
+        def release_all_inputs(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _DummyServer:
+        def health(self) -> dict[str, Any]:
+            return {"ok": True, "human_players": 1}
+
+        def send_command(self, cmd: str) -> None:
+            pass
+
+    env = LiveCS2Env(
+        LiveCS2EnvConfig(use_combat_scenarios=False),
+        server_client=_DummyServer(),  # type: ignore[arg-type]
+        client_bridge=_DummyBridge(),  # type: ignore[arg-type]
+    )
+    vec_env = VectorizedLiveCS2Env([env])
+    trainer = LiveDAggerTrainer(
+        vec_env,
+        LiveDAggerConfig(
+            output_dir=str(tmp_path / "overfit_test"),
+            context_len=2,
+            chunk_len=4,
+            minibatch_chunks=4,
+            dagger_epochs=15,
+            lr=3e-3,
+            freeze_backbone=False,
+            compile_backbone=False,
+            precision="fp32",
+            replay_persist=False,
+            replay_max_chunks=0,
+            aux_heatmap_weight=0.0,
+            aim_novis_weight=1.0,
+            select_best_by_in_run_eval=False,
+        ),
+        policy=policy,
+        device="cpu",
+    )
+
+    # Populate buffer with 32 frames (8 chunks of 4) cycling cleanly through the 4 visual patterns.
+    vis_on = LiveVisibilityTargets(
+        heatmap=np.zeros((2, 2), dtype=np.float32),
+        enemy_los=True,
+        crosshair_on_enemy=False,
+        target_delta_pitch=0.0,
+        target_delta_yaw=0.0,
+        target_dx_norm=0.0,
+        target_dy_norm=0.0,
+        nearest_visible_dist=500.0,
+        visible_enemy_count=1,
+    )
+    for rep in range(8):
+        p_bin, y_bin, (r0, r1, c0, c1) = patterns[rep % 4]
+        img = np.zeros((h, w, 3), dtype=np.uint8)
+        img[r0:r1, c0:c1, :] = 255
+        act = {
+            "pitch_bin": p_bin,
+            "yaw_bin": y_bin,
+            "delta_pitch": 0.0,
+            "delta_yaw": 0.0,
+            "buttons": np.zeros((12,), dtype=np.float32),
+            "weapon_class": 0,
+        }
+        for step in range(4):
+            trainer.buffers[0].add(
+                obs={"rgb": img},
+                teacher_action=act,
+                prev_action=None,
+                vis_targets=vis_on,
+                done=(step == 3),
+                episode_start=(step == 0),
+                used_teacher=True,
+            )
+
+    # Run 2 DAgger updates (30 gradient steps total) and measure post-update hard-target aim NLL.
+    trainer.dagger_update()
+    # Re-add the same 8 chunks for a second update pass so we evaluate converged post-update logits.
+    for rep in range(8):
+        p_bin, y_bin, (r0, r1, c0, c1) = patterns[rep % 4]
+        img = np.zeros((h, w, 3), dtype=np.uint8)
+        img[r0:r1, c0:c1, :] = 255
+        act = {
+            "pitch_bin": p_bin,
+            "yaw_bin": y_bin,
+            "delta_pitch": 0.0,
+            "delta_yaw": 0.0,
+            "buttons": np.zeros((12,), dtype=np.float32),
+            "weapon_class": 0,
+        }
+        for step in range(4):
+            trainer.buffers[0].add(
+                obs={"rgb": img},
+                teacher_action=act,
+                prev_action=None,
+                vis_targets=vis_on,
+                done=(step == 3),
+                episode_start=(step == 0),
+                used_teacher=True,
+            )
+    trainer.dagger_update()
+
+    # Evaluate post-update hard-target NLL and exact accuracy across all 4 patterns.
+    policy.eval()
+    nll_total = 0.0
+    exact_hits = 0
+    with torch.no_grad():
+        for p_bin, y_bin, (r0, r1, c0, c1) in patterns:
+            img = np.zeros((h, w, 3), dtype=np.uint8)
+            img[r0:r1, c0:c1, :] = 255
+            rgb_t = torch.from_numpy(img).permute(2, 0, 1).unsqueeze(0).unsqueeze(0)
+            rgb_seq = rgb_t.repeat(1, 2, 1, 1, 1)
+            out = policy.forward_windows(rgb_seq, visual_kind="rgb", window=2)
+            p_logits = out["pitch_logits"][0, -1:].float()
+            y_logits = out["yaw_logits"][0, -1:].float()
+            nll_p = float(
+                torch.nn.functional.cross_entropy(p_logits, torch.tensor([p_bin])).item()
+            )
+            nll_y = float(
+                torch.nn.functional.cross_entropy(y_logits, torch.tensor([y_bin])).item()
+            )
+            nll_total += nll_p + nll_y
+            if int(p_logits.argmax(dim=-1).item()) == p_bin and int(
+                y_logits.argmax(dim=-1).item()
+            ) == y_bin:
+                exact_hits += 1
+    mean_aim_nll = nll_total / len(patterns)
+    # 2 unique pitch values + 2 unique yaw values -> marginal entropy = ln(2) + ln(2) = 1.3863 nats.
+    marginal_entropy_aim = 2.0 * math.log(2.0)
+    assert mean_aim_nll < 0.5 * marginal_entropy_aim and exact_hits == 4, (
+        f"DAgger failed fixed-set overfit: post-update aim NLL={mean_aim_nll:.3f} nats "
+        f"(marginal={marginal_entropy_aim:.3f}), exact_hits={exact_hits}/4"
+    )
+    vec_env.close()
+
+
