@@ -26,7 +26,7 @@ import numpy as np
 from cs2rl.data.parquet_trajectory import RewardConfig
 from cs2rl.data.schema import NUM_BUTTONS
 from cs2rl.live.protocol import LivePlayerState, LiveServerSnapshot
-from cs2rl.live.scenarios import DUST2_TRAIN_SCENARIOS, CombatScenario, resolve_scenarios
+from cs2rl.live.scenarios import CombatScenario, resolve_scenarios
 from cs2rl.models.action_space import ActionSpace
 from cs2rl.sim.assets import CollisionMesh, load_collision_mesh
 
@@ -94,9 +94,18 @@ FITTED_PARAMS: dict[tuple[str, str], float] = {
 }
 
 
+# The simulator's default training set: the short live duels and skirmishes, named explicitly so
+# it does not change (and silently change the observation width) when the live bank grows.
+DEFAULT_SIM_SCENARIO_NAMES: tuple[str, ...] = (
+    "dust2_a_long_duel_ct", "dust2_a_short_duel_ct", "dust2_mid_doors_duel_ct", "dust2_b_tunnels_duel_ct",
+    "dust2_a_long_skirmish_2v2_t", "dust2_mid_cat_skirmish_2v2_t",
+    "dust2_close_a_long_duel_t", "dust2_close_a_short_duel_t", "dust2_close_mid_xbox_duel_ct", "dust2_close_b_site_duel_t",
+)  # fmt: skip
+
+
 def default_sim_scenarios() -> tuple[CombatScenario, ...]:
-    """Live scenarios this milestone supports: duels and skirmishes (retakes need the bomb)."""
-    return tuple(s for s in DUST2_TRAIN_SCENARIOS if s.kind in ("duel", "skirmish"))
+    """The short live duels and skirmishes (retakes need the bomb; long rounds are opt-in by name)."""
+    return resolve_scenarios(list(DEFAULT_SIM_SCENARIO_NAMES))
 
 
 @dataclass(frozen=True)

@@ -102,9 +102,17 @@ def test_reset_places_players_on_the_scenario_spawns() -> None:
 
 
 def test_sim_covers_every_live_duel_and_skirmish_and_rejects_retakes() -> None:
-    names = {s.name for s in default_sim_scenarios()}
-    expected = {n for n, s in SCENARIO_BY_NAME.items() if s.kind in ("duel", "skirmish")}
-    assert names == expected and len(names) == 10
+    # The default set is the ten short scenarios, fixed by name, whatever the live bank holds.
+    default = default_sim_scenarios()
+    assert len(default) == 10 and all(s.kind in ("duel", "skirmish") and s.max_steps <= 320 for s in default)
+    assert max(len(s.spawns) for s in default) == 4
+    # Every duel and skirmish in the live bank, long rounds included, loads and resets in the sim.
+    live = tuple(s for s in SCENARIO_BY_NAME.values() if s.kind in ("duel", "skirmish"))
+    assert {s.name for s in default} <= {s.name for s in live} and len(live) >= 10
+    env = FastSimVecEnv(FastSimConfig(num_envs=4 * len(live), scenarios=live))
+    env.reset(0)
+    assert {env.scenarios[int(i)].name for i in env.globals[:, GF["scenario"]]} == {s.name for s in live}
+    assert (env.players[:, 0, PF["alive"]] == 1).all() and (env.players[:, 0, PF["grounded"]] == 1).all()
     with pytest.raises(ValueError, match="retake"):
         FastSimVecEnv(FastSimConfig(num_envs=2, scenario_names=("dust2_a_retake_3v3_ct",)))
 
