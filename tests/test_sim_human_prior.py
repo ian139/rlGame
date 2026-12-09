@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 import numpy as np
@@ -16,9 +17,18 @@ import cs2rl_sim_core as core  # noqa: E402
 from cs2rl.data.schema import BUTTON_INDEX, BUTTON_NAMES  # noqa: E402
 from cs2rl.live.scenarios import DUST2_DENSE_DUELS  # noqa: E402
 from cs2rl.sim import human_prior as hp  # noqa: E402
+from cs2rl.sim import human_prior_eval as ev  # noqa: E402
 from cs2rl.sim.assets import load_collision_mesh, resolve_collision_path  # noqa: E402
 from cs2rl.sim.env import PF  # noqa: E402
-from cs2rl.sim.human_prior_policy import OBS_OTHER, OBS_SELF, OBS_SOUND, HumanPriorPolicy  # noqa: E402
+from cs2rl.sim.human_prior_policy import (  # noqa: E402
+    HISTORY_OFFSETS,
+    OBS_OTHER,
+    OBS_SELF,
+    OBS_SOUND,
+    HumanPriorHistoryPolicy,
+    HumanPriorPolicy,
+    ObsHistory,
+)
 from cs2rl.sim.scenarios import CT_SPAWNS, T_SPAWNS  # noqa: E402
 
 needs_mesh = pytest.mark.skipif(not resolve_collision_path().is_file(), reason="Dust2 collision mesh is not on this machine")
@@ -390,3 +400,256 @@ def test_policy_ignores_absent_slots_and_slot_order():
         policy(torch.zeros(2, OBS_SELF + OBS_SOUND + 7))
     pitch, yaw, btn = policy.act(torch.cat([me, other_blocks(rng, 6, 3).flatten(1), sound], dim=1))
     assert pitch.shape == yaw.shape == (6,) and btn.shape == (6, 9) and set(btn.unique().tolist()) <= {0.0, 1.0}
+
+
+# ------------------------------------------------------------------ history of past observations
+
+
+def ego_steps() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(round, player, tick) of a small match: two rounds, three egos, one ego dying early,
+    one dropped step, rounds starting at different ticks; in shuffled order."""
+    rows = []
+    for rnd, t0 in ((0, 8), (1, 4000)):
+        for pid in (3, 4, 11):
+            for s in range(60):
+                if (pid == 4 and s >= 20) or (pid == 11 and rnd == 1 and s == 30):
+                    continue  # dead from step 20 on; one step that could not be labelled
+                rows.append((rnd, pid, t0 + 4 * s))
+    r, p, t = np.array(rows).T
+    perm = np.random.default_rng(0).permutation(len(t))
+    return r[perm], p[perm], t[perm]
+
+
+def test_history_index_respects_round_and_ego_boundaries():
+    r, p, t = ego_steps()
+    hist = hp.history_index(r, p, t)
+    assert hist.shape == (len(t), len(HISTORY_OFFSETS)) and HISTORY_OFFSETS == (1, 2, 3, 4, 8, 16, 32, 48)
+    where = {key: i for i, key in enumerate(zip(r.tolist(), p.tolist(), t.tolist()))}
+    for i in range(len(t)):
+        for c, off in enumerate(HISTORY_OFFSETS):
+            want = where.get((int(r[i]), int(p[i]), int(t[i]) - 4 * off), -1)
+            assert hist[i, c] == want
+    found = hist >= 0
+    assert (r[hist[found]] == np.broadcast_to(r[:, None], hist.shape)[found]).all()
+    assert (p[hist[found]] == np.broadcast_to(p[:, None], hist.shape)[found]).all()
+    # the first step of every round has no history at all; a late step of a living ego has all of it
+    first = (t == 8) | (t == 4000)
+    assert first.sum() == 6 and not found[first].any()
+    assert found[(p == 3) & (t == 8 + 4 * 59)].all()
+    # the step after the dropped one misses exactly its 1-step-back slot
+    after_gap = (r == 1) & (p == 11) & (t == 4000 + 4 * 31)
+    assert list(found[after_gap][0]) == [False, True, True, True, True, True, False, False]
+    with pytest.raises(ValueError):
+        hp.history_index(np.array([0, 0]), np.array([1, 1]), np.array([8, 8]))
+
+
+def write_shard(root: Path, match_id: str, seed: int) -> int:
+    r, p, t = ego_steps()
+    n = len(t)
+    rng = np.random.default_rng(seed)
+    obs = rng.normal(size=(n, hp.OBS_DIM)).astype(np.float16)
+    flags = dict(enemy_visible=rng.random(n) < 0.3, enemy_in_cone=np.zeros(n, bool), fired_recent=np.zeros(n, bool), fired_next=np.zeros(n, bool))
+    (root / "shards").mkdir(exist_ok=True)
+    np.savez(
+        root / "shards" / f"match={match_id}.npz", obs=obs, pitch_bin=rng.integers(0, 65, n).astype(np.uint8), yaw_bin=rng.integers(0, 65, n).astype(np.uint8),
+        d_pitch=rng.normal(size=n).astype(np.float32), d_yaw=rng.normal(size=n).astype(np.float32), buttons=rng.random((n, 12)) < 0.5,
+        mask=(rng.random(n) < 0.2).astype(np.uint16), round=r.astype(np.int16), tick=t.astype(np.int32), player_id=p.astype(np.int16), **flags,
+    )  # fmt: skip
+    return n
+
+
+def test_history_samples_stay_inside_their_match_and_carry_no_actions(tmp_path):
+    n = write_shard(tmp_path, "aa", 1)
+    write_shard(tmp_path, "bb", 2)
+    d = hp.load_history_samples(tmp_path, ["aa", "bb"])
+    assert len(d["mask"]) == 2 * n and d["hist"].shape == (2 * n, len(HISTORY_OFFSETS))
+    found = d["hist"] >= 0
+    own = np.broadcast_to(np.arange(2 * n)[:, None], d["hist"].shape)
+    for col in ("match", "round", "player_id"):
+        assert (d[col][d["hist"][found]] == d[col][own[found]]).all()
+    off = np.broadcast_to(np.array(HISTORY_OFFSETS)[None, :], d["hist"].shape)
+    assert (d["tick"][own[found]] - d["tick"][d["hist"][found]] == 4 * off[found]).all()
+    assert (d["hist"][n:][found[n:]] >= n).all() and 0.5 < found.mean() < 1.0
+    # flagged samples are kept as context
+    assert (d["mask"][d["hist"][found]] != 0).any()
+
+    obs, hist = torch.from_numpy(d["obs"]), torch.from_numpy(d["hist"])
+    idx = torch.arange(2 * n)
+    x, present = ev.gather_history(obs, hist, idx)
+    assert x.shape == (2 * n, 9, hp.OBS_DIM) and present.shape == (2 * n, 9) and present[:, 0].all()
+    assert torch.equal(present[:, 1:], hist >= 0)
+    assert torch.equal(x[:, 0], obs.float().clamp(-ev.OBS_CLAMP, ev.OBS_CLAMP))
+    i, c = np.argwhere(found)[5]
+    assert torch.equal(x[i, c + 1], obs[d["hist"][i, c]].float().clamp(-ev.OBS_CLAMP, ev.OBS_CLAMP))
+    assert not x[~present].any()  # absent slots are zero, not the clamped index 0
+    # The model input is a function of observations alone: the gather takes no label column,
+    # the policy takes (obs, present), and rewriting every action label changes nothing.
+    assert list(inspect.signature(ev.gather_history).parameters) == ["obs", "hist", "idx"]
+    assert list(inspect.signature(HumanPriorHistoryPolicy.forward).parameters) == ["self", "obs", "present"]
+    assert list(inspect.signature(HumanPriorHistoryPolicy.features).parameters) == ["self", "obs", "present"]
+    assert x.shape[-1] == OBS_SELF + 9 * OBS_OTHER + OBS_SOUND  # no room for an action next to the observation
+    with np.load(tmp_path / "shards" / "match=aa.npz") as z:
+        cols = {k: z[k] for k in z.files}
+    for k in ("pitch_bin", "yaw_bin", "d_pitch", "d_yaw", "buttons", "fired_next", "fired_recent"):
+        cols[k] = np.zeros_like(cols[k])
+    np.savez(tmp_path / "shards" / "match=aa.npz", **cols)
+    d2 = hp.load_history_samples(tmp_path, ["aa", "bb"])
+    x2, present2 = ev.gather_history(torch.from_numpy(d2["obs"]), torch.from_numpy(d2["hist"]), idx)
+    assert torch.equal(x, x2) and torch.equal(present, present2)
+
+
+@pytest.mark.parametrize("n_others", [1, 3, 9])
+def test_history_policy_ignores_absent_slot_content(n_others):
+    torch.manual_seed(0)
+    rng = np.random.default_rng(0)
+    policy = HumanPriorHistoryPolicy(hidden=64, embed=32, dim=32, layers=2, heads=2).eval()
+    b, t = 12, len(HISTORY_OFFSETS) + 1
+    width = OBS_SELF + n_others * OBS_OTHER + OBS_SOUND
+    obs = torch.from_numpy(rng.normal(size=(b, t, width)).astype(np.float32))
+    obs[:, :, OBS_SELF : OBS_SELF + n_others * OBS_OTHER : OBS_OTHER] = 1.0  # every other player present
+    present = torch.from_numpy(rng.random((b, t)) < 0.5)
+    present[:, 0] = True
+    present[0, 1:] = False  # the first step of an episode
+    present[1] = True  # a full history
+    base = policy(obs, present)
+    assert [x.shape for x in base] == [(b, 65), (b, 65), (b, 9)] and all(torch.isfinite(x).all() for x in base)
+    for filler in (torch.zeros_like(obs), torch.from_numpy(rng.normal(size=obs.shape).astype(np.float32)) * 50.0, torch.full_like(obs, float("nan"))):
+        other = torch.where(present[:, :, None], obs, filler)
+        for x, y in zip(base, policy(other, present)):
+            assert torch.allclose(x, y, atol=1e-5)
+    # absent and present are told apart: the same content marked absent gives another output
+    all_present = policy(obs, torch.ones_like(present))
+    changed = (~present).any(dim=1)
+    assert ((all_present[1] - base[1]).abs().amax(dim=1) > 1e-4)[changed].all()
+    assert torch.allclose(all_present[1][~changed], base[1][~changed], atol=1e-5)
+    # a present past slot does matter, including through the view angles alone
+    for cols in (slice(None), slice(11, 13)):
+        moved = obs.clone()
+        moved[1, 3, cols] += 0.5
+        assert not torch.allclose(policy(moved, present)[1][1], base[1][1], atol=1e-4)
+    # which offset a past observation sits at matters (the time embedding)
+    swapped = obs.clone()
+    swapped[1, [1, 8]] = obs[1, [8, 1]]
+    assert not torch.allclose(policy(swapped, present)[1][1], base[1][1], atol=1e-4)
+    with pytest.raises(ValueError):
+        policy(obs[:, :5], present[:, :5])
+    assert 1_000_000 < sum(p.numel() for p in HumanPriorHistoryPolicy().parameters()) < 3_000_000
+
+
+def test_obs_history_resets_on_episode_end():
+    b, dim, steps = 3, 4, 130
+    rng = np.random.default_rng(0)
+    done = rng.random((steps, b)) < 0.03
+    done[0] = True
+    done[60:, 2] = False  # one env runs long enough to fill every slot
+    hist = ObsHistory(b, dim)
+    age = np.zeros(b, dtype=np.int64)
+    log: list[np.ndarray] = []
+    full = 0
+    for s in range(steps):
+        obs = rng.normal(size=(b, dim)).astype(np.float32)
+        log.append(obs)
+        got, present = hist.push(torch.from_numpy(obs), torch.from_numpy(done[s]))
+        age = np.where(done[s], 0, age + 1)  # steps since the episode's first observation
+        assert got.shape == (b, 9, dim) and present.shape == (b, 9)
+        for i in range(b):
+            for k, off in enumerate((0, *HISTORY_OFFSETS)):
+                if off <= age[i]:
+                    assert present[i, k] and np.array_equal(got[i, k].numpy(), log[s - off][i])
+                else:
+                    assert not present[i, k] and not got[i, k].any()
+            full += int(present[i].all())
+    assert done[1:].any() and full > 0
+    # an env that just reset shows only its current observation, whatever it held before
+    got, present = hist.push(torch.ones(b, dim), torch.tensor([False, True, False]))
+    assert present[1].tolist() == [True] + [False] * 8 and not got[1, 1:].any() and present[2].all()
+
+
+def duel_obs(bearing_deg: float, pitch_off_deg: float, visible: bool = True, n: int = 1) -> np.ndarray:
+    obs = np.zeros((1, OBS_SELF + n * OBS_OTHER + OBS_SOUND), dtype=np.float32)
+    blk = obs[0, OBS_SELF : OBS_SELF + OBS_OTHER]
+    blk[:4] = (1, 1, 1, float(visible))
+    blk[8], blk[9], blk[10] = np.sin(np.radians(bearing_deg)), np.cos(np.radians(bearing_deg)), pitch_off_deg / 90.0
+    return obs
+
+
+def test_yardstick_angles_and_fire():
+    obs = np.concatenate([duel_obs(12.0, -3.0), duel_obs(-40.0, 0.0, visible=False), duel_obs(1.5, 0.0), duel_obs(-170.0, 5.0)])
+    # a second, nearer enemy in a 4-player observation, and a teammate that must be ignored
+    four = duel_obs(12.0, -3.0, n=3)
+    four[0, OBS_SELF + OBS_OTHER : OBS_SELF + 2 * OBS_OTHER] = duel_obs(-4.0, 1.0)[0, OBS_SELF : OBS_SELF + OBS_OTHER]
+    mate = duel_obs(0.5, 0.0)[0, OBS_SELF : OBS_SELF + OBS_OTHER].copy()
+    mate[1] = 0.0
+    four[0, OBS_SELF + 2 * OBS_OTHER : OBS_SELF + 3 * OBS_OTHER] = mate
+    ey4, ep4, seen4 = ev.nearest_enemy_error(four)
+    assert seen4[0] and ey4[0] == pytest.approx(-4.0, abs=1e-3) and ep4[0] == pytest.approx(1.0, abs=1e-3)
+
+    ey, ep, seen = ev.nearest_enemy_error(obs)
+    assert seen.tolist() == [True, False, True, True]
+    assert ey[0] == pytest.approx(12.0, abs=1e-3) and ep[0] == pytest.approx(-3.0, abs=1e-3) and ey[1] == 0.0
+    toward = ev.aim_stats(ey[seen], ep[seen], np.array([6.0, 1.5, -20.0]), np.array([-1.5, 0.0, 0.0]))
+    assert toward["n"] == 3 and toward["reduces_angle_rate"] == 1.0  # -20 from -170 crosses the wrap toward +170... and still closes
+    assert toward["median_reduction_fraction"] == pytest.approx(0.5, abs=0.02)
+    away = ev.aim_stats(ey[seen], ep[seen], np.array([-6.0, -1.5, 20.0]), np.array([1.5, 0.0, 0.0]))
+    assert away["reduces_angle_rate"] == 0.0 and away["median_reduction_deg"] < 0
+    still = ev.aim_stats(ey[seen], ep[seen], np.zeros(3), np.zeros(3))
+    assert still["reduces_angle_rate"] == 0.0 and still["no_turn_rate"] == 1.0 and still["median_reduction_deg"] == 0.0
+    assert ev.aim_stats(np.array([0.5]), np.array([0.0]), np.array([0.5]), np.array([0.0])) == {"n": 0}
+
+    angle = np.hypot(ey, ep)
+    fire = ev.fire_stats(angle, seen, np.array([True, True, True, False]))
+    assert fire["on_target_le_2deg"] == 1.0 and fire["n_on_target_le_2deg"] == 1
+    assert fire["off_target_gt_10deg"] == 0.5 and fire["no_enemy_visible"] == 1.0 and fire["n_no_enemy_visible"] == 1
+
+
+def test_time_to_first_fire_encounters():
+    g = 16
+    # episode A: 16 hidden steps, the enemy appears, fire 5 steps later; a second sighting after
+    # only 3 hidden steps is no encounter. Episode B: visible from its first step (an encounter
+    # only as a first sighting), fire on that very step. Episode C: 20 hidden, visible, no fire.
+    vis_a = [0] * g + [1] * 8 + [0] * 3 + [1] * 4
+    fire_a = [0] * (g + 5) + [1] + [0] * (len(vis_a) - g - 6)
+    vis_b, fire_b = [1, 1, 0, 0], [1, 0, 0, 0]
+    vis_c, fire_c = [0] * 20 + [1] * 60, [0] * 80
+    vis = np.array(vis_a + vis_b + vis_c, dtype=bool)
+    fire = np.array(fire_a + fire_b + fire_c, dtype=bool)
+    cont = np.ones(len(vis), dtype=bool)
+    cont[[0, len(vis_a), len(vis_a) + len(vis_b)]] = False
+    strict = ev.time_to_first_fire(vis, fire, cont)
+    assert strict["encounters"] == 2 and strict["fired_within_horizon_rate"] == 0.5
+    assert strict["seconds_to_first_fire"] == {"p25": 5 / 16, "p50": 5 / 16, "p75": 5 / 16}
+    first = ev.time_to_first_fire(vis, fire, cont, first_sighting=True)
+    assert first["encounters"] == 3 and first["fired_within_horizon_rate"] == pytest.approx(2 / 3)
+    assert first["seconds_to_first_fire"]["p25"] == pytest.approx(1.25 / 16)
+    # a fire in the next episode does not count, and `valid` removes starts
+    late = fire.copy()
+    late[len(vis_a)] = False
+    late[len(vis_a) + len(vis_b)] = True
+    assert ev.time_to_first_fire(vis, late, cont, first_sighting=True)["fired_within_horizon_rate"] == pytest.approx(1 / 3)
+    valid = np.ones(len(vis), dtype=bool)
+    valid[g] = False
+    assert ev.time_to_first_fire(vis, fire, cont, valid)["encounters"] == 1
+    # 15 hidden steps are not enough
+    short = ev.time_to_first_fire(np.array([0] * 15 + [1] * 4, dtype=bool), np.zeros(19, dtype=bool), np.array([False] + [True] * 18))
+    assert short["encounters"] == 0 and short["seconds_to_first_fire"] is None
+
+
+@needs_mesh
+def test_closed_loop_counts_the_first_episodes_of_every_env(mesh):
+    from cs2rl.sim.env import FastSimConfig, FastSimVecEnv, default_sim_scenarios
+
+    duels = tuple(s.name for s in default_sim_scenarios() if s.kind == "duel")
+    env = FastSimVecEnv(FastSimConfig(num_envs=16, scenario_names=duels, seed=3, obs_mode="legal", params={("sim", "obs_live_compat"): 1}), mesh=mesh)
+    policy = HumanPriorHistoryPolicy(hidden=64, embed=32, dim=32, layers=1, heads=2).eval()
+    dones: list[np.ndarray] = []
+    inner = ev.policy_actor(policy, True, "sampled", torch.device("cpu"), env.num_envs, env.obs_dim, seed=0)
+
+    def actor(obs, done):
+        dones.append(done.copy())
+        return inner(obs, done)
+
+    res = ev.run_closed_loop(actor, env, episodes_per_env=2)
+    assert res["episodes"] == 32 and res["win_rate"] + res["loss_rate"] + res["timeout_rate"] == pytest.approx(1.0)
+    assert dones[0].all() and np.sum(dones[1:]) >= 32 - 16  # every env starts fresh; resets reach the actor
+    assert res["steps"] == pytest.approx(res["mean_episode_steps"] * 32) and 0 < res["share_steps_enemy_visible"] <= 1
+    assert res["abs_yaw_turn_deg_no_enemy_visible"] is not None or res["abs_yaw_turn_deg_enemy_visible"] is not None

@@ -43,6 +43,7 @@ the next 4 ticks) are not stored. `manifest.json` next to the shards holds the c
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -55,6 +56,7 @@ from cs2rl.models.action_space import ActionSpace
 from cs2rl.sim import traces
 from cs2rl.sim.assets import CollisionMesh, load_collision_mesh
 from cs2rl.sim.env import OBS_MODES, PF, WEAPON_ITEM_IDS
+from cs2rl.sim.human_prior_policy import HISTORY_OFFSETS
 
 MAX_PLAYERS: int = 10
 STEP_TICKS: int = 4
@@ -538,3 +540,66 @@ def turn_size_reference(d_pitch: np.ndarray, d_yaw: np.ndarray, pitch: np.ndarra
             "below_first_edge": int((x < edges[0]).sum()),
         }
     return out
+
+
+# ------------------------------------------------------------------ history of past observations
+
+def history_index(round_idx: np.ndarray, player_id: np.ndarray, tick: np.ndarray, offsets: tuple[int, ...] = HISTORY_OFFSETS) -> np.ndarray:
+    """`[N, len(offsets)]` int64: for each sample, the position of the sample of the same
+    player in the same round `offset` steps (`offset * STEP_TICKS` ticks) earlier, -1 when
+    that step is not stored (before the round start, the player dead, or a dropped step).
+    The arrays are those of one match; no sample order is assumed.
+    """
+    r, p, t = (np.asarray(x).astype(np.int64) for x in (round_idx, player_id, tick))
+    n = len(t)
+    out = np.full((n, len(offsets)), -1, dtype=np.int64)
+    if n == 0:
+        return out
+    if t.min() < 0 or t.max() >= 1 << 32 or p.min() < 0 or p.max() >= 1 << 16 or abs(r).max() >= 1 << 14:
+        raise ValueError("round, player id or tick outside the range the history key can hold")
+    key = ((r + (1 << 14)) << 48) | (p << 32) | t
+    order = np.argsort(key, kind="stable")
+    sorted_key = key[order]
+    if np.any(sorted_key[1:] == sorted_key[:-1]):
+        raise ValueError("two samples share a round, player and tick")
+    for c, off in enumerate(offsets):
+        back = int(off) * STEP_TICKS
+        pos = np.minimum(np.searchsorted(sorted_key, key - back), n - 1)
+        hit = (t >= back) & (sorted_key[pos] == key - back)
+        out[hit, c] = order[pos[hit]]
+    return out
+
+
+def split_match_ids(data: str | Path, split: str) -> list[str]:
+    """Match ids of a split ("train" or "heldout") in manifest order."""
+    manifest = json.loads((Path(data) / "manifest.json").read_text())
+    return [s["match_id"] for s in manifest["shards"] if s["split"] == split]
+
+
+HISTORY_COLUMNS: tuple[str, ...] = (
+    "obs", "pitch_bin", "yaw_bin", "d_pitch", "d_yaw", "buttons", "mask", "enemy_visible", "enemy_in_cone", "fired_recent", "fired_next",
+    "round", "player_id", "tick",
+)  # fmt: skip
+
+
+def load_history_samples(data: str | Path, match_ids: list[str], offsets: tuple[int, ...] = HISTORY_OFFSETS) -> dict[str, np.ndarray]:
+    """Every stored sample of the given matches (flagged ones too: they are history context,
+    never targets) with `hist` `[N, len(offsets)]` int32: positions in the returned arrays of
+    the same ego's earlier steps (`history_index`), -1 = absent. `match` is the index into
+    `match_ids`. The observations are not duplicated: a history is gathered with `obs[hist]`.
+    """
+    cols: dict[str, list[np.ndarray]] = {k: [] for k in (*HISTORY_COLUMNS, "match", "hist")}
+    base = 0
+    for m, match_id in enumerate(match_ids):
+        with np.load(Path(data) / "shards" / f"match={match_id}.npz") as z:
+            part = {k: z[k] for k in HISTORY_COLUMNS}
+        n = len(part["mask"])
+        hist = history_index(part["round"], part["player_id"], part["tick"], offsets)
+        cols["hist"].append(np.where(hist >= 0, hist + base, -1).astype(np.int32))
+        cols["match"].append(np.full(n, m, dtype=np.int16))
+        for k, v in part.items():
+            cols[k].append(v)
+        base += n
+    if base == 0:
+        raise FileNotFoundError(f"no samples for {match_ids} under {data}")
+    return {k: np.concatenate(v) for k, v in cols.items()}
