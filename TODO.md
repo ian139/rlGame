@@ -129,7 +129,7 @@ Why: the policy pretraining used very little data. Observed on Unity 2026-12-08:
 
 - [ ] Long-range spray gap: at 515 and 780 u, live uncontrolled sprays kill 50–75% of the time vs 96–100% in the sim. Cause unknown; recoil scale and arm hitbox ruled out.
 - [ ] Look at the 16 remaining game-visible / sim-not cases individually.
-- [ ] Frame check of the sim-visible / game-not cases. Main step 7 covers this; share the result.
+- [x] Frame check of the sim-visible / game-not cases: done by the main thread (`runs/spotted_lag_check`, 24 live episodes). About half of the frames where the sim rule says an in-view enemy is visible had `spotted=False` (86/173 in steps 0-8, 115/223 on re-peeks); main landed `spotted OR sim-LOS` in `protocol.py` (`2df7275`).
 - [ ] Visibility and combat data exist only for A long (open ground, ~780 u). No live data for close corners, other areas, or full-round combat.
 - [ ] Held-out human-data damage check: 97.3% vs the 99% bound.
 - [ ] Footstep cue can differ when a real player shift-walks; the snapshot lacks held keys.
@@ -138,7 +138,7 @@ Why: the policy pretraining used very little data. Observed on Unity 2026-12-08:
 - [ ] No bomb logic: rounds end on elimination only, so the two live retake scenarios are rejected and the sim's full rounds have no plant or defuse.
 - [ ] Scripted bot is a rough fit to stock bots: with an active ego it kills 13% of the time vs 21% live (A long duels); bots do not jump or duck, and they know the nearest enemy's position when they have never seen one.
 - [ ] Step timing jitter is not modelled: live steps are exactly 4 ticks 93.3% of the time (3 or 5 otherwise); the sim always uses 4.
-- [ ] The Rust crate has only been built and tested on macOS; no Linux build has been tried (needed for main step 9).
+- [x] Linux build: `maturin develop --release` built cleanly on the Vast box and `tests/test_sim_nav.py` passed 4/4 there (main thread, 2026-12-08). The rest of the sim's tests have not been run on Linux.
 - [ ] The teacher trainer's evals sample actions from the policy; no greedy-decoder eval exists yet.
 - [ ] `sim_teacher_v1` and `v2` predate `obs_live_compat`, so neither can be used through the bridge.
 
