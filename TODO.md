@@ -90,12 +90,20 @@ Make training measurably work. Produce a pixel policy that beats `live_dagger_v6
 - [ ] Held-out human-data damage check: 97.3% vs the 99% bound.
 - [ ] Footstep cue can differ when a real player shift-walks; the snapshot lacks held keys.
 - [ ] The T spawn → B route (~4,700 u) hasn't been compared with the real route; path behaviour with a moving goal is untested.
-- [ ] Rerun the throughput benchmark after the recent changes. Last: ~550k env-steps/s for the env alone, ~240k with the policy.
+- [x] Rerun the throughput benchmark after the recent changes: 466k env-steps/s at batch 16,384 and 487k at 4,096 for the env alone (after `5e1095d`); ~240k with the policy (measured before the visibility change).
+- [ ] No bomb logic: rounds end on elimination only, so the two live retake scenarios are rejected and the sim's full rounds have no plant or defuse.
+- [ ] Scripted bot is a rough fit to stock bots: with an active ego it kills 13% of the time vs 21% live (A long duels); bots do not jump or duck, and they know the nearest enemy's position when they have never seen one.
+- [ ] Step timing jitter is not modelled: live steps are exactly 4 ticks 93.3% of the time (3 or 5 otherwise); the sim always uses 4.
+- [ ] The Rust crate has only been built and tested on macOS; no Linux build has been tried (needed for main step 9).
+- [ ] The teacher trainer's evals sample actions from the policy; no greedy-decoder eval exists yet.
+- [ ] `sim_teacher_v1` and `v2` predate `obs_live_compat`, so neither can be used through the bridge.
 
 ## Handoffs (cross-thread requests)
 
 - Main → Sim: none open.
 - Sim → Main: the visibility gate bug (main steps 7–8). Share the frame-check result back with the sim thread.
+- Sim → Main: for main step 9 on the Vast box, the build is `cd rust/cs2sim_core && maturin develop --release` (needs rustup's cargo and `maturin` in the venv; untested on Linux), and the collision mesh is gitignored, so copy `data/cs2_extract/de_dust2_collision_v2.npz` and its `.json` sidecar (about 9 MB) from the fast-sim worktree or set `CS2RL_SIM_COLLISION`. Tell the sim thread if the Linux build fails.
+- Sim → Main: live scenario spawns showed armor 0 and no helmet on worker 9 although the launch script sets `mp_free_armor 2`; the sim now copies that. Confirm it is intended.
 
 ## Decisions log (why things are the way they are)
 
