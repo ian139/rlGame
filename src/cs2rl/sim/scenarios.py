@@ -47,10 +47,8 @@ FULL_ROUND_SCENARIOS: tuple[CombatScenario, ...] = (
         (_ct((-1634.0, 2600.0, 12.0), -20.0), _ct((-1958.0, 2913.0, 40.0), -35.0), _t((-1896.0, 1375.0, 44.0), 78.0), _t(T_SPAWNS[0], 90.0)), max_steps=720,
     ),
     # Retakes from spawn: defenders already on site, the ego arrives from CT spawn.
-    CombatScenario(
-        "sim_a_retake_from_spawn_2v2_ct", "skirmish", "de_dust2", "CT",
-        (_ct(CT_SPAWNS[2], 90.0), _ct(CT_SPAWNS[3], 90.0), _t((1120.0, 2600.0, 102.0), -135.0), _t((1180.0, 2900.0, 134.0), -110.0)), max_steps=720,
-    ),
+    # (An A retake from CT spawn was dropped: the scripted bots never reach each other there,
+    # so every round ran to the time limit.)
     CombatScenario(
         "sim_b_retake_from_spawn_2v2_ct", "skirmish", "de_dust2", "CT",
         (_ct(CT_SPAWNS[0], 180.0), _ct(CT_SPAWNS[1], 180.0), _t((-1634.0, 2600.0, 12.0), -20.0), _t((-1958.0, 2913.0, 40.0), -35.0)), max_steps=720,

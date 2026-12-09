@@ -1002,7 +1002,19 @@ impl BatchEnv {
                 if dist > self.sp.spot_max_dist {
                     continue;
                 }
-                let clear = pts.iter().any(|&pt| !self.world.occluded(eye, pt, BLOCK_VISION));
+                let mut clear = pts.iter().any(|&pt| !self.world.occluded(eye, pt, BLOCK_VISION));
+                if !clear && dist > 1.0 {
+                    // Partial exposure at a wall edge: a shoulder or the side of the head shows
+                    // although the body's centre line is hidden. In live duels 97% of the cases
+                    // the game called visible and the centre line missed had such a point clear.
+                    let side = v3(-to.y, to.x, 0.0).normalized();
+                    'edge: for &(k, off) in &[(1usize, 12.0f32), (1, -12.0), (0, 8.0), (0, -8.0), (2, 12.0), (2, -12.0)] {
+                        if !self.world.occluded(eye, pts[k] + side * off, BLOCK_VISION) {
+                            clear = true;
+                            break 'edge;
+                        }
+                    }
+                }
                 if !clear {
                     continue;
                 }

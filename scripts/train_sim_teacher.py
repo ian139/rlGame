@@ -23,15 +23,42 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from cs2rl.sim.env import GF, FastSimConfig, FastSimVecEnv, default_sim_scenarios
+from cs2rl.sim.env import GF, PF, FastSimConfig, FastSimVecEnv, default_sim_scenarios
 
 TRAINABLE_BUTTONS = (0, 1, 2, 3, 4, 5, 6, 7, 9)  # forward back left right jump duck walk fire reload
 EV_ROUND_END = 3
 
 
+def critic_state(env: FastSimVecEnv) -> np.ndarray:
+    """Privileged critic input: true state of every slot plus the episode clock, `[B, P*14+1]`."""
+    p = env.players
+    ego_team = p[:, :1, PF["team"]]
+    yaw = np.radians(p[..., PF["yaw"]])
+    feats = np.stack(
+        [
+            p[..., PF["alive"]], p[..., PF["health"]] / 100.0, (p[..., PF["team"]] == ego_team).astype(np.float32),
+            p[..., PF["pos"]] / 4096.0, p[..., PF["pos"] + 1] / 4096.0, p[..., PF["pos"] + 2] / 512.0,
+            p[..., PF["vel"]] / 250.0, p[..., PF["vel"] + 1] / 250.0, p[..., PF["vel"] + 2] / 250.0,
+            np.sin(yaw), np.cos(yaw), p[..., PF["pitch"]] / 90.0, p[..., PF["duck"]], p[..., PF["clip"]] / 30.0,
+        ],
+        axis=-1,
+    )  # fmt: skip
+    feats = feats * p[..., PF["active"], None]
+    clock = (env.globals[:, GF["step"]] / np.maximum(env.globals[:, GF["max_steps"]], 1.0))[:, None]
+    return np.concatenate([feats.reshape(len(p), -1), clock], axis=1).astype(np.float32)
+
+
 class TeacherPolicy(nn.Module):
-    def __init__(self, obs_dim: int, hidden: int = 256) -> None:
+    """Actor on the (legal or privileged) observation; the critic is shared with the actor
+    trunk, or with `critic_dim` set, a separate network on privileged state (asymmetric)."""
+
+    def __init__(self, obs_dim: int, hidden: int = 256, critic_dim: int | None = None) -> None:
         super().__init__()
+        self.critic_net = None
+        if critic_dim is not None:
+            self.critic_net = nn.Sequential(
+                nn.Linear(critic_dim, hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh(), nn.Linear(hidden, 1)
+            )
         self.trunk = nn.Sequential(
             nn.Linear(obs_dim, hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh()
         )
@@ -43,17 +70,18 @@ class TeacherPolicy(nn.Module):
             nn.init.normal_(head.weight, std=0.01)
             nn.init.zeros_(head.bias)
 
-    def dists(self, obs: torch.Tensor):
+    def dists(self, obs: torch.Tensor, cstate: torch.Tensor | None = None):
         h = self.trunk(obs)
+        value = self.value(h) if self.critic_net is None else self.critic_net(cstate)
         return (
             torch.distributions.Categorical(logits=self.pitch(h)),
             torch.distributions.Categorical(logits=self.yaw(h)),
             torch.distributions.Bernoulli(logits=self.buttons(h)),
-            self.value(h).squeeze(-1),
+            value.squeeze(-1),
         )
 
-    def act(self, obs: torch.Tensor, greedy: bool = False):
-        dp, dy, db, v = self.dists(obs)
+    def act(self, obs: torch.Tensor, cstate: torch.Tensor | None = None, greedy: bool = False):
+        dp, dy, db, v = self.dists(obs, cstate)
         if greedy:
             pitch, yaw, btn = dp.logits.argmax(-1), dy.logits.argmax(-1), (db.logits > 0).float()
         else:
@@ -61,8 +89,8 @@ class TeacherPolicy(nn.Module):
         logp = dp.log_prob(pitch) + dy.log_prob(yaw) + db.log_prob(btn).sum(-1)
         return pitch, yaw, btn, logp, v
 
-    def evaluate(self, obs, pitch, yaw, btn):
-        dp, dy, db, v = self.dists(obs)
+    def evaluate(self, obs, pitch, yaw, btn, cstate=None):
+        dp, dy, db, v = self.dists(obs, cstate)
         logp = dp.log_prob(pitch) + dy.log_prob(yaw) + db.log_prob(btn).sum(-1)
         ent = dp.entropy() + dy.entropy() + db.entropy().sum(-1)
         return logp, ent, v
@@ -114,6 +142,7 @@ class EpisodeStats:
         return {
             "episodes": n,
             "win_rate": self.wins / n,
+            "win_rate_se": float(np.sqrt(max(self.wins / n * (1 - self.wins / n), 1e-12) / n)),
             "loss_rate": self.losses / n,
             "timeout_rate": self.timeouts / n,
             "mean_return": float(np.mean(self.returns)),
@@ -128,7 +157,8 @@ def evaluate(env: FastSimVecEnv, policy: TeacherPolicy, device: torch.device, st
     for _ in range(steps):
         ego_team = env.globals[:, GF["ego_team"]].copy()
         with torch.no_grad():
-            pitch, yaw, btn, _, _ = policy.act(torch.from_numpy(obs).to(device))
+            cs = torch.from_numpy(critic_state(env)).to(device) if policy.critic_net is not None else None
+            pitch, yaw, btn, _, _ = policy.act(torch.from_numpy(obs).to(device), cs)
         obs, reward, term, trunc, _ = env.step(to_env_action(pitch, yaw, btn))
         stats.update(env, ego_team, reward, term, trunc)
     return stats.summary()
@@ -142,6 +172,9 @@ def main() -> None:
     ap.add_argument("--rollout", type=int, default=64)
     ap.add_argument("--kind", choices=["duel", "all", "full"], default="duel", help="full = 30-60 s sim rounds")
     ap.add_argument("--obs-mode", choices=["privileged", "legal"], default="privileged")
+    ap.add_argument("--asym-critic", action="store_true", help="critic sees privileged state, actor the observation")
+    ap.add_argument("--live-compat", action="store_true", help="blank features a live snapshot cannot supply")
+    ap.add_argument("--max-env-steps", type=float, default=float("inf"))
     ap.add_argument("--eval-only", type=str, default=None, help="checkpoint to evaluate instead of training")
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--gamma", type=float, default=0.995)
@@ -164,8 +197,11 @@ def main() -> None:
     else:
         scenarios = tuple(s for s in default_sim_scenarios() if args.kind == "all" or s.kind == "duel")
     names = tuple(s.name for s in scenarios)
-    env = FastSimVecEnv(FastSimConfig(num_envs=args.num_envs, scenarios=scenarios, seed=args.seed, obs_mode=args.obs_mode))
-    policy = TeacherPolicy(env.obs_dim).to(device)
+    params = {("sim", "obs_live_compat"): 1.0} if args.live_compat else {}
+    env = FastSimVecEnv(FastSimConfig(num_envs=args.num_envs, scenarios=scenarios, seed=args.seed, obs_mode=args.obs_mode, params=params))
+    env.reset(args.seed)
+    critic_dim = critic_state(env).shape[1] if args.asym_critic else None
+    policy = TeacherPolicy(env.obs_dim, critic_dim=critic_dim).to(device)
     if args.eval_only:
         policy.load_state_dict(torch.load(args.eval_only, map_location=device)["policy"])
         result = evaluate(env, policy, device, 1500, seed=10_000)
@@ -190,6 +226,7 @@ def main() -> None:
     btn_buf = torch.zeros((t, b, len(TRAINABLE_BUTTONS)), device=device)
     logp_buf = torch.zeros((t, b), device=device)
     val_buf = torch.zeros((t, b), device=device)
+    cs_buf = torch.zeros((t, b, critic_dim), device=device) if critic_dim else None
     rew_buf = torch.zeros((t, b), device=device)
     term_buf = torch.zeros((t, b), device=device)
     trunc_buf = torch.zeros((t, b), device=device)
@@ -197,14 +234,17 @@ def main() -> None:
     start = time.time()
     update = 0
     env_steps = 0
-    while time.time() - start < args.minutes * 60:
+    while time.time() - start < args.minutes * 60 and env_steps < args.max_env_steps:
         update += 1
         stats.reset()
         for i in range(t):
             obs = torch.from_numpy(obs_np).to(device)
             ego_team = env.globals[:, GF["ego_team"]].copy()
+            cs = torch.from_numpy(critic_state(env)).to(device) if critic_dim else None
             with torch.no_grad():
-                pitch, yaw, btn, logp, val = policy.act(obs)
+                pitch, yaw, btn, logp, val = policy.act(obs, cs)
+            if critic_dim:
+                cs_buf[i] = cs
             obs_np, reward, term, trunc, _ = env.step(to_env_action(pitch, yaw, btn))
             stats.update(env, ego_team, reward, term, trunc)
             obs_buf[i], pitch_buf[i], yaw_buf[i], btn_buf[i], logp_buf[i], val_buf[i] = obs, pitch, yaw, btn, logp, val
@@ -213,7 +253,8 @@ def main() -> None:
             trunc_buf[i] = torch.from_numpy(trunc.astype(np.float32)).to(device)
         env_steps += t * b
         with torch.no_grad():
-            _, _, _, last_val = policy.dists(torch.from_numpy(obs_np).to(device))
+            last_cs = torch.from_numpy(critic_state(env)).to(device) if critic_dim else None
+            _, _, _, last_val = policy.dists(torch.from_numpy(obs_np).to(device), last_cs)
             adv = torch.zeros((t, b), device=device)
             gae = torch.zeros(b, device=device)
             for i in reversed(range(t)):
@@ -230,12 +271,13 @@ def main() -> None:
         flat = lambda x: x.reshape(t * b, *x.shape[2:])  # noqa: E731
         f_obs, f_pitch, f_yaw, f_btn = flat(obs_buf), flat(pitch_buf), flat(yaw_buf), flat(btn_buf)
         f_logp, f_adv, f_ret = flat(logp_buf), flat(adv), flat(ret)
+        f_cs = flat(cs_buf) if critic_dim else None
         f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
         kls = []
         for _ in range(args.epochs):
             perm = torch.randperm(t * b, device=device)
             for mb in perm.chunk(args.minibatches):
-                logp, ent, val = policy.evaluate(f_obs[mb], f_pitch[mb], f_yaw[mb], f_btn[mb])
+                logp, ent, val = policy.evaluate(f_obs[mb], f_pitch[mb], f_yaw[mb], f_btn[mb], None if f_cs is None else f_cs[mb])
                 ratio = (logp - f_logp[mb]).exp()
                 pg = -torch.min(ratio * f_adv[mb], ratio.clamp(0.8, 1.2) * f_adv[mb]).mean()
                 vloss = 0.5 * (val - f_ret[mb]).pow(2).mean()

@@ -273,9 +273,14 @@ def spotted_agreement(env: FastSimVecEnv, eps: Sequence[LiveEpisode], fov_half_d
     eyes_a = np.array(eyes, dtype=np.float32)
     pts_a = np.array(points, dtype=np.float32)
     clear = np.zeros(len(live), dtype=bool)
-    for k in range(3):
+    to = pts_a[:, 1] - eyes_a
+    side = np.stack([-to[:, 1], to[:, 0], np.zeros(len(to), dtype=np.float32)], axis=1)
+    side /= np.maximum(np.linalg.norm(side, axis=1, keepdims=True), 1e-6)
+    # Same points as env.rs update_visibility: body centre line, then edge points.
+    for k, off in ((0, 0.0), (1, 0.0), (2, 0.0), (1, 12.0), (1, -12.0), (0, 8.0), (0, -8.0), (2, 12.0), (2, -12.0)):
         out = np.zeros(len(live), dtype=np.uint8)
-        env.core.occluded(np.ascontiguousarray(eyes_a), np.ascontiguousarray(pts_a[:, k]), BLOCK_VISION, out)
+        target = np.ascontiguousarray(pts_a[:, k] + side * off, dtype=np.float32)
+        env.core.occluded(np.ascontiguousarray(eyes_a), target, BLOCK_VISION, out)
         clear |= out == 0
     sim = clear & np.array(in_cone)
     live_a = np.array(live)

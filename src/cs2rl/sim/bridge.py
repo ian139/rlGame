@@ -88,14 +88,20 @@ class LiveObsBridge:
         """Ego observations `[num_envs, obs_dim]` for one snapshot per env.
 
         `steps[b]` is the episode step of the snapshot (0 for the reset snapshot) and
-        `new_episode[b]` must be True on each episode's first snapshot.
+        `new_episode[b]` must be True on each episode's first snapshot, where
+        `participants[b]` (the live slots that belong to the scenario) is required.
         """
         if not (len(snapshots) == len(ego_slots) == len(steps) == len(max_steps) == len(new_episode) == self.num_envs):
             raise ValueError("one snapshot, ego slot, step, step limit and episode flag per env is required")
         self._players[:] = 0.0
         for b, snap in enumerate(snapshots):
             if new_episode[b]:
-                self._slots[b] = self._assign_slots(snap, int(ego_slots[b]), None if participants is None else participants[b])
+                part = None if participants is None else participants[b]
+                if part is None:
+                    # The fleet's reset snapshot still holds the surplus bots, so guessing the
+                    # participants from who is alive silently builds the wrong observation.
+                    raise ValueError(f"env {b}: participants (the scenario's live slots) are required on an episode's first snapshot")
+                self._slots[b] = self._assign_slots(snap, int(ego_slots[b]), part)
                 self._clip[b] = {}
             if not self._slots[b]:
                 raise ValueError(f"env {b}: observe called before an episode's first snapshot")

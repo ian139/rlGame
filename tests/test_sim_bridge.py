@@ -31,7 +31,7 @@ def rollout_feature_gaps(scenario_names: tuple[str, ...], obs_mode: str, steps: 
     live = np.ones(n, dtype=bool)
     for step in range(steps + 1):
         snaps = [env.to_live_snapshot(b) for b in range(n)]
-        got = bridge.observe(snaps, [0] * n, [step] * n, env.globals[:, GF["max_steps"]].astype(int), [step == 0] * n)
+        got = bridge.observe(snaps, [0] * n, [step] * n, env.globals[:, GF["max_steps"]].astype(int), [step == 0] * n, [range(env.max_players)] * n)
         gaps.append(np.abs(got - obs)[live])
         buttons = (rng.random((n, env.max_players, 12)) < 0.3).astype(np.float32)
         buttons[..., [8, 10, 11]] = 0
@@ -68,4 +68,10 @@ def test_bridge_orders_slots_ego_then_teammates_then_enemies_and_checks_inputs()
     with pytest.raises(ValueError, match="before an episode"):
         LiveObsBridge(1, 4).observe([snap], [0], [5], [320], [False])
     with pytest.raises(ValueError, match="exceed"):
-        LiveObsBridge(1, 2).observe([snap], [0], [0], [320], [True])
+        LiveObsBridge(1, 2).observe([snap], [0], [0], [320], [True], [range(4)])
+    with pytest.raises(ValueError, match="participants"):
+        LiveObsBridge(1, 4).observe([snap], [0], [0], [320], [True])
+    # Only the named participants take slots: a 1v1 inside a server that holds four players.
+    duel = LiveObsBridge(1, 2)
+    duel.observe([snap], [0], [0], [320], [True], [[0, 3]])
+    assert duel._slots[0] == [0, 3]

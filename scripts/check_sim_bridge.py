@@ -47,7 +47,7 @@ def sim_gaps(obs_mode: str, n: int, steps: int, seed: int) -> tuple[np.ndarray, 
     live = np.ones(n, dtype=bool)
     for step in range(steps + 1):
         snaps = [env.to_live_snapshot(b) for b in range(n)]
-        got = bridge.observe(snaps, [0] * n, [step] * n, env.globals[:, GF["max_steps"]].astype(int), [step == 0] * n)
+        got = bridge.observe(snaps, [0] * n, [step] * n, env.globals[:, GF["max_steps"]].astype(int), [step == 0] * n, [range(env.max_players)] * n)
         gaps.append((got - obs)[live])
         buttons = (rng.random((n, 12)) < 0.3).astype(np.float32)
         buttons[:, [8, 10, 11]] = 0
