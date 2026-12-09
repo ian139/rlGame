@@ -1,18 +1,42 @@
 # rlGame (cs2rl)
 
-Multi-agent action modeling, offline RL, and synchronized multi-view world modeling on [CounterStrike-Dataset](https://huggingface.co/datasets/ArnieRamesh/CounterStrike-Dataset) (`CounterStrike-0.1K` / `CounterStrike-1K` / `CounterStrike-25K`).
+A pixel-only Counter-Strike 2 agent: it sees the game screen, moves the mouse and presses keys, and is trained from human gameplay, a scripted and sim-trained teacher, and the live game.
 
-## Goals
+## Goal
 
-Two research tracks built on a single shared data and representation backbone:
+An agent that holds up against real human players and plays like a good player in its own right, without looking like a bot. Built-in bots are a measuring stick along the way. Dust II first, all maps eventually.
 
-1. **Track 1 (Primary): Visual Action Model + Offline RL.** Address OpenP2P's zero-damage imitation result by pairing event-balanced sampling, 16 Hz factorized mouse/button heads (`max_yaw_deg=90, mu=80`), training-only auxiliary grounding (unoccluded 2D enemy boxes and max-pooled enemy masks, with no state shortcut), and advantage-weighted behavioral cloning (AWR + BC anchor) backed by a privileged 10-player `(V, Q)` IQL critic.
-2. **Track 2 (Secondary): Synchronized Multi-View World Model.** Train an action- and camera-conditioned factorized `FactDiT` + Diffusion Forcing latent world model over synchronized multi-POV gameplay (`V = 2..10`) at `256x144` @ 8 Hz using `cameras.parquet` anchor-relative Plucker rays, `fx` zoom, masks, and `recon` 16-bit depth.
+## How it is built
 
-## Compute Split
+One policy (`VisualActionPolicy`: DINOv2-S vision backbone, a causal temporal transformer over 16 frames at 16 Hz, binned mouse pitch/yaw, 12 buttons, weapon selection; about 35M parameters) trained in three stages that feed each other:
 
-- **Local (Apple M5 Ultra, 96 GB MPS, 0 CU):** development, dataset verification, DuckDB scenario mining, Stage 1 Parquet-only privileged `(V, Q)` IQL critic training, compact H.264/NPZ shard packing, and Stage 2a Dust II ablations (`ViT-S`).
-- **Cloud (Google Colab, 2,000 CU, A100/H100):** Stage 2b full 8-map `1k` policy + AWR training and Stage 3 single- and multi-POV `FactDiT` world models with asynchronous Drive checkpointing and resume.
+1. **Human-data pretraining.** Imitation of professional gameplay from [CounterStrike-Dataset](https://huggingface.co/datasets/ArnieRamesh/CounterStrike-Dataset) (`1k` across eight maps, `10k` Dust II), with the previous-action input disabled, outcome-weighted steps and expected-value aim decoding so the model learns to act from what it sees. Runs on the university HPC cluster.
+2. **Live fine-tuning.** DAgger on real CS2 clients: a teacher that only uses what a player could know labels every frame, the student plays part of the time, and labelled data accumulates across runs. Clients run HUD-free to match the dataset. Checkpoints are compared with an interleaved A/B evaluation (`scripts/eval_ab.py`), 256 or more episodes per arm.
+3. **Fast simulator.** A headless Rust simulator of CS2 movement, line of sight and combat (`rust/cs2sim_core`, hundreds of thousands of env-steps per second), validated against live recordings. It produces the teachers (scripted, and learned by self-play), serves as a quick lab for training recipes, and connects to the live game through an observation bridge.
+
+Earlier offline work in this repo, still used: a privileged state critic, a multi-view latent world model and a replay sandbox (see "Offline stages" below).
+
+## Layout
+
+| Path | What it holds |
+|---|---|
+| `src/cs2rl/models` | Policy, action space, critic, world model |
+| `src/cs2rl/data`, `src/cs2rl/train` | Dataset reader, shard packing, offline training |
+| `src/cs2rl/live` | Live CS2 environment, bridge protocol, DAgger, PPO, scenarios |
+| `src/cs2rl/sim`, `rust/cs2sim_core` | Fast simulator, scripted teachers, live bridge, human-prior experiments |
+| `cs2_plugin` | Server plugin that exposes game state to the trainer |
+| `scripts` | Training, evaluation, fleet launch and provisioning, sim checks |
+| `configs` | Training and environment configs |
+| `docs` | Design notes: `gamesense_roadmap.md`, `stage4_dreamed_rl_env.md` |
+| `TODO.md` | Current goals, priorities, results and decisions for every agent thread |
+
+Status lives in `TODO.md`, not here.
+
+## Compute
+
+- **Local (Apple Silicon, MPS):** development, tests, the fast simulator and its training runs.
+- **HPC cluster (Slurm):** dataset packing and human-data pretraining.
+- **Rented GPU box (short sessions):** live CS2 clients for evaluation and DAgger; provisioned by `scripts/provision_vast_fleet.sh` and destroyed when idle.
 
 On Apple Silicon MPS (PyTorch 2.15), always set both watermarks together so oversize allocations fail fast rather than wiring unified memory:
 
@@ -20,7 +44,7 @@ On Apple Silicon MPS (PyTorch 2.15), always set both watermarks together so over
 PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.25 PYTORCH_MPS_LOW_WATERMARK_RATIO=0.15 uv run python scripts/verify_data.py
 ```
 
-## Milestones
+## Offline stages
 
 | Stage | Scope | Pass bar |
 |---|---|---|
@@ -48,6 +72,10 @@ uv run pytest -n auto
 PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.25 PYTORCH_MPS_LOW_WATERMARK_RATIO=0.15 \
   uv run python scripts/verify_data.py --release recon --map de_dust2 --skip-depth
 ```
+
+## Data licence
+
+CounterStrike-Dataset is CC BY-NC 4.0 (non-commercial research); Valve retains rights to the game assets.
 
 ## References
 
