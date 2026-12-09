@@ -188,7 +188,7 @@ def main() -> None:
     ap.add_argument("--minutes", type=float, default=15.0)
     ap.add_argument("--num-envs", type=int, default=4096)
     ap.add_argument("--rollout", type=int, default=64)
-    ap.add_argument("--kind", choices=["duel", "all", "full"], default="duel", help="full = 30-60 s sim rounds")
+    ap.add_argument("--kind", choices=["duel", "all", "full", "evalv2"], default="duel", help="full = 30-60 s sim rounds; evalv2 = the live eval set v2 (retakes as elimination) plus the other short scenarios")
     ap.add_argument("--obs-mode", choices=["privileged", "legal"], default="privileged")
     ap.add_argument("--asym-critic", action="store_true", help="critic sees privileged state, actor the observation")
     ap.add_argument("--live-compat", action="store_true", help="blank features a live snapshot cannot supply")
@@ -223,10 +223,20 @@ def main() -> None:
             if not np.isfinite(args.max_env_steps):
                 raise SystemExit("--curriculum needs --max-env-steps to schedule its phases")
             scenarios = (*FULL_ROUND_SCENARIOS, *default_sim_scenarios())
+    elif args.kind == "evalv2":
+        from cs2rl.sim.scenarios import EVAL_V2_SCENARIOS
+
+        extra = tuple(s for s in default_sim_scenarios() if s.name not in {e.name for e in EVAL_V2_SCENARIOS})
+        scenarios = (*EVAL_V2_SCENARIOS, *extra)
     else:
         scenarios = tuple(s for s in default_sim_scenarios() if args.kind == "all" or s.kind == "duel")
     names = tuple(s.name for s in scenarios)
-    eval_names = tuple(s.name for s in scenarios if s.name.startswith("sim_")) if args.kind == "full" else names
+    if args.kind == "full":
+        eval_names = tuple(n for n in names if n.startswith("sim_"))
+    elif args.kind == "evalv2":
+        eval_names = tuple(s.name for s in EVAL_V2_SCENARIOS)
+    else:
+        eval_names = names
     short_names = tuple(n for n in names if n not in eval_names)
     params = {("sim", "obs_live_compat"): 1.0} if args.live_compat else {}
     if args.timeout_penalty:
@@ -234,7 +244,12 @@ def main() -> None:
     if args.nav_shaping_coef:
         params[("sim", "nav_shaping_coef")] = args.nav_shaping_coef
         params[("sim", "nav_shaping_gamma")] = args.gamma
-    env = FastSimVecEnv(FastSimConfig(num_envs=args.num_envs, scenarios=scenarios, seed=args.seed, obs_mode=args.obs_mode, params=params))
+    env = FastSimVecEnv(
+        FastSimConfig(
+            num_envs=args.num_envs, scenarios=scenarios, seed=args.seed, obs_mode=args.obs_mode, params=params,
+            retakes_as_elimination=args.kind == "evalv2",
+        )
+    )
     env.reset(args.seed)
     critic_dim = critic_state(env).shape[1] if args.asym_critic else None
     policy = TeacherPolicy(env.obs_dim, critic_dim=critic_dim).to(device)

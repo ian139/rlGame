@@ -114,6 +114,9 @@ class FastSimConfig:
     ego_teamkill: float = -1.0
     terminate_on_ego_death: bool = True
     auto_reset: bool = True
+    # Play retake scenarios as elimination only (the simulator has no bomb). Off by default so a
+    # caller cannot mistake a retake here for the live one.
+    retakes_as_elimination: bool = False
     # Apply FITTED_PARAMS on top of the core defaults (off only to measure the unfitted core).
     use_fitted: bool = True
     # Extra core parameters as {(group, name): value}, groups move/sim/reward/bot/combat.
@@ -135,7 +138,7 @@ class FastSimVecEnv:
             else default_sim_scenarios()
         )
         unsupported = [s.name for s in self.scenarios if s.kind == "retake"]
-        if unsupported:
+        if unsupported and not self.cfg.retakes_as_elimination:
             raise ValueError(f"retake scenarios need bomb rules, which the simulator lacks: {unsupported}")
         self.action_space = ActionSpace()
         self.num_envs = int(self.cfg.num_envs)
