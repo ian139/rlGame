@@ -4375,3 +4375,31 @@ def test_teacher_v2_walking_deadband_pitch_cap_and_nav_corner(
 
 
 
+
+
+def test_decode_eval_action_expected_aim_picks_bin_nearest_expected_angle() -> None:
+    centers = torch.tensor([-10.0, -1.0, 0.0, 1.0, 10.0])
+    # Bimodal aim: argmax picks +10, but the expected angle is near +1.
+    logits = torch.log(torch.tensor([[0.0001, 0.30, 0.10, 0.20, 0.3999]]))
+    outputs = {
+        "pitch_logits": logits.clone(),
+        "yaw_logits": logits.clone(),
+        "button_logits": torch.zeros(1, 12),
+        "weapon_logits": torch.zeros(1, 6),
+    }
+    greedy = decode_eval_action(outputs)
+    assert int(greedy["yaw_bin"]) == 4
+    ev = decode_eval_action(
+        outputs, aim_mode="expected", pitch_centers=centers, yaw_centers=centers
+    )
+    expected_angle = float(torch.softmax(logits, -1) @ centers)
+    nearest = int((centers - expected_angle).abs().argmin())
+    assert int(ev["yaw_bin"]) == nearest == 3 and int(ev["pitch_bin"]) == nearest
+    # Buttons and fire are unchanged by the aim mode.
+    assert torch.equal(ev["buttons"], greedy["buttons"])
+    with pytest.raises(ValueError):
+        decode_eval_action(outputs, aim_mode="expected")
+    with pytest.raises(ValueError):
+        decode_eval_action(
+            outputs, aim_mode="mean", pitch_centers=centers, yaw_centers=centers
+        )

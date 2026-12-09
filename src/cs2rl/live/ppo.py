@@ -134,6 +134,7 @@ class OnlinePPOConfig:
     eval_aim_deterministic: bool = True
     eval_aim_temperature: float = EVAL_AIM_TEMPERATURE
     eval_fire_threshold: float = EVAL_FIRE_THRESHOLD
+    eval_aim_mode: str = "argmax"  # "expected": nearest bin to the expected aim angle
     eval_seed: int = 12345
     seed: int = 42
 
@@ -308,11 +309,18 @@ def decode_eval_action(
     aim_deterministic: bool = True,
     aim_temperature: float = EVAL_AIM_TEMPERATURE,
     fire_threshold: float = EVAL_FIRE_THRESHOLD,
+    aim_mode: str = "argmax",
+    pitch_centers: torch.Tensor | None = None,
+    yaw_centers: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """The one eval decoder behind every gate number (PPO eval, DAgger eval, eval reels).
 
     Buttons threshold at 0.5, fire at `fire_threshold`, aim is greedy (or sampled at
     `aim_temperature` when `aim_deterministic` is off), and non-combat heads are masked.
+
+    `aim_mode="expected"` replaces the aim bins with the bin nearest the distribution's expected
+    angle (`softmax(logits) @ bin_centers`), for checkpoints whose aim distributions are broad or
+    multi-modal (human-data pretraining). It needs the action space's bin centres.
     """
     action, _ = sample_factorized_action(
         outputs,
@@ -322,6 +330,19 @@ def decode_eval_action(
         aim_temperature=aim_temperature,
         fire_threshold=fire_threshold,
     )
+    if aim_mode == "expected":
+        if pitch_centers is None or yaw_centers is None:
+            raise ValueError("aim_mode='expected' needs pitch_centers and yaw_centers")
+        for bin_key, logits_key, centers in (
+            ("pitch_bin", "pitch_logits", pitch_centers),
+            ("yaw_bin", "yaw_logits", yaw_centers),
+        ):
+            logits = outputs[logits_key].float()
+            c = centers.to(device=logits.device, dtype=torch.float32)
+            expected = torch.softmax(logits, dim=-1) @ c
+            action[bin_key] = (c - expected.unsqueeze(-1)).abs().argmin(dim=-1)
+    elif aim_mode != "argmax":
+        raise ValueError(f"Unknown aim_mode {aim_mode!r} (expected 'argmax' or 'expected')")
     return action
 
 
@@ -1009,6 +1030,12 @@ class OnlinePPOTrainer:
                 self.vec_env.set_norm_stats(norm_stats)
 
         self.action_space = ActionSpace(self.policy.cfg.action_space)
+        self._pitch_centers_t = torch.as_tensor(
+            self.action_space.pitch_centers, dtype=torch.float32, device=self.device
+        )
+        self._yaw_centers_t = torch.as_tensor(
+            self.action_space.yaw_centers, dtype=torch.float32, device=self.device
+        )
         self.vec_env.set_action_space(self.action_space)
 
         backbone_params: list[nn.Parameter] = []
@@ -1515,6 +1542,9 @@ class OnlinePPOTrainer:
                 aim_deterministic=self.cfg.eval_aim_deterministic,
                 aim_temperature=self.cfg.eval_aim_temperature,
                 fire_threshold=self.cfg.eval_fire_threshold,
+                aim_mode=self.cfg.eval_aim_mode,
+                pitch_centers=self._pitch_centers_t,
+                yaw_centers=self._yaw_centers_t,
             )
             group_lp_t = torch.zeros((bsz, NUM_ACTION_GROUPS), device=self.device)
         else:

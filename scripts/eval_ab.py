@@ -683,6 +683,19 @@ def main() -> None:
         required=True,
         help="Checkpoint B path, 'teacher', 'teacher:occluded', 'teacher:v2', 'teacher:v2:occluded', 'sim_scripted', 'sim_scripted:v2', or 'sim_teacher:<path>'",
     )
+    for arm in ("a", "b"):
+        ap.add_argument(
+            f"--aim-mode-{arm}",
+            choices=["argmax", "expected"],
+            default="argmax",
+            help=f"Aim decoder for checkpoint arm {arm.upper()} (expected: nearest bin to the expected angle)",
+        )
+        ap.add_argument(
+            f"--fire-threshold-{arm}",
+            type=float,
+            default=0.35,
+            help=f"Fire probability threshold for checkpoint arm {arm.upper()}",
+        )
     ap.add_argument("--label-a", default="A")
     ap.add_argument("--label-b", default="B")
     ap.add_argument("--num-workers", type=int, default=10)
@@ -770,7 +783,7 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    def _make_trainer(ckpt: str) -> Any:
+    def _make_trainer(ckpt: str, aim_mode: str = "argmax", fire_threshold: float = 0.35) -> Any:
         if ckpt == "teacher":
             return TeacherEvalRunner(vec_env, allow_occluded_oracle=False)
         if ckpt == "teacher:occluded":
@@ -804,12 +817,16 @@ def main() -> None:
             compile_backbone=False,
             combat_action_mask=True,
             eval_aim_deterministic=True,
-            eval_fire_threshold=0.35,
+            eval_fire_threshold=float(fire_threshold),
+            eval_aim_mode=str(aim_mode),
             eval_seed=int(args.seed),
         )
         return OnlinePPOTrainer(vec_env, ppo_cfg, device=device)
 
-    trainers = {"A": _make_trainer(args.ckpt_a), "B": _make_trainer(args.ckpt_b)}
+    trainers = {
+        "A": _make_trainer(args.ckpt_a, args.aim_mode_a, args.fire_threshold_a),
+        "B": _make_trainer(args.ckpt_b, args.aim_mode_b, args.fire_threshold_b),
+    }
 
     report: dict[str, Any] = {
         "eval_set": eval_set,
@@ -823,6 +840,10 @@ def main() -> None:
         "repeats": int(args.repeats),
         "block_repeats": int(args.block_repeats),
         "scenarios": [s.name for s in scenarios],
+        "decoder": {
+            "A": {"aim_mode": args.aim_mode_a, "fire_threshold": float(args.fire_threshold_a)},
+            "B": {"aim_mode": args.aim_mode_b, "fire_threshold": float(args.fire_threshold_b)},
+        },
         "eval_config": {
             "combat_action_mask": True,
             "eval_aim_deterministic": True,
