@@ -101,6 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-sample-weight", type=float, default=None)
     parser.add_argument("--unmatched-weight", type=float, default=None)
     parser.add_argument("--use-batch-adv-stats", action="store_true")
+    parser.add_argument("--aim-horizon-steps", type=int, default=None)
+    parser.add_argument("--outcome-weight-sidecar", default=None)
     return parser
 
 
@@ -142,6 +144,8 @@ def _collect_overrides(args: argparse.Namespace) -> dict[str, Any]:
         ("bc_anchor_alpha", args.bc_anchor_alpha),
         ("max_sample_weight", args.max_sample_weight),
         ("unmatched_weight", args.unmatched_weight),
+        ("aim_horizon_steps", args.aim_horizon_steps),
+        ("outcome_weight_sidecar", args.outcome_weight_sidecar),
     )
     for k, v in pairs:
         if v is not None:

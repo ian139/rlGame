@@ -78,6 +78,7 @@ _DEFAULT_POLICY_CONFIG: dict[str, Any] = {
         "stride_frames": 32,
         "crop_steps": None,
         "crop_mode": "event_jitter",
+        "aim_horizon_steps": 1,
         "width": 448,
         "height": 252,
         "ring_shards": 2,
@@ -160,6 +161,7 @@ _DEFAULT_POLICY_CONFIG: dict[str, Any] = {
         "warmup_steps": 500,
         "precision": "bf16",
         "augment": False,
+        "outcome_weight_sidecar": None,
         "save_every_seconds": 900.0,
         "eval_every_steps": 2000,
         "keep_last": 4,
@@ -295,6 +297,8 @@ def resolve_policy_config(
         "shards_dir": ("data", "shards_dir"),
         "ring_shards": ("sampler", "ring_shards"),
         "cache_shards": ("data", "cache_shards"),
+        "aim_horizon_steps": ("data", "aim_horizon_steps"),
+        "outcome_weight_sidecar": ("train", "outcome_weight_sidecar"),
         "backbone": ("model", "backbone"),
         "pretrained": ("model", "pretrained"),
         "img_height": ("model", "img_height"),
@@ -1615,6 +1619,25 @@ def train_policy_from_datasets(
                 "AWR is enabled (variant 'c'), but neither adv_sidecar nor awr.advantage_sidecar was provided."
             )
 
+    ow_lookup: dict[tuple[str, int, int, int], float] | None = None
+    ow_path_raw = train_cfg.get("outcome_weight_sidecar")
+    if ow_path_raw is not None and str(ow_path_raw).strip():
+        ow_path = Path(str(ow_path_raw))
+        if not ow_path.exists():
+            raise FileNotFoundError(f"Outcome weight sidecar not found: {ow_path}")
+        ow_tbl = pq.read_table(ow_path, columns=["match_id", "round_idx", "player_id", "tick", "weight"])
+        ow_lookup = {
+            (str(m), int(r), int(p), int(t)): float(w)
+            for m, r, p, t, w in zip(
+                ow_tbl["match_id"].to_pylist(),
+                ow_tbl["round_idx"].to_pylist(),
+                ow_tbl["player_id"].to_pylist(),
+                ow_tbl["tick"].to_pylist(),
+                ow_tbl["weight"].to_pylist(),
+            )
+        }
+        logger.info("Loaded outcome weight sidecar %s (%d rows).", ow_path, len(ow_lookup))
+
     optimizer = _build_policy_optimizer(
         policy,
         lr=float(train_cfg.get("lr", 1e-4)),
@@ -2042,6 +2065,7 @@ def train_policy_from_datasets(
                         batch = _apply_policy_augment(batch)
 
                     awr_weights: torch.Tensor | None = None
+                    eff_max_sample_weight = float(awr_cfg.get("max_sample_weight", 20.0))
                     if use_awr:
                         assert adv_sidecar is not None
                         joined = join_batch_advantages(
@@ -2060,12 +2084,34 @@ def train_policy_from_datasets(
                             sidecar_mean=adv_sidecar.mean,
                             sidecar_std=adv_sidecar.std,
                             beta=float(awr_cfg.get("beta", 3.0)),
-                            max_sample_weight=float(awr_cfg.get("max_sample_weight", 20.0)),
+                            max_sample_weight=eff_max_sample_weight,
                             standardize_advantages=bool(awr_cfg.get("standardize_advantages", True)),
                             use_batch_stats=bool(awr_cfg.get("use_batch_stats", False)),
                             advantage_eps=float(awr_cfg.get("advantage_eps", 1.0e-6)),
                             unmatched_weight=float(awr_cfg.get("unmatched_weight", 1.0)),
                         ).to(device=dev, dtype=torch.float32, non_blocking=non_blocking)
+                    elif ow_lookup is not None:
+                        vf_shape = tuple(batch["valid_frames"].shape)
+                        w_arr = np.ones(vf_shape, dtype=np.float32)
+                        mids = raw_batch["match_id"]
+                        ridxs = raw_batch["round_idx"].tolist() if torch.is_tensor(raw_batch["round_idx"]) else raw_batch["round_idx"]
+                        pids = raw_batch["player_ids"].cpu().numpy()
+                        ticks = raw_batch["ticks"].cpu().numpy()
+                        b_sz = len(mids)
+                        for bi in range(b_sz):
+                            mid_s = str(mids[bi])
+                            ri = int(ridxs[bi])
+                            if len(vf_shape) == 3:
+                                for vi in range(vf_shape[1]):
+                                    pi = int(pids[bi, vi])
+                                    for ti in range(vf_shape[2]):
+                                        w_arr[bi, vi, ti] = ow_lookup.get((mid_s, ri, pi, int(ticks[bi, ti])), 1.0)
+                            else:
+                                pi = int(pids[bi, 0]) if pids.ndim >= 2 else int(pids[bi])
+                                for ti in range(vf_shape[1]):
+                                    w_arr[bi, ti] = ow_lookup.get((mid_s, ri, pi, int(ticks[bi, ti])), 1.0)
+                        awr_weights = torch.from_numpy(w_arr).to(device=dev, dtype=torch.float32, non_blocking=non_blocking)
+                        eff_max_sample_weight = 100.0
 
                     prev_action = shift_prev_action(batch["actions"], batch["valid_frames"])
                     ctx = (
@@ -2087,7 +2133,7 @@ def train_policy_from_datasets(
                         button_pos_weight_cap=button_pos_weight_cap,
                         weapon_noop_weight=weapon_noop_weight,
                         awr_weights=awr_weights,
-                        max_sample_weight=float(awr_cfg.get("max_sample_weight", 20.0)),
+                        max_sample_weight=eff_max_sample_weight,
                         bc_anchor_alpha=float(awr_cfg.get("bc_anchor_alpha", 0.0)) if use_awr else 0.0,
                         aux_weights=aux_cfg if use_aux else {"enabled": False},
                     )
@@ -2262,12 +2308,14 @@ def train_policy(
     crop_steps_raw = data_cfg.get("crop_steps")
     crop_steps = int(crop_steps_raw) if crop_steps_raw is not None else None
     crop_mode = str(data_cfg.get("crop_mode", "event_jitter"))
+    aim_horizon_steps = int(data_cfg.get("aim_horizon_steps", 1))
     eff_shards_dir = Path(data_cfg["shards_dir"])
     train_ds = PackedShardDataset(
         eff_shards_dir,
         cache_shards=cache_shards,
         crop_steps=crop_steps,
         crop_mode=crop_mode,
+        aim_horizon_steps=aim_horizon_steps,
     )
     val_ds = (
         PackedShardDataset(
@@ -2275,6 +2323,7 @@ def train_policy(
             cache_shards=cache_shards,
             crop_steps=crop_steps,
             crop_mode="center",
+            aim_horizon_steps=aim_horizon_steps,
         )
         if val_shards_dir is not None
         else None
@@ -2319,8 +2368,12 @@ def load_policy_checkpoint(
         raise ValueError(f"Checkpoint {ckpt_path} has invalid config type {type(raw_cfg)!r}.")
     if "model" in raw_cfg and isinstance(raw_cfg["model"], dict):
         raw_cfg["model"]["pretrained"] = False
+        if "spatial_aim_proj.weight" not in payload["model"]:
+            raw_cfg["model"]["use_spatial_aim_readout"] = False
     else:
         raw_cfg["pretrained"] = False
+        if "spatial_aim_proj.weight" not in payload["model"]:
+            raw_cfg["use_spatial_aim_readout"] = False
 
     policy, policy_cfg = build_policy_from_config(raw_cfg)
     policy.load_state_dict(payload["model"], strict=True)

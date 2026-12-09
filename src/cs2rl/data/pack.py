@@ -978,6 +978,7 @@ class PackedShardDataset(Dataset):
         cache_shards: int = 2,
         crop_steps: int | None = None,
         crop_mode: str = "random",
+        aim_horizon_steps: int = 1,
     ):
         self.shard_root = Path(shard_dir).resolve()
         self.manifest = pd.read_parquet(self.shard_root / "manifest.parquet").reset_index(drop=True)
@@ -986,6 +987,11 @@ class PackedShardDataset(Dataset):
         if crop_mode not in ("random", "center", "event_jitter"):
             raise ValueError(f"Unsupported crop_mode: {crop_mode!r}")
         self.crop_mode = crop_mode
+        self.aim_horizon_steps = max(1, int(aim_horizon_steps))
+        self._action_space = None
+        if self.aim_horizon_steps > 1:
+            from cs2rl.models.action_space import ActionSpace
+            self._action_space = ActionSpace()
         self._cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     def __len__(self) -> int:
@@ -1030,7 +1036,7 @@ class PackedShardDataset(Dataset):
         labels = entry["labels"]
 
         if self.crop_steps is not None and 0 < self.crop_steps < t:
-            max_off = t - self.crop_steps
+            max_off = max(0, t - self.crop_steps - (self.aim_horizon_steps - 1))
             if self.crop_mode == "center":
                 t0 = max_off // 2
             elif self.crop_mode == "event_jitter":
@@ -1040,6 +1046,8 @@ class PackedShardDataset(Dataset):
                     center = t // 2
                     lo = max(0, center - self.crop_steps + 1)
                     hi = min(max_off, center)
+                    if hi < lo:
+                        lo = hi
                     t0 = int(torch.randint(lo, hi + 1, (1,)).item())
                 else:
                     t0 = int(torch.randint(0, max_off + 1, (1,)).item())
@@ -1047,6 +1055,7 @@ class PackedShardDataset(Dataset):
                 t0 = int(torch.randint(0, max_off + 1, (1,)).item())
             tsl = slice(t0, t0 + self.crop_steps)
         else:
+            t0 = 0
             tsl = slice(None)
 
         out: dict[str, Any] = {
@@ -1081,6 +1090,29 @@ class PackedShardDataset(Dataset):
             for k in labels
             if k.startswith("actions__")
         }
+        if actions and self.aim_horizon_steps > 1 and self._action_space is not None:
+            # Sum delta_pitch / delta_yaw over the next H valid alive frames (aim-only; fire & buttons unchanged).
+            h_steps = self.aim_horizon_steps
+            full_vf = labels["valid_frames"][local_i].astype(np.bool_)
+            full_dp = labels["actions__delta_pitch"][local_i].astype(np.float32)
+            full_dy = labels["actions__delta_yaw"][local_i].astype(np.float32)
+            crop_len = int(actions["delta_pitch"].shape[-1])
+            sum_dp = np.zeros((v, crop_len), dtype=np.float32)
+            sum_dy = np.zeros((v, crop_len), dtype=np.float32)
+            for k_off in range(h_steps):
+                end_idx = min(t, t0 + crop_len + k_off)
+                avail = end_idx - (t0 + k_off)
+                if avail <= 0:
+                    continue
+                vf_k = full_vf[:, t0 + k_off : end_idx]
+                sum_dp[:, :avail] += np.where(vf_k, full_dp[:, t0 + k_off : end_idx], 0.0)
+                sum_dy[:, :avail] += np.where(vf_k, full_dy[:, t0 + k_off : end_idx], 0.0)
+            p_bins = self._action_space.encode_pitch(sum_dp)
+            y_bins = self._action_space.encode_yaw(sum_dy)
+            actions["delta_pitch"] = torch.from_numpy(sum_dp)
+            actions["delta_yaw"] = torch.from_numpy(sum_dy)
+            actions["pitch_bin"] = torch.from_numpy(p_bins.astype(np.int64))
+            actions["yaw_bin"] = torch.from_numpy(y_bins.astype(np.int64))
         if actions:
             out["actions"] = actions
 

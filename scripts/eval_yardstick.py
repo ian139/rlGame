@@ -387,7 +387,7 @@ def evaluate_yardstick(
     decoder_specs: tuple[tuple[str, str, float], ...] = (
         ("expected_f035", "expected", 0.35),
         ("argmax_f035", "argmax", 0.35),
-        ("sample_t035_f035", "sample_t035", 0.35),
+        ("sample_t025_f035", "sample_t025", 0.35),
         ("expected_f020", "expected", 0.20),
         ("expected_f050", "expected", 0.50),
     )
@@ -480,8 +480,8 @@ def evaluate_yardstick(
                 y_log = out["yaw_logits"][0].float()
                 p_probs = torch.softmax(p_log, dim=-1).cpu().numpy()
                 y_probs = torch.softmax(y_log, dim=-1).cpu().numpy()
-                p_probs_t = torch.softmax(p_log / 0.35, dim=-1).cpu().numpy()
-                y_probs_t = torch.softmax(y_log / 0.35, dim=-1).cpu().numpy()
+                p_probs_t = torch.softmax(p_log / 0.25, dim=-1).cpu().numpy()
+                y_probs_t = torch.softmax(y_log / 0.25, dim=-1).cpu().numpy()
                 b_probs = torch.sigmoid(out["button_logits"][0].float()).cpu().numpy()
 
                 dp_exp[t0:t1] = p_probs @ action_space.pitch_centers
@@ -498,7 +498,7 @@ def evaluate_yardstick(
             aim_map = {
                 "expected": (dp_exp, dy_exp),
                 "argmax": (dp_arg, dy_arg),
-                "sample_t035": (dp_smp, dy_smp),
+                "sample_t025": (dp_smp, dy_smp),
             }
             for suffix, aim_mode, fire_thr in decoder_specs:
                 p_dp_dec, p_dy_dec = aim_map[aim_mode]
