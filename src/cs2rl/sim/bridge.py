@@ -133,3 +133,68 @@ class LiveObsBridge:
             self._meta[b] = (int(steps[b]), int(max_steps[b]), float(bool(new_episode[b])))
         self.core.observe_external(self._players, self._meta, self._obs)
         return self._obs[:, 0].copy()
+
+    def observe_subset(
+        self,
+        env_indices: Sequence[int],
+        snapshots: Sequence[LiveServerSnapshot],
+        ego_slots: Sequence[int],
+        steps: Sequence[int],
+        max_steps: Sequence[int],
+        new_episode: Sequence[bool],
+        participants: Sequence[Sequence[int] | None] | None = None,
+    ) -> np.ndarray:
+        """`observe` for only some env slots (live envs step at different times).
+
+        Returns `[len(env_indices), obs_dim]`. Slots not listed keep their episode memory: the
+        core is re-run on their previous state with the same step and no reset.
+        """
+        if len(set(env_indices)) != len(env_indices):
+            raise ValueError("env_indices must be distinct")
+        keep_players = self._players.copy()
+        keep_meta = self._meta.copy()
+        keep_meta[:, 2] = 0.0  # never clear memory for a slot that is not being stepped
+        for k, b in enumerate(env_indices):
+            snap = snapshots[k]
+            if new_episode[k]:
+                part = None if participants is None else participants[k]
+                if part is None:
+                    raise ValueError(f"env {b}: participants (the scenario's live slots) are required on an episode's first snapshot")
+                self._slots[b] = self._assign_slots(snap, int(ego_slots[k]), part)
+                self._clip[b] = {}
+            if not self._slots[b]:
+                raise ValueError(f"env {b}: observe called before an episode's first snapshot")
+            keep_players[b] = 0.0
+            self._fill_row(b, snap, keep_players)
+            keep_meta[b] = (int(steps[k]), int(max_steps[k]), float(bool(new_episode[k])))
+        self._players[:] = keep_players
+        self._meta[:] = keep_meta
+        self.core.observe_external(self._players, self._meta, self._obs)
+        return self._obs[list(env_indices), 0].copy()
+
+    def _fill_row(self, b: int, snap: LiveServerSnapshot, players: np.ndarray) -> None:
+        by_slot = {p.slot: p for p in snap.players}
+        for i, slot in enumerate(self._slots[b]):
+            p = by_slot.get(slot)
+            row = players[b, i]
+            row[PF["active"]] = 1.0
+            if p is None:
+                continue
+            prev_clip = self._clip[b].get(slot, p.ammo_clip)
+            self._clip[b][slot] = p.ammo_clip
+            row[PF["team"]] = p.team_num
+            row[PF["alive"]] = float(p.player_alive)
+            row[PF["health"]] = p.health
+            row[PF["armor"]] = p.armor_value
+            row[PF["helmet"]] = float(p.has_helmet)
+            row[PF["pos"] : PF["pos"] + 3] = (p.pos_x, p.pos_y, p.pos_z)
+            row[PF["vel"] : PF["vel"] + 3] = (p.vel_x, p.vel_y, p.vel_z)
+            row[PF["pitch"]] = p.pitch
+            row[PF["yaw"]] = p.yaw
+            row[PF["grounded"]] = float(p.grounded)
+            row[PF["duck"]] = p.duck_amount
+            row[PF["weapon"]] = p.active_weapon_id
+            row[PF["clip"]] = p.ammo_clip
+            row[PF["reserve"]] = p.ammo_reserve
+            row[PF["reloading"]] = float(p.is_reloading)
+            row[PF["shots_fired"]] = max(0.0, prev_clip - p.ammo_clip)

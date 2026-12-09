@@ -75,3 +75,34 @@ def test_bridge_orders_slots_ego_then_teammates_then_enemies_and_checks_inputs()
     duel = LiveObsBridge(1, 2)
     duel.observe([snap], [0], [0], [320], [True], [[0, 3]])
     assert duel._slots[0] == [0, 3]
+
+
+def test_envs_stepped_at_different_times_keep_separate_memory() -> None:
+    """`observe_subset` on interleaved envs equals each env observed alone, step for step."""
+    cfg = FastSimConfig(
+        num_envs=2, scenario_names=("dust2_b_tunnels_duel_ct",), obs_mode="legal", auto_reset=False, seed=4,
+        params={("sim", "obs_live_compat"): 1},
+    )  # fmt: skip
+    env = FastSimVecEnv(cfg)
+    env.set_controlled_slots([0, 1])
+    env.reset(4)
+    rng = np.random.default_rng(0)
+    together = LiveObsBridge(2, 2)
+    alone = [LiveObsBridge(1, 2), LiveObsBridge(1, 2)]
+    steps = [0, 0]
+    compared = 0
+    for t in range(60):
+        b = t % 3 % 2  # env 0 is stepped twice as often as env 1
+        snap = env.to_live_snapshot(b)
+        new = steps[b] == 0
+        got = together.observe_subset([b], [snap], [0], [steps[b]], [288], [new], [range(2)])[0]
+        want = alone[b].observe([snap], [0], [steps[b]], [288], [new], [range(2)])[0]
+        assert np.array_equal(got, want), f"env {b} step {steps[b]}"
+        steps[b] += 1
+        compared += 1
+        buttons = (rng.random((2, 2, 12)) < 0.4).astype(np.float32)
+        buttons[..., [8, 10, 11]] = 0
+        env.step({"pitch_bin": rng.integers(30, 35, (2, 2)), "yaw_bin": rng.integers(27, 38, (2, 2)), "buttons": buttons})
+    assert compared == 60 and steps == [40, 20]
+    # The memory features were exercised: the hidden enemy fired and was heard at some point.
+    assert together._obs[:, 0, 24 + 19].min() == 0.0
