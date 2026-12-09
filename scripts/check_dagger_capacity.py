@@ -52,7 +52,7 @@ def _split_chunks_by_episode(
         # Group chunks by episode using episode_starts in buf
         cur_ep: list[tuple[int, int, int, int]] = []
         for ctx_s, t_s, t_e in chunks:
-            if cur_ep and bool(np.any(buf.episode_starts[t_s:t_e])):
+            if cur_ep and bool(np.any(buf.episode_start[t_s:t_e])):
                 ep_chunks.append(cur_ep)
                 cur_ep = []
             cur_ep.append((w_idx, int(ctx_s), int(t_s), int(t_e)))
@@ -113,30 +113,36 @@ def _eval_chunks(
     for w_idx, ctx_s, t_s, t_e in chunk_specs:
         buf = trainer.buffers[w_idx]
         # Build RGB sequence [1, T_full, 3, H, W]
-        rgb_np = buf.rgb_u8[ctx_s:t_e]  # [T_full, H, W, 3]
+        rgb_np = buf.rgb[ctx_s:t_e]  # [T_full, H, W, 3]
+        t_len = t_e - t_s
+        prefix_len = t_s - ctx_s
+        need_pad = max(0, (ctx_len - 1) - prefix_len)
+        if need_pad > 0:
+            pad = np.zeros((need_pad, *rgb_np.shape[1:]), dtype=np.uint8)
+            rgb_np = np.concatenate([pad, rgb_np], axis=0)
         rgb_t = (
             torch.from_numpy(rgb_np)
             .permute(0, 3, 1, 2)
             .unsqueeze(0)
-            .to(trainer.device, dtype=torch.float32)
-            / 255.0
+            .to(trainer.device)
         )
-        t_len = t_e - t_s
-        prefix_len = t_s - ctx_s
+        valid_frames = torch.ones((1, rgb_np.shape[0]), dtype=torch.bool, device=trainer.device)
+        if need_pad > 0:
+            valid_frames[0, :need_pad] = False
         out = trainer.policy.forward_windows(
             rgb_t,
-            window_len=ctx_len,
-            target_offset=prefix_len,
-            target_len=t_len,
+            visual_kind="rgb",
+            window=ctx_len,
+            valid_frames=valid_frames,
         )
-        pred_p = out["pitch_logits"][0].argmax(dim=-1).cpu().numpy()
-        pred_y = out["yaw_logits"][0].argmax(dim=-1).cpu().numpy()
-        pred_b_prob = torch.sigmoid(out["button_logits"][0]).cpu().numpy()
+        pred_p = out["pitch_logits"][0, -t_len:].argmax(dim=-1).cpu().numpy()
+        pred_y = out["yaw_logits"][0, -t_len:].argmax(dim=-1).cpu().numpy()
+        pred_b_prob = torch.sigmoid(out["button_logits"][0, -t_len:]).cpu().numpy()
         pred_b = (pred_b_prob >= 0.5).astype(np.float32)
 
-        tgt_p = buf.teacher_pitch[t_s:t_e]
-        tgt_y = buf.teacher_yaw[t_s:t_e]
-        tgt_b = buf.teacher_buttons[t_s:t_e]
+        tgt_p = buf.target_pitch_bin[t_s:t_e]
+        tgt_y = buf.target_yaw_bin[t_s:t_e]
+        tgt_b = buf.target_buttons[t_s:t_e]
         vis = buf.aux_enemy_los[t_s:t_e] > 0.5
 
         all_tgt_p.append(np.asarray(tgt_p, dtype=np.int64))
@@ -144,21 +150,21 @@ def _eval_chunks(
         all_tgt_b.append(np.asarray(tgt_b, dtype=np.float32))
         nll_pitch_sum += float(
             torch.nn.functional.cross_entropy(
-                out["pitch_logits"][0].float(),
+                out["pitch_logits"][0, -t_len:].float(),
                 torch.as_tensor(tgt_p, device=trainer.device, dtype=torch.long),
                 reduction="sum",
             ).item()
         )
         nll_yaw_sum += float(
             torch.nn.functional.cross_entropy(
-                out["yaw_logits"][0].float(),
+                out["yaw_logits"][0, -t_len:].float(),
                 torch.as_tensor(tgt_y, device=trainer.device, dtype=torch.long),
                 reduction="sum",
             ).item()
         )
         nll_btn_sum += float(
             torch.nn.functional.binary_cross_entropy_with_logits(
-                out["button_logits"][0].float(),
+                out["button_logits"][0, -t_len:].float(),
                 torch.as_tensor(tgt_b, device=trainer.device, dtype=torch.float32),
                 reduction="sum",
             ).item()
