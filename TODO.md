@@ -16,9 +16,22 @@ The single list of goals for all agent threads. Read it at the start of every tu
 - When you finish an item, write the result in one line: the number, the commit, or the run dir. Don't delete finished items.
 - Priorities and order are set by the coordinator or the user. Don't reorder without them; add a note instead.
 
-## North-star goal
+## North-star goal (set by the user, 2026-12-08)
 
-Make training measurably work. Produce a pixel policy that beats `live_dagger_v6c` on full-round play without regressing short duels, measured with `scripts/eval_ab.py`. Two engines feed it: large-scale human-data pretraining on CounterStrike-10K (top priority as of 2026-12-08), and a strong legal sim teacher that labels live frames through the bridge for DAgger.
+- **Finish line:** a pixel-only agent that holds up against real human players and plays like a good player in its own right. Bots are only a stepping stone for measurement.
+- **Side goal:** it should not look like a bot. Human-looking play matters, but strength comes first; it must be at least a decent player.
+- **Method lean:** human data. Large-scale imitation of human play is the main engine; live DAgger/RL and the sim teacher refine it.
+- **Maps:** all maps eventually. Dust II is the first target, so nothing new should be Dust II-only by design unless it is cheap and clearly marked (hand-written waypoints, the Dust II nav mesh and scenario spawns are Dust II-only today).
+- **Near-term milestone:** a pretrained base that does real damage on the live fleet with no fine-tuning, then beats DAgger v2 under `eval_ab`.
+- **Later measurement (not built yet):** harder bot difficulties, play against earlier checkpoints, human playtests, and a human-likeness measure against dataset statistics (turn-speed and reaction-time distributions).
+
+## Compute cost policy (set by the user, 2026-12-08)
+
+- Don't pay for idle boxes. Vast instance 64816197 (2× RTX 4090) costs about $1.22/hour running and about $0.10/hour stopped (220 GB disk). A fresh box takes about 20 minutes to set up (about $0.40 of box time).
+- Main thread decides at each idle point: expected idle under ~30 minutes, keep running; ~30 minutes to ~4 hours, stop the instance; longer than ~4 hours, destroy it and rent a new one when needed. A stopped instance can lose its GPUs to another renter, so treat "stopped" as possibly gone.
+- Before stopping or destroying: no job of any thread running on it (check `/root/fastsim_rec` and ask the Sim thread if unsure), every run directory and checkpoint worth keeping synced to the Mac and verified by size or checksum, and the result noted here.
+- Keep a one-command provisioning path (CS2 install, repo, venv, Rust extension, collision mesh, Steam auth restore per the `vast-cs2-box` memory) so a new box is routine. Record the measured setup time here.
+- Unity is free; pretraining and packing stay there.
 
 ## Audit 2026-12-08: findings and revised order (coordinator)
 
@@ -154,3 +167,4 @@ Why: the policy pretraining used very little data. Observed on Unity 2026-12-08:
 - 2026-12-08: the privileged sim teacher (`sim_teacher_v1`) is not used for live labels, because its wall pre-aims are unlearnable from pixels. Only legal-observation teachers label.
 - 2026-12-08: human-data scale-up is the top priority. VPT-style recipe: imitate at scale, then fine-tune live. The current policy pretraining used ~8.9 POV-hours (1.1 of Dust II, 1-second clips; observed in the Unity shard manifests); `10k` offers ~9,824.
 - 2026-12-08 (audit): DAgger versions paused; pretraining must match deployment (prev-action off, HUD-free frames) and is judged by live zero-shot `eval_ab`. See the audit section.
+- 2026-12-08: user set the finish line (holds up against real players, human-looking as a side goal, human-data lean, all maps eventually) and the compute cost policy (no idle boxes).
