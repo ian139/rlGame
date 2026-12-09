@@ -151,14 +151,30 @@ class EpisodeStats:
         }
 
 
-def evaluate(env: FastSimVecEnv, policy: TeacherPolicy, device: torch.device, steps: int, seed: int) -> dict[str, float]:
+def evaluate(
+    env: FastSimVecEnv, policy: TeacherPolicy, device: torch.device, steps: int, seed: int, eval_names: tuple[str, ...],
+    greedy: bool = False,
+) -> dict[str, float]:
+    """Fixed evaluation: the `eval_names` scenarios, unshaped reward; sampled or greedy actions."""
+    saved = {k: env.core.get_param("sim", k) for k in ("nav_shaping_coef", "timeout_penalty")}
+    for k in saved:
+        env.core.set_param("sim", k, 0.0)
+    env.set_scenarios(eval_names)
+    try:
+        return _evaluate(env, policy, device, steps, seed, greedy)
+    finally:
+        for k, v in saved.items():
+            env.core.set_param("sim", k, v)
+
+
+def _evaluate(env: FastSimVecEnv, policy: TeacherPolicy, device: torch.device, steps: int, seed: int, greedy: bool) -> dict[str, float]:
     obs, _ = env.reset(seed)
     stats = EpisodeStats(env.num_envs)
     for _ in range(steps):
         ego_team = env.globals[:, GF["ego_team"]].copy()
         with torch.no_grad():
             cs = torch.from_numpy(critic_state(env)).to(device) if policy.critic_net is not None else None
-            pitch, yaw, btn, _, _ = policy.act(torch.from_numpy(obs).to(device), cs)
+            pitch, yaw, btn, _, _ = policy.act(torch.from_numpy(obs).to(device), cs, greedy=greedy)
         obs, reward, term, trunc, _ = env.step(to_env_action(pitch, yaw, btn))
         stats.update(env, ego_team, reward, term, trunc)
     return stats.summary()
@@ -175,6 +191,9 @@ def main() -> None:
     ap.add_argument("--asym-critic", action="store_true", help="critic sees privileged state, actor the observation")
     ap.add_argument("--live-compat", action="store_true", help="blank features a live snapshot cannot supply")
     ap.add_argument("--max-env-steps", type=float, default=float("inf"))
+    ap.add_argument("--nav-shaping-coef", type=float, default=0.0, help="potential-based shaping on walking distance to the nearest enemy (per unit)")
+    ap.add_argument("--timeout-penalty", type=float, default=0.0, help="reward added when the episode hits its step limit")
+    ap.add_argument("--curriculum", action="store_true", help="kind=full only: short duels first, then mixed, then full rounds (needs --max-env-steps)")
     ap.add_argument("--eval-only", type=str, default=None, help="checkpoint to evaluate instead of training")
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--gamma", type=float, default=0.995)
@@ -194,17 +213,31 @@ def main() -> None:
         from cs2rl.sim.scenarios import FULL_ROUND_SCENARIOS
 
         scenarios = FULL_ROUND_SCENARIOS
+        if args.curriculum:
+            if not np.isfinite(args.max_env_steps):
+                raise SystemExit("--curriculum needs --max-env-steps to schedule its phases")
+            scenarios = (*FULL_ROUND_SCENARIOS, *default_sim_scenarios())
     else:
         scenarios = tuple(s for s in default_sim_scenarios() if args.kind == "all" or s.kind == "duel")
     names = tuple(s.name for s in scenarios)
+    eval_names = tuple(s.name for s in scenarios if s.name.startswith("sim_")) if args.kind == "full" else names
+    short_names = tuple(n for n in names if n not in eval_names)
     params = {("sim", "obs_live_compat"): 1.0} if args.live_compat else {}
+    if args.timeout_penalty:
+        params[("sim", "timeout_penalty")] = args.timeout_penalty
+    if args.nav_shaping_coef:
+        params[("sim", "nav_shaping_coef")] = args.nav_shaping_coef
+        params[("sim", "nav_shaping_gamma")] = args.gamma
     env = FastSimVecEnv(FastSimConfig(num_envs=args.num_envs, scenarios=scenarios, seed=args.seed, obs_mode=args.obs_mode, params=params))
     env.reset(args.seed)
     critic_dim = critic_state(env).shape[1] if args.asym_critic else None
     policy = TeacherPolicy(env.obs_dim, critic_dim=critic_dim).to(device)
     if args.eval_only:
         policy.load_state_dict(torch.load(args.eval_only, map_location=device)["policy"])
-        result = evaluate(env, policy, device, 1500, seed=10_000)
+        result = {
+            "sampled": evaluate(env, policy, device, 1500, 10_000, eval_names),
+            "greedy": evaluate(env, policy, device, 1500, 10_000, eval_names, greedy=True),
+        }
         print(json.dumps(result))
         (out / "eval.json").write_text(json.dumps(result, indent=1))
         return
@@ -213,11 +246,18 @@ def main() -> None:
     (out / "config.json").write_text(json.dumps({**vars(args), "scenarios": names, "obs_dim": env.obs_dim, "mesh": env.mesh_source}, indent=1))
 
     eval_steps = 1500 if args.kind == "full" else 400
-    baseline = evaluate(env, policy, device, eval_steps, seed=10_000)
+    baseline = evaluate(env, policy, device, eval_steps, 10_000, eval_names)
     print(f"untrained policy: {baseline}", flush=True)
     log = (out / "metrics.jsonl").open("w")
     log.write(json.dumps({"update": 0, "env_steps": 0, **baseline}) + "\n")
 
+    def train_scenarios(progress: float) -> tuple[str, ...]:
+        if not args.curriculum:
+            return names
+        return short_names if progress < 0.3 else names if progress < 0.6 else eval_names
+
+    phase = train_scenarios(0.0)
+    env.set_scenarios(phase)
     obs_np, _ = env.reset(args.seed)
     stats = EpisodeStats(b)
     obs_buf = torch.zeros((t, b, env.obs_dim), device=device)
@@ -237,6 +277,11 @@ def main() -> None:
     while time.time() - start < args.minutes * 60 and env_steps < args.max_env_steps:
         update += 1
         stats.reset()
+        if train_scenarios(env_steps / args.max_env_steps) != phase:
+            # New episodes draw from the new set; running ones finish first.
+            phase = train_scenarios(env_steps / args.max_env_steps)
+            env.set_scenarios(phase)
+            print(f"curriculum: now training on {len(phase)} scenarios at {env_steps:,} env steps", flush=True)
         for i in range(t):
             obs = torch.from_numpy(obs_np).to(device)
             ego_team = env.globals[:, GF["ego_team"]].copy()
@@ -290,7 +335,7 @@ def main() -> None:
         row = {
             "update": update, "env_steps": env_steps, "minutes": (time.time() - start) / 60,
             "steps_per_sec": env_steps / (time.time() - start), "kl": float(np.mean(kls)),
-            "value_loss": float(vloss), **stats.summary(),
+            "value_loss": float(vloss), "train_scenarios": len(phase), **stats.summary(),
         }  # fmt: skip
         log.write(json.dumps(row) + "\n")
         log.flush()
@@ -299,9 +344,11 @@ def main() -> None:
             torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update}, out / "latest.pt")
 
     torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update}, out / "latest.pt")
-    final = evaluate(env, policy, device, eval_steps, seed=10_000)
-    print(f"trained policy ({update} updates, {env_steps:,} env steps): {final}", flush=True)
-    log.write(json.dumps({"update": update, "env_steps": env_steps, "final_eval": final, "baseline_eval": baseline}) + "\n")
+    final = evaluate(env, policy, device, eval_steps, 10_000, eval_names)
+    final_greedy = evaluate(env, policy, device, eval_steps, 10_000, eval_names, greedy=True)
+    print(f"trained policy ({update} updates, {env_steps:,} env steps): sampled {final} greedy {final_greedy}", flush=True)
+    row = {"update": update, "env_steps": env_steps, "final_eval": final, "final_eval_greedy": final_greedy, "baseline_eval": baseline}
+    log.write(json.dumps(row) + "\n")
     log.close()
 
 

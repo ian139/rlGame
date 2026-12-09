@@ -161,6 +161,16 @@ pub struct SimParams {
     /// punch, tagging slowdown). A teacher meant to label live states must be trained with
     /// this on, so its inputs are the same in the sim and on the fleet.
     pub obs_live_compat: bool,
+    /// Potential-based shaping for the ego: reward += coef * (gamma * phi' - phi) with
+    /// phi = -(walking distance to the nearest living enemy, capped at `nav_shaping_cap`) and
+    /// phi = 0 after termination. 0 disables it. It uses true enemy positions (privileged),
+    /// which is fine for a reward; being potential-based it leaves the optimal policy unchanged.
+    pub nav_shaping_coef: f32,
+    pub nav_shaping_gamma: f32,
+    pub nav_shaping_cap: f32,
+    /// Added to the ego's reward when the episode hits its step limit (the live env's
+    /// `stall_timeout_penalty`): running out the clock is never a win. 0 disables it.
+    pub timeout_penalty: f32,
 }
 
 impl Default for SimParams {
@@ -187,6 +197,10 @@ impl Default for SimParams {
             spawn_deploy: true,
             arm_radius_scale: 1.0,
             obs_live_compat: false,
+            nav_shaping_coef: 0.0,
+            nav_shaping_gamma: 0.995,
+            nav_shaping_cap: 4000.0,
+            timeout_penalty: 0.0,
         }
     }
 }
@@ -347,6 +361,8 @@ pub struct Env {
     heard_time: [[f32; MAXP]; MAXP],
     heard_pos: [[V3; MAXP]; MAXP],
     rng_ctr: u64,
+    /// Shaping potential of the current state (see `SimParams::nav_shaping_coef`).
+    phi: f32,
     /// Step limit used for the observation's time feature when state is supplied from
     /// outside (`observe_external`); 0 = use the scenario's.
     ext_max_steps: u32,
@@ -485,6 +501,7 @@ impl BatchEnv {
                 heard_time: [[-1.0; MAXP]; MAXP],
                 heard_pos: [[V3::ZERO; MAXP]; MAXP],
                 rng_ctr: 0,
+                phi: 0.0,
                 ext_max_steps: 0,
             })
             .collect();
@@ -626,6 +643,7 @@ impl BatchEnv {
                 .with_min_len(8)
                 .for_each(|(e, players, globals, events, n_events, reward, term, trunc, obs)| {
                     this.reset_env(e);
+                    e.phi = if this.sp.nav_shaping_coef != 0.0 { this.potential(e) } else { 0.0 };
                     events.fill(0.0);
                     *n_events = 0;
                     reward.fill(0.0);
@@ -676,9 +694,21 @@ impl BatchEnv {
                         let truncated = !terminated && e.step >= this.scenarios[e.scenario].max_steps;
                         *term = terminated as u8;
                         *trunc = truncated as u8;
+                        if truncated {
+                            reward[0] += this.sp.timeout_penalty;
+                        }
+                        if this.sp.nav_shaping_coef != 0.0 {
+                            // Terminal states have potential 0; a time-limit cut is not terminal.
+                            let phi_next = if terminated { 0.0 } else { this.potential(e) };
+                            reward[0] += this.sp.nav_shaping_coef * (this.sp.nav_shaping_gamma * phi_next - e.phi);
+                            e.phi = phi_next;
+                        }
                         if (terminated || truncated) && this.sp.auto_reset {
                             let dropped = e.events_dropped;
                             this.reset_env(e);
+                            if this.sp.nav_shaping_coef != 0.0 {
+                                e.phi = this.potential(e);
+                            }
                             this.write_state(e, players, globals, obs);
                             globals[GF_EVENTS_DROPPED] = dropped as f32;
                         } else {
@@ -688,6 +718,33 @@ impl BatchEnv {
                 );
         }
         self.envs = envs;
+    }
+
+    fn nav(&self) -> &Nav {
+        self.nav.get_or_init(|| {
+            let seeds: Vec<V3> = self.scenarios.iter().flat_map(|s| s.spawns.iter().map(|sp| sp.pos)).collect();
+            Nav::build(&self.world, &seeds)
+        })
+    }
+
+    /// Shaping potential for the ego: minus the capped walking distance to the nearest living enemy.
+    fn potential(&self, e: &Env) -> f32 {
+        let ego = &e.players[0];
+        if !ego.alive {
+            return 0.0;
+        }
+        let cap = self.sp.nav_shaping_cap;
+        let mut best = cap;
+        let nav = self.nav();
+        for j in 1..e.n {
+            let q = &e.players[j];
+            if q.alive && q.team != ego.team {
+                // Off the graph (mid-jump, on a box): fall back to the straight-line distance.
+                let d = nav.distance(ego.mv.pos, q.mv.pos).unwrap_or_else(|| (q.mv.pos - ego.mv.pos).len());
+                best = best.min(d);
+            }
+        }
+        -best
     }
 
     fn uniform(&self, e: &mut Env, stream: u64) -> f32 {
@@ -1199,11 +1256,7 @@ impl BatchEnv {
                         // Follow the walk graph around cover; replan twice a second. Off the
                         // graph (or no path), fall back to walking straight at the goal.
                         if !me.bot.has_waypoint || now >= me.bot.replan_at || (me.bot.waypoint - me.mv.pos).len2d() < 24.0 {
-                            let nav = self.nav.get_or_init(|| {
-                                let seeds: Vec<V3> = self.scenarios.iter().flat_map(|s| s.spawns.iter().map(|sp| sp.pos)).collect();
-                                Nav::build(&self.world, &seeds)
-                            });
-                            let w = nav.waypoint(me.mv.pos, g, 3).unwrap_or(g);
+                            let w = self.nav().waypoint(me.mv.pos, g, 3).unwrap_or(g);
                             let b = &mut e.players[i].bot;
                             b.waypoint = w;
                             b.has_waypoint = true;
@@ -1619,6 +1672,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     spawn_helmet, ff_damage_scale, spot_fov_half_deg, spot_max_dist, terminate_on_ego_death,
     spawn_jitter_pos, spawn_jitter_yaw, obs_mode, hear_step_radius, hear_shot_radius,
     assist_damage, auto_reset, spawn_deploy, arm_radius_scale, obs_live_compat,
+    nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
