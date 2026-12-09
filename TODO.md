@@ -20,6 +20,25 @@ The single list of goals for all agent threads. Read it at the start of every tu
 
 Make training measurably work. Produce a pixel policy that beats `live_dagger_v6c` on full-round play without regressing short duels, measured with `scripts/eval_ab.py`. Two engines feed it: large-scale human-data pretraining on CounterStrike-10K (top priority as of 2026-12-08), and a strong legal sim teacher that labels live frames through the bridge for DAgger.
 
+## Audit 2026-12-08: findings and revised order (coordinator)
+
+This section overrides the per-thread lists below wherever they conflict. Evidence is observed unless marked inferred.
+
+Findings:
+1. **Pretrained base does not play live.** `eval_ab`, 256 eps/arm: `stage2b_awr` 5.6 dmg vs v6c 34.4 at d0 (z = −8.2), zero damage in 6 of 8 scenarios.
+2. **Why (pretraining copies the previous action).** `stage2b_awr` trained with teacher-forced previous action (`prev_action_dropout: 0.0`); live sets `disable_prev_action: true`. On the 1K test split with prev-action zeroed, wasd_f1 falls 0.867 → 0.177 and target_dir_acc 0.229 → 0.006; a no-vision persistence baseline beats the model on most button metrics. Val loss bottomed at step 5,000 of 10,000 and rose (overfit). The backbone was NOT frozen in pretraining (34.5M params trained); freezing exists only in live configs.
+3. **Live frames do not look like dataset frames.** Live shows the full HUD (radar, kill feed, health/ammo, chat, money, crosshair) and renders natively at 448×252 on the lowest preset; the dataset is HUD-free 1280×720 downscaled. `launch_live_fleet.sh:112-133` sets no HUD cvars.
+4. **No measurable DAgger gain since v2.** v2 vs v6c: d0 −2.2 ± 4.0, d1 −7.0 ± 4.4 (same). v5 vs v6c: same. DAgger did lift the base from 5.6 to ~33 (v2); v5, v6, v6b, v6c added nothing detectable.
+5. **Why DAgger stalled (from code).** `best.pt` = max over 2–4 noisy 64-episode evals and each version starts from it; the replay buffer is a 512-chunk FIFO not saved across versions (v6c trained on 24.6k frames); imitation loss is flat at 2.1–2.5 nats from v5 on; some teacher labels are not inferable from pixels (burst phase runs on the teacher's own counter while the student acts, strafe direction clocked by `step_idx`, one-frame turn to an attacker's true position, absolute-position waypoints); the teacher's own score has never been measured and may be near the student's.
+6. **Eval set problems.** In the A/A run, 3 of 8 scenarios are decided regardless of policy: `b_tunnels_duel_ct` (0 dmg, ego never meets the enemy), `b_retake_3v3_ct` (0–4 dmg), `a_long_duel_ct` (ego dead in ~35 steps 91% of the time). `eval_ab` win reads raw `won`, which is None on ego death and timeouts (win_n 99–117 of 256); it should use `win_score`. `tests/test_eval_ab.py` uses a `round_won` key the harness never emits.
+7. **Label timing unverified.** Whether dataset `actions.npy[f]` is the input applied after frame f or the motion that produced it is unknown; view-angle deltas also include recoil, while live sends pure mouse counts.
+8. **Sim legal teacher is not learning to win** (26.1–26.9% vs 24.8% untrained on full rounds).
+
+Revised order:
+- **Data thread first (critical path):** label-timing check → matched yardstick → pretraining recipe that matches deployment (prev-action off, BC, no HUD) → arms A/B/C → live zero-shot via `eval_ab`. Success test for pretraining is now live zero-shot damage, not held-out loss alone.
+- **Main thread:** stop the remaining re-rank pairs; fix `eval_ab` win and the dead scenarios (eval set v2, re-baseline v2 and v6c once); measure the teacher alone (beta = 1) per scenario; HUD-off client config and its effect; visibility-gate fix. **No new DAgger version (v7, v8) until the teacher ceiling is known and a new pretrained base exists.** Long scenarios and memory move to the pretraining side (human data has the full rounds).
+- **Sim thread:** continue, lower priority; aim first for a legal teacher on short duels that beats the scripted DAgger teacher's measured score, since that is the first thing live training can use.
+
 ## Rules (all threads)
 
 1. One change per run. Keep a change only if `eval_ab` shows it beats the current best by > 2 SE on its target metric, with no other gate metric regressing beyond 1 SE.
@@ -132,3 +151,4 @@ Why: the policy pretraining used very little data. Observed on Unity 2026-12-08:
 - 2026-12-08: longer data comes through DAgger on full rounds, not longer PPO runs. Memory (v8) is a separate single change after v7.
 - 2026-12-08: the privileged sim teacher (`sim_teacher_v1`) is not used for live labels, because its wall pre-aims are unlearnable from pixels. Only legal-observation teachers label.
 - 2026-12-08: human-data scale-up is the top priority. VPT-style recipe: imitate at scale, then fine-tune live. The current policy pretraining used ~8.9 POV-hours (1.1 of Dust II, 1-second clips; observed in the Unity shard manifests); `10k` offers ~9,824.
+- 2026-12-08 (audit): DAgger versions paused; pretraining must match deployment (prev-action off, HUD-free frames) and is judged by live zero-shot `eval_ab`. See the audit section.
