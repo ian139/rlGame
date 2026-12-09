@@ -4173,3 +4173,205 @@ def test_dagger_fixed_set_aim_overfit_beats_marginal_entropy(tmp_path: Path) -> 
     vec_env.close()
 
 
+def test_teacher_v2_fov_gate_and_flick_turn() -> None:
+    """Ported v2 turn rules enforce rendered FOV cone and error-scaled flick turns."""
+    from dataclasses import replace as dc_replace
+
+    from cs2rl.live.dagger import LiveDAggerConfig, compute_privileged_teacher_action
+    from cs2rl.live.protocol import LiveVisibilityTargets
+    from cs2rl.models.action_space import BUTTON_NAMES, ActionSpace
+
+    space = ActionSpace()
+    fire_idx = BUTTON_NAMES.index("fire")
+    snap = _make_sample_snapshot()
+    ego = dc_replace(snap.players[0], vel_x=0.0, vel_y=0.0, yaw=0.0, pitch=0.0, is_reloading=False)
+    snap = LiveServerSnapshot(**{**snap.__dict__, "players": (ego,) + tuple(snap.players[1:])})
+
+    cfg_v1 = LiveDAggerConfig(teacher_v2_turn_rules=False)
+    cfg_v2 = LiveDAggerConfig(teacher_v2_turn_rules=True)
+
+    # 1. Enemy inside FOV at 30 deg yaw / 10 deg pitch: v1 caps at 12/6 deg, v2 flicks > 20 deg and holds fire (> 8 deg).
+    vis_in = LiveVisibilityTargets(
+        heatmap=np.zeros((18, 32), dtype=np.float32),
+        enemy_los=True,
+        crosshair_on_enemy=False,
+        visible_enemy_count=1,
+        nearest_visible_dist=600.0,
+        target_slot=5,
+        target_dx_norm=0.3,
+        target_dy_norm=0.1,
+        target_delta_yaw=30.0,
+        target_delta_pitch=10.0,
+    )
+    act_v1 = compute_privileged_teacher_action(snap, vis_in, space, cfg_v1, ego_slot=ego.slot)
+    act_v2 = compute_privileged_teacher_action(snap, vis_in, space, cfg_v2, ego_slot=ego.slot)
+    assert act_v1["delta_yaw"] == pytest.approx(12.0, abs=1e-5)
+    assert act_v2["delta_yaw"] > 20.0
+    assert act_v2["delta_yaw"] in set(float(c) for c in space.yaw_centers)
+    assert act_v2["delta_pitch"] in set(float(c) for c in space.pitch_centers)
+    assert act_v2["buttons"][fire_idx] == 0.0
+
+    # 2. Enemy outside FOV cone (yaw 70 > 53.13 deg): v2 treats as unseen (no aim toward enemy, no fire).
+    vis_out_yaw = dc_replace(vis_in, target_delta_yaw=70.0, target_delta_pitch=0.0)
+    act_out = compute_privileged_teacher_action(snap, vis_out_yaw, space, cfg_v2, ego_slot=ego.slot)
+    assert act_out["delta_yaw"] == 0.0
+    assert act_out["delta_pitch"] == 0.0
+    assert act_out["buttons"][fire_idx] == 0.0
+
+    # 3. Enemy outside vertical FOV (pitch 45 > 36.87 deg): also treated as unseen.
+    vis_out_pitch = dc_replace(vis_in, target_delta_yaw=0.0, target_delta_pitch=45.0)
+    act_out_p = compute_privileged_teacher_action(
+        snap, vis_out_pitch, space, cfg_v2, ego_slot=ego.slot
+    )
+    assert act_out_p["delta_pitch"] == 0.0
+    assert act_out_p["buttons"][fire_idx] == 0.0
+
+
+def test_teacher_v2_fire_holds_while_moving_or_turning() -> None:
+    """v2 teacher holds fire while moving > 30 u/s (brakes instead) or turning > 8 deg."""
+    from dataclasses import replace as dc_replace
+
+    from cs2rl.live.dagger import LiveDAggerConfig, compute_privileged_teacher_action
+    from cs2rl.live.protocol import LiveVisibilityTargets
+    from cs2rl.models.action_space import BUTTON_NAMES, ActionSpace
+
+    space = ActionSpace()
+    fire_idx = BUTTON_NAMES.index("fire")
+    back_idx = BUTTON_NAMES.index("back")
+    cfg_v2 = LiveDAggerConfig(teacher_v2_turn_rules=True)
+
+    base_snap = _make_sample_snapshot()
+    vis_on = LiveVisibilityTargets(
+        heatmap=np.zeros((18, 32), dtype=np.float32),
+        enemy_los=True,
+        crosshair_on_enemy=True,
+        visible_enemy_count=1,
+        nearest_visible_dist=600.0,
+        target_slot=5,
+        target_dx_norm=0.0,
+        target_dy_norm=0.0,
+        target_delta_yaw=0.5,
+        target_delta_pitch=0.2,
+    )
+
+    # Stationary and on target (no teammate blocking) -> fires.
+    ego_still = dc_replace(
+        base_snap.players[0], yaw=0.0, pitch=0.0, vel_x=0.0, vel_y=0.0, is_reloading=False
+    )
+    opp = dc_replace(base_snap.players[5], team_num=2, player_alive=True)
+    snap_still = LiveServerSnapshot(**{**base_snap.__dict__, "players": (ego_still, opp)})
+    act_still = compute_privileged_teacher_action(
+        snap_still, vis_on, space, cfg_v2, ego_slot=ego_still.slot
+    )
+    assert act_still["buttons"][fire_idx] == 1.0
+
+    # Moving forward at 120 u/s (> 30 u/s) -> holds fire and counter-strafes (back).
+    ego_moving = dc_replace(ego_still, vel_x=120.0, vel_y=0.0)
+    snap_moving = LiveServerSnapshot(**{**base_snap.__dict__, "players": (ego_moving, opp)})
+    act_moving = compute_privileged_teacher_action(
+        snap_moving, vis_on, space, cfg_v2, ego_slot=ego_moving.slot
+    )
+    assert act_moving["buttons"][fire_idx] == 0.0
+    assert act_moving["buttons"][back_idx] == 1.0
+
+    # Stationary but large turn (10 deg > 8 deg) -> flicks and holds fire.
+    vis_turn = dc_replace(vis_on, target_delta_yaw=10.0, target_delta_pitch=0.0)
+    act_turn = compute_privileged_teacher_action(
+        snap_still, vis_turn, space, cfg_v2, ego_slot=ego_still.slot
+    )
+    assert act_turn["buttons"][fire_idx] == 0.0
+    assert act_turn["delta_yaw"] > 5.0
+
+
+def test_teacher_v2_walking_deadband_pitch_cap_and_nav_corner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v2 walking respects 4 deg deadband, +-15 deg pitch cap, and Navigator.route() corners."""
+    from dataclasses import replace as dc_replace
+
+    from cs2rl.live import dagger as dagger_mod
+    from cs2rl.live.dagger import LiveDAggerConfig, compute_privileged_teacher_action
+    from cs2rl.live.protocol import LiveVisibilityTargets
+    from cs2rl.models.action_space import BUTTON_NAMES, ActionSpace
+
+    space = ActionSpace()
+    fwd_idx = BUTTON_NAMES.index("forward")
+    fire_idx = BUTTON_NAMES.index("fire")
+
+    base_snap = _make_sample_snapshot()
+    ego = dc_replace(
+        base_snap.players[0],
+        pos_x=0.0,
+        pos_y=0.0,
+        pos_z=0.0,
+        yaw=0.0,
+        pitch=0.0,
+        vel_x=150.0,
+        vel_y=0.0,
+        duck_amount=0.0,
+        team_num=3,
+    )
+    opp = dc_replace(
+        base_snap.players[5],
+        pos_x=0.0,
+        pos_y=500.0,
+        pos_z=0.0,
+        team_num=2,
+        player_alive=True,
+    )
+    snap = LiveServerSnapshot(**{**base_snap.__dict__, "players": (ego, opp)})
+    vis_none = LiveVisibilityTargets(
+        heatmap=np.zeros((18, 32), dtype=np.float32),
+        enemy_los=False,
+        crosshair_on_enemy=False,
+        visible_enemy_count=0,
+        nearest_visible_dist=0.0,
+        target_slot=-1,
+        target_dx_norm=0.0,
+        target_dy_norm=0.0,
+        target_delta_yaw=0.0,
+        target_delta_pitch=0.0,
+    )
+    cfg_v2 = LiveDAggerConfig(
+        teacher_v2_turn_rules=True,
+        teacher_allow_occluded_oracle=True,
+        teacher_use_peek_waypoints=True,
+    )
+
+    class _FakeNav:
+        def __init__(self, route_result: Any) -> None:
+            self._res = route_result
+
+        def route(self, start: Any, goal: Any, lookahead: int = 3, look_nodes: int = 48) -> Any:
+            return self._res
+
+    # 1. Look point within 4 deg deadband (~2.3 deg yaw) and level -> zero yaw/pitch turn, walks forward.
+    monkeypatch.setattr(
+        dagger_mod,
+        "_DUST2_NAV_CACHE",
+        _FakeNav(((200.0, 0.0, 0.0), (500.0, 20.0, 0.0))),
+    )
+    act_db = compute_privileged_teacher_action(snap, vis_none, space, cfg_v2, ego_slot=ego.slot)
+    assert act_db["delta_yaw"] == 0.0
+    assert act_db["delta_pitch"] == 0.0
+    assert act_db["buttons"][fwd_idx] == 1.0
+    assert act_db["buttons"][fire_idx] == 0.0
+
+    # 2. Steep downward look point (dz=-400 at flat=200 -> raw +63 deg): pitch clamped to +15 deg.
+    monkeypatch.setattr(
+        dagger_mod,
+        "_DUST2_NAV_CACHE",
+        _FakeNav(((200.0, 0.0, 0.0), (200.0, 0.0, -400.0))),
+    )
+    act_pitch = compute_privileged_teacher_action(snap, vis_none, space, cfg_v2, ego_slot=ego.slot)
+    assert 0.0 < act_pitch["delta_pitch"] <= 15.0
+
+    # 3. Off-graph / no route -> holds position and angle (never walks or turns toward occluded enemy).
+    monkeypatch.setattr(dagger_mod, "_DUST2_NAV_CACHE", _FakeNav(None))
+    act_hold = compute_privileged_teacher_action(snap, vis_none, space, cfg_v2, ego_slot=ego.slot)
+    assert act_hold["delta_yaw"] == 0.0
+    assert act_hold["delta_pitch"] == 0.0
+    assert float(act_hold["buttons"].sum()) == 0.0
+
+
+

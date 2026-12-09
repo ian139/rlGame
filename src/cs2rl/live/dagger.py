@@ -118,6 +118,20 @@ class LiveDAggerConfig:
     teacher_burst_on_steps: int = 0
     teacher_burst_off_steps: int = 0
     teacher_recoil_pitch_per_step: float = 0.0
+    # v2 human-shaped turn rules (ported from cs2rl.sim.scripted_teacher version=2).
+    teacher_v2_turn_rules: bool = False
+    teacher_v2_fov_half_yaw: float = 53.13
+    teacher_v2_fov_half_pitch: float = 36.87
+    teacher_v2_walk_deadband_deg: float = 4.0
+    teacher_v2_walk_full_deg: float = 25.0
+    teacher_v2_walk_turn_cap: float = 45.0
+    teacher_v2_walk_pitch_cap: float = 15.0
+    teacher_v2_walk_obstructed_speed: float = 100.0
+    teacher_v2_flick_yaw_step: float = 45.0
+    teacher_v2_flick_pitch_step: float = 30.0
+    teacher_v2_fire_max_speed: float = 30.0
+    teacher_v2_fire_max_turn_deg: float = 8.0
+    teacher_v2_fire_within_deg: float = 1.5
 
     # DAgger replay aggregation (persists labeled chunks to disk across updates and versions).
     replay_max_chunks: int = 0
@@ -252,6 +266,21 @@ def _wrap_angle_180(deg: float) -> float:
     return ((float(deg) + 180.0) % 360.0) - 180.0
 
 
+def _snap_to_centers(x: float, centers: np.ndarray, *, toward_zero: bool) -> float:
+    """Snap `x` to an action-space bin center (nearest, or nearest not beyond `x`)."""
+    mags = centers[centers >= 0.0]
+    mag = min(abs(float(x)), float(mags[-1]))
+    hi = int(np.clip(np.searchsorted(mags, mag, side="right"), 1, len(mags) - 1))
+    lo = hi - 1
+    take_hi = (
+        (float(mags[hi]) <= mag)
+        if toward_zero
+        else (float(mags[hi]) - mag < mag - float(mags[lo]))
+    )
+    val = float(mags[hi]) if take_hi else float(mags[lo])
+    return math.copysign(val, float(x)) if x != 0.0 else 0.0
+
+
 _DUST2_NAV_UNSET = object()
 _DUST2_NAV_CACHE: Any = _DUST2_NAV_UNSET
 
@@ -268,6 +297,45 @@ def _get_dust2_nav() -> Any | None:
     except Exception:
         _DUST2_NAV_CACHE = None
     return _DUST2_NAV_CACHE
+
+
+def _nav_route_3d(
+    ego: LivePlayerState,
+    goal: tuple[float, float, float],
+    *,
+    lookahead: int = 3,
+    look_nodes: int = 48,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+    """Return `(walk_pt, look_pt)` 3D feet positions using `Navigator.route()` when available.
+
+    `look_pt` is the farthest path node in unbroken sight (the next corner), never `goal` itself.
+    """
+    nav = _get_dust2_nav()
+    if nav is None:
+        return None
+    start = (float(ego.pos_x), float(ego.pos_y), float(ego.pos_z))
+    if hasattr(nav, "route"):
+        res = nav.route(start, goal, lookahead=lookahead, look_nodes=look_nodes)
+        if res is None:
+            return None
+        wp_move, wp_look = res
+        return (
+            (float(wp_move[0]), float(wp_move[1]), float(wp_move[2])),
+            (float(wp_look[0]), float(wp_look[1]), float(wp_look[2])),
+        )
+    wp_move = nav.waypoint(start, goal, lookahead=lookahead)
+    if wp_move is None:
+        return None
+    wp_look = nav.waypoint(start, goal, lookahead=8)
+    if (
+        wp_look is None
+        or math.hypot(wp_look[0] - start[0], wp_look[1] - start[1]) < 32.0
+    ):
+        wp_look = wp_move
+    return (
+        (float(wp_move[0]), float(wp_move[1]), float(wp_move[2])),
+        (float(wp_look[0]), float(wp_look[1]), float(wp_look[2])),
+    )
 
 
 def _nav_route_to_goal(
@@ -442,6 +510,270 @@ def _select_dust2_peek_target(
     return (ex, ey, ox, oy)
 
 
+def _compute_teacher_v2_action(
+    snap: LiveServerSnapshot | None,
+    vis: LiveVisibilityTargets,
+    ego: LivePlayerState | None,
+    action_space: ActionSpace,
+    cfg: LiveDAggerConfig,
+    *,
+    step_idx: int = 0,
+    burst_counter: int | None = None,
+) -> dict[str, Any]:
+    """Compute human-shaped v2 scripted teacher action (ported from `cs2rl.sim.scripted_teacher` v2).
+
+    - FOV gate: an enemy is in sight only within `±teacher_v2_fov_half_yaw` and `±teacher_v2_fov_half_pitch`.
+    - Fighting: error-scaled turn (`teacher_aim_kp * err`) capped at `teacher_v2_flick_yaw_step` /
+      `teacher_v2_flick_pitch_step`, snapped to exact action-space bin centers; hold fire while moving
+      faster than `teacher_v2_fire_max_speed` or on steps with a turn larger than
+      `teacher_v2_fire_max_turn_deg`, or when post-turn residual exceeds `teacher_v2_fire_within_deg`.
+    - Walking: view rests on `Navigator.route()`'s next-corner look point (never the unseen enemy),
+      pitch clamped to `±teacher_v2_walk_pitch_cap`, deadband `teacher_v2_walk_deadband_deg` -> ramp
+      to `teacher_v2_walk_full_deg` -> cap `teacher_v2_walk_turn_cap` snapped toward zero; feet use
+      nearest of 8 WASD directions (or adjacent 45 deg direction when obstructed).
+    """
+    center_pitch_bin = action_space.config.pitch_bins // 2
+    center_yaw_bin = action_space.config.yaw_bins // 2
+    n_btn = action_space.config.num_buttons
+    yaw_centers = np.asarray(action_space.yaw_centers, dtype=np.float64)
+    pitch_centers = np.asarray(action_space.pitch_centers, dtype=np.float64)
+
+    buttons = np.zeros((n_btn,), dtype=np.float32)
+    dp = 0.0
+    dy = 0.0
+    next_burst_counter = 0
+
+    err_yaw = float(vis.target_delta_yaw)
+    err_pitch = float(vis.target_delta_pitch)
+    in_fov = (
+        abs(err_yaw) <= float(cfg.teacher_v2_fov_half_yaw)
+        and abs(err_pitch) <= float(cfg.teacher_v2_fov_half_pitch)
+    )
+    enemy_in_view = bool(vis.enemy_los) and in_fov
+
+    if enemy_in_view:
+        kp = float(cfg.teacher_aim_kp)
+        raw_dy = float(
+            np.clip(
+                err_yaw * kp,
+                -float(cfg.teacher_v2_flick_yaw_step),
+                float(cfg.teacher_v2_flick_yaw_step),
+            )
+        )
+        raw_dp = float(
+            np.clip(
+                err_pitch * kp,
+                -float(cfg.teacher_v2_flick_pitch_step),
+                float(cfg.teacher_v2_flick_pitch_step),
+            )
+        )
+        dy = _snap_to_centers(raw_dy, yaw_centers, toward_zero=False)
+        dp = _snap_to_centers(raw_dp, pitch_centers, toward_zero=False)
+
+        residual_err = math.hypot(err_yaw - dy, err_pitch - dp)
+        ang_err = math.hypot(err_yaw, err_pitch)
+        if cfg.teacher_fire_require_box:
+            on_target = bool(
+                vis.crosshair_on_enemy
+                and residual_err <= float(cfg.teacher_v2_fire_within_deg)
+            )
+        else:
+            on_target = bool(residual_err <= float(cfg.teacher_v2_fire_within_deg))
+
+        reloading = bool(ego is not None and ego.is_reloading)
+        horiz_speed = (
+            math.hypot(float(ego.vel_x), float(ego.vel_y)) if ego is not None else 0.0
+        )
+        max_fire_speed = float(cfg.teacher_v2_fire_max_speed)
+        need_brake = ego is not None and max_fire_speed > 0.0 and horiz_speed > max_fire_speed
+
+        teammate_blocking = False
+        if on_target and snap is not None and ego is not None:
+            tm_vis = project_visible_enemies(
+                snap,
+                ego_player=ego,
+                teammates=True,
+                require_spotted=False,
+            )
+            if tm_vis.crosshair_on_enemy and float(tm_vis.nearest_visible_dist) < float(
+                vis.nearest_visible_dist
+            ):
+                teammate_blocking = True
+
+        fire_now = (
+            on_target
+            and (not reloading)
+            and (not need_brake)
+            and (not teammate_blocking)
+            and (ang_err <= float(cfg.teacher_v2_fire_max_turn_deg))
+        )
+        burst_on = int(cfg.teacher_burst_on_steps)
+        burst_off = int(cfg.teacher_burst_off_steps)
+        if fire_now and burst_on > 0 and burst_off > 0:
+            cycle = burst_on + burst_off
+            phase = (
+                int(burst_counter) % cycle
+                if burst_counter is not None
+                else int(step_idx) % cycle
+            )
+            next_burst_counter = phase + 1
+            if phase >= burst_on:
+                fire_now = False
+            elif phase > 0 and float(cfg.teacher_recoil_pitch_per_step) != 0.0:
+                dp = _snap_to_centers(
+                    float(
+                        np.clip(
+                            dp + float(cfg.teacher_recoil_pitch_per_step) * float(phase),
+                            -float(cfg.teacher_v2_flick_pitch_step),
+                            float(cfg.teacher_v2_flick_pitch_step),
+                        )
+                    ),
+                    pitch_centers,
+                    toward_zero=False,
+                )
+        elif fire_now:
+            next_burst_counter = (int(burst_counter) + 1) if burst_counter is not None else 1
+
+        pitch_bin = int(action_space.quantize_pitch(np.array([dp], dtype=np.float32))[0])
+        yaw_bin = int(action_space.quantize_yaw(np.array([dy], dtype=np.float32))[0])
+        buttons[_FIRE_BTN_INDEX] = 1.0 if fire_now else 0.0
+
+        if need_brake and ego is not None:
+            yaw_rad = math.radians(float(ego.yaw))
+            v_fwd = float(ego.vel_x) * math.cos(yaw_rad) + float(ego.vel_y) * math.sin(yaw_rad)
+            v_right = float(ego.vel_x) * math.sin(yaw_rad) - float(ego.vel_y) * math.cos(yaw_rad)
+            brake_thresh = 0.35 * max_fire_speed
+            if v_fwd > brake_thresh:
+                buttons[_BACK_BTN_INDEX] = 1.0
+            elif v_fwd < -brake_thresh:
+                buttons[_FWD_BTN_INDEX] = 1.0
+            if v_right > brake_thresh:
+                buttons[_LEFT_BTN_INDEX] = 1.0
+            elif v_right < -brake_thresh:
+                buttons[_RIGHT_BTN_INDEX] = 1.0
+        elif teammate_blocking:
+            if err_yaw < 0.0:
+                buttons[_RIGHT_BTN_INDEX] = 1.0
+            else:
+                buttons[_LEFT_BTN_INDEX] = 1.0
+    else:
+        # No enemy in view: never fire, never look straight at an occluded enemy.
+        pitch_bin = int(center_pitch_bin)
+        yaw_bin = int(center_yaw_bin)
+        buttons[_FIRE_BTN_INDEX] = 0.0
+
+        if (
+            snap is not None
+            and ego is not None
+            and ego.player_alive
+            and int(ego.team_num) in (2, 3)
+        ):
+            ex, ey, ez = float(ego.pos_x), float(ego.pos_y), float(ego.pos_z)
+            walk_pt: tuple[float, float, float] | None = None
+            look_pt: tuple[float, float, float] | None = None
+
+            if cfg.teacher_allow_occluded_oracle:
+                nearest_opp: LivePlayerState | None = None
+                best_score = float("inf")
+                for p in snap.players:
+                    if (
+                        not p.player_alive
+                        or int(p.team_num) not in (2, 3)
+                        or int(p.team_num) == int(ego.team_num)
+                    ):
+                        continue
+                    d_xy = math.hypot(float(p.pos_x) - ex, float(p.pos_y) - ey)
+                    dz = abs(float(p.pos_z) - ez)
+                    score = d_xy + 4.0 * max(0.0, dz - 72.0)
+                    if score < best_score:
+                        best_score = score
+                        nearest_opp = p
+                if nearest_opp is not None:
+                    ox, oy, oz = (
+                        float(nearest_opp.pos_x),
+                        float(nearest_opp.pos_y),
+                        float(nearest_opp.pos_z),
+                    )
+                    route = _nav_route_3d(ego, (ox, oy, oz))
+                    if route is not None:
+                        wp_m, wp_l = route
+                        if math.hypot(wp_m[0] - ox, wp_m[1] - oy) < 32.0:
+                            walk_pt = (ex, ey, ez)
+                        else:
+                            walk_pt = wp_m
+                        look_pt = wp_l
+            elif cfg.teacher_use_peek_waypoints:
+                ego_wp = _select_dust2_ego_peek_target(ego)
+                if ego_wp is not None:
+                    mx, my, lx, ly = ego_wp
+                    walk_pt = (mx, my, ez)
+                    look_pt = (lx, ly, ez)
+
+            if walk_pt is not None and look_pt is not None:
+                wx = walk_pt[0] - ex
+                wy = walk_pt[1] - ey
+                moving = math.hypot(wx, wy) > 8.0
+                walk_err = _wrap_angle_180(math.degrees(math.atan2(wy, wx)) - float(ego.yaw))
+
+                vx = look_pt[0] - ex
+                vy = look_pt[1] - ey
+                vz = look_pt[2] - ez
+                flat = math.hypot(vx, vy)
+                far = flat > 48.0
+                look_yaw = _wrap_angle_180(math.degrees(math.atan2(vy, vx)) - float(ego.yaw))
+                look_pitch_raw = -math.degrees(
+                    math.atan2(vz + 18.0 * float(ego.duck_amount), max(flat, 1.0))
+                )
+                pitch_cap = float(cfg.teacher_v2_walk_pitch_cap)
+                look_pitch = float(np.clip(look_pitch_raw, -pitch_cap, pitch_cap)) - float(
+                    ego.pitch
+                )
+
+                deadband = float(cfg.teacher_v2_walk_deadband_deg)
+                full_deg = max(deadband + 1e-3, float(cfg.teacher_v2_walk_full_deg))
+                turn_cap = float(cfg.teacher_v2_walk_turn_cap)
+
+                def _rest(err: float, centers: np.ndarray) -> float:
+                    if not far:
+                        return 0.0
+                    share = float(
+                        np.clip((abs(err) - deadband) / (full_deg - deadband), 0.0, 1.0)
+                    )
+                    turn = float(np.clip(share * err, -turn_cap, turn_cap))
+                    return _snap_to_centers(turn, centers, toward_zero=True)
+
+                dy = _rest(look_yaw, yaw_centers)
+                dp = _rest(look_pitch, pitch_centers)
+                yaw_bin = int(action_space.quantize_yaw(np.array([dy], dtype=np.float32))[0])
+                pitch_bin = int(action_space.quantize_pitch(np.array([dp], dtype=np.float32))[0])
+
+                if moving:
+                    rel = (walk_err - dy) / 45.0
+                    near = round(rel)
+                    other = (near + 1.0) if rel >= near else (near - 1.0)
+                    horiz_speed = math.hypot(float(ego.vel_x), float(ego.vel_y))
+                    held = horiz_speed < float(cfg.teacher_v2_walk_obstructed_speed)
+                    key = math.radians(45.0 * (other if held else near))
+                    if math.cos(key) > 0.38:
+                        buttons[_FWD_BTN_INDEX] = 1.0
+                    if math.cos(key) < -0.38:
+                        buttons[_BACK_BTN_INDEX] = 1.0
+                    if math.sin(key) > 0.38:
+                        buttons[_LEFT_BTN_INDEX] = 1.0
+                    if math.sin(key) < -0.38:
+                        buttons[_RIGHT_BTN_INDEX] = 1.0
+
+    return {
+        "pitch_bin": pitch_bin,
+        "yaw_bin": yaw_bin,
+        "delta_pitch": dp,
+        "delta_yaw": dy,
+        "buttons": buttons,
+        "weapon_class": 0,
+        "next_burst_counter": next_burst_counter,
+    }
+
+
 def compute_privileged_teacher_action(
     snap: LiveServerSnapshot | None,
     vis: LiveVisibilityTargets | None,
@@ -479,6 +811,17 @@ def compute_privileged_teacher_action(
 
     if vis is None or (ego is not None and not ego.player_alive):
         return _neutral()
+
+    if cfg.teacher_v2_turn_rules:
+        return _compute_teacher_v2_action(
+            snap,
+            vis,
+            ego,
+            action_space,
+            cfg,
+            step_idx=step_idx,
+            burst_counter=burst_counter,
+        )
 
     buttons = np.zeros((n_btn,), dtype=np.float32)
     dp = 0.0
