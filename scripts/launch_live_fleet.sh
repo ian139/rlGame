@@ -479,6 +479,12 @@ rejoin_fleet() {
     [[ "${joined}" -ge "${NUM_WORKERS}" ]] && break
     sleep 2
   done
+  if [[ "${HUD_OFF}" == "1" ]]; then
+    echo "[fleet] Applying post-join HUD-off cvars via VConsole2 (cl_drawhud 0 requires sv_cheats 1 on server)..."
+    for ((i = 0; i < NUM_WORKERS; i++)); do
+      vcon_send "$((BASE_VCON_PORT + i))" "cl_drawhud 0; crosshair 0; r_drawviewmodel 1; r_fullscreen_gamma 2.0"
+    done
+  fi
   status_fleet
 }
 
