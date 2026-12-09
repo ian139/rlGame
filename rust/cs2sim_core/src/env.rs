@@ -275,6 +275,11 @@ pub struct BotParams {
     /// Height above the target's feet the bot aims at when not aiming at the head, u.
     /// 46 is the chest; live stock bots (difficulty 0-1) land mostly stomach and leg hits.
     pub aim_z: f32,
+    /// Steps of target motion the bot leads by: it aims where the target will be after
+    /// `aim_lead` steps at its current velocity. Without a lead a bot that re-aims once per
+    /// step trails any strafing target and almost never hits it (2% of shots on a running
+    /// player, against 70% on a standing one), which a learning agent exploits by rushing.
+    pub aim_lead: f32,
 }
 
 impl Default for BotParams {
@@ -293,6 +298,7 @@ impl Default for BotParams {
             fov_half_deg: 60.0,
             recoil_comp: 0.5,
             aim_z: 46.0,
+            aim_lead: 1.0,
         }
     }
 }
@@ -884,6 +890,44 @@ impl BatchEnv {
                 movement::tick(&self.world, &self.mp, &mut p.mv, &cmd, dt);
             }
 
+            // Players block each other: push overlapping hulls apart horizontally (each moves
+            // half the overlap, and only if its new spot is free of map geometry).
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if !e.players[i].alive || !e.players[j].alive {
+                        continue;
+                    }
+                    let (pi, pj) = (e.players[i].mv.pos, e.players[j].mv.pos);
+                    let hi = 72.0 - 18.0 * e.players[i].mv.duck_amount;
+                    let hj = 72.0 - 18.0 * e.players[j].mv.duck_amount;
+                    if pi.z >= pj.z + hj || pj.z >= pi.z + hi {
+                        continue;
+                    }
+                    let d = v3(pj.x - pi.x, pj.y - pi.y, 0.0);
+                    let dist = d.len2d();
+                    const MIN_SEP: f32 = 32.0;
+                    if dist >= MIN_SEP {
+                        continue;
+                    }
+                    let dir = if dist > 1e-3 { d * (1.0 / dist) } else { v3(1.0, 0.0, 0.0) };
+                    let push = dir * (0.5 * (MIN_SEP - dist));
+                    for (k, delta) in [(i, -push), (j, push)] {
+                        let p = &mut e.players[k];
+                        let (mins, maxs) = movement::hull(&self.mp, p.mv.duck_amount);
+                        let to = p.mv.pos + delta;
+                        if !self.world.box_overlaps(to, mins, maxs, crate::world::BLOCK_PLAYER) {
+                            p.mv.pos = to;
+                        }
+                        // Lose the velocity component that drives into the other player.
+                        let toward = if k == i { dir } else { -dir };
+                        let vn = p.mv.vel.dot(toward);
+                        if vn > 0.0 {
+                            p.mv.vel -= toward * vn;
+                        }
+                    }
+                }
+            }
+
             // Weapons: everyone fires on the same tick state, then hits are applied.
             let mut hits: [(usize, usize, u8, f32); MAXP] = [(0, 0, 0, 0.0); MAXP];
             let mut n_hits = 0;
@@ -1184,7 +1228,9 @@ impl BatchEnv {
                         break;
                     }
                 }
-                let to = q.mv.pos + v3(0.0, 0.0, h) - eye;
+                // Lead the target and allow for the bot's own motion over the coming step.
+                let lead = (q.mv.vel - me.mv.vel) * (bp.aim_lead * step_dt);
+                let to = q.mv.pos + lead + v3(0.0, 0.0, h) - eye;
                 let want_yaw = to.y.atan2(to.x).to_degrees();
                 let want_pitch = -(to.z.atan2(to.len2d())).to_degrees();
                 let nz = [self.uniform(e, STREAM_BOT) * 2.0 - 1.0, self.uniform(e, STREAM_BOT) * 2.0 - 1.0];
@@ -1683,7 +1729,7 @@ named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef
 
 named_params!(set_bot_param, get_bot_param, bot_param_names, BotParams, [
     reaction_time, turn_rate, aim_gain, aim_noise, fire_cone, burst_shots, burst_pause,
-    move_mode, strafe_period, aim_head, fov_half_deg, recoil_comp, aim_z,
+    move_mode, strafe_period, aim_head, fov_half_deg, recoil_comp, aim_z, aim_lead,
 ]);
 
 named_params!(set_combat_param, get_combat_param, combat_param_names, CombatParams, [
