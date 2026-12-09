@@ -6,6 +6,7 @@
 #
 # Required env: RUN_DIR SHARDS MAX_STEPS CARDS
 # Optional env: VAL_SHARDS SEED BS GA WORKERS LR WARMUP EXTRA REPO CONFIG
+#               REPLACES (comma list of job ids writing the same RUN_DIR; cancelled once this job starts)
 #
 #SBATCH --requeue
 #SBATCH --signal=B:USR1@240
@@ -26,6 +27,15 @@ PREC=$("$WS/.venv/bin/python" -c "import torch; print('bf16' if torch.cuda.get_d
 echo "[launch] job=${SLURM_JOB_ID} restart=${SLURM_RESTART_COUNT:-0} host=$(hostname) gpus=${NGPU}x ${GPU}" \
      "cpus=${SLURM_CPUS_PER_TASK:-?} mem=${SLURM_MEM_PER_NODE:-?}MB workers=${WORKERS:-12} precision=${PREC}" \
      "bs=${BS:-16} ga=${GA:-2} eff_batch=$(( ${BS:-16} * ${GA:-2} * NGPU )) repo=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || cat "$REPO/REVISION" 2>/dev/null) start=$(date -u +%FT%TZ)"
+
+# Take over a run from older jobs only once this job holds its GPU (they checkpoint on SIGTERM).
+if [ -n "${REPLACES:-}" ] && squeue -h -j "$REPLACES" 2>/dev/null | grep -q .; then
+  echo "[launch] stopping replaced job(s) ${REPLACES}"
+  # shellcheck disable=SC2086
+  scancel ${REPLACES//,/ }
+  while squeue -h -j "$REPLACES" 2>/dev/null | grep -q .; do sleep 10; done
+  echo "[launch] replaced job(s) gone at $(date -u +%FT%TZ)"
+fi
 
 if [ "$NGPU" -gt 1 ]; then
   LAUNCH=("$WS/.venv/bin/torchrun" --standalone --nproc_per_node="$NGPU")
