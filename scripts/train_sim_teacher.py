@@ -159,7 +159,7 @@ def evaluate(
     greedy: bool = False,
 ) -> dict[str, float]:
     """Fixed evaluation: the `eval_names` scenarios, unshaped reward; sampled or greedy actions."""
-    saved = {k: env.core.get_param("sim", k) for k in ("nav_shaping_coef", "timeout_penalty")}
+    saved = {k: env.core.get_param("sim", k) for k in ("nav_shaping_coef", "timeout_penalty", "spawn_jitter_yaw")}
     for k in saved:
         env.core.set_param("sim", k, 0.0)
     env.set_scenarios(eval_names)
@@ -199,6 +199,8 @@ def main() -> None:
     ap.add_argument("--warmstart-updates", type=int, default=0, help="first N updates imitate the scripted teacher (DAgger in the sim) instead of PPO")
     ap.add_argument("--kl-anchor", type=float, default=0.0, help="after the warm start: coefficient on KL(warm-start policy || policy), decaying linearly to 0")
     ap.add_argument("--kl-anchor-updates", type=int, default=300, help="updates over which the KL anchor decays to 0")
+    ap.add_argument("--kl-anchor-floor", type=float, default=0.0, help="the KL anchor coefficient never decays below this")
+    ap.add_argument("--spawn-jitter-yaw", type=float, default=0.0, help="training only: random yaw offset at spawn (degrees, +-), so off-target states are in the training distribution")
     ap.add_argument("--teacher-aim-height", type=float, default=61.0, help="scripted teacher aim point above the enemy's feet (61 = head)")
     ap.add_argument("--curriculum", action="store_true", help="kind=full only: short duels first, then mixed, then full rounds (needs --max-env-steps)")
     ap.add_argument("--eval-only", type=str, default=None, help="checkpoint to evaluate instead of training")
@@ -242,6 +244,8 @@ def main() -> None:
     params = {("sim", "obs_live_compat"): 1.0} if args.live_compat else {}
     if args.timeout_penalty:
         params[("sim", "timeout_penalty")] = args.timeout_penalty
+    if args.spawn_jitter_yaw:
+        params[("sim", "spawn_jitter_yaw")] = args.spawn_jitter_yaw
     if args.nav_shaping_coef:
         params[("sim", "nav_shaping_coef")] = args.nav_shaping_coef
         params[("sim", "nav_shaping_gamma")] = args.gamma
@@ -393,7 +397,7 @@ def main() -> None:
                     loss = pg + 0.5 * vloss - args.ent_coef * ent.mean()
                     if ref_policy is not None:
                         done_frac = (update - args.warmstart_updates - 1) / max(1, args.kl_anchor_updates)
-                        coef = args.kl_anchor * max(0.0, 1.0 - done_frac)
+                        coef = max(args.kl_anchor_floor, args.kl_anchor * max(0.0, 1.0 - done_frac))
                         if coef > 0:
                             with torch.no_grad():
                                 rp, ry, rb, _ = ref_policy.dists(f_obs[mb], None if f_cs is None else f_cs[mb])
