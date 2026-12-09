@@ -249,6 +249,9 @@ def main() -> None:
     ap.add_argument("--teammates", choices=["fitted", "scripted_v2", "scripted_v1"], default="scripted_v2", help="with --opponents: who drives the ego's teammates")
     ap.add_argument("--aim-hint", type=int, default=0, choices=[0, 1, 2], help="observation schema 5: own-view flag and fine aim error to the visible point, for the ego (1) or every player (2); needs --live-compat")
     ap.add_argument("--fight-weight", type=float, default=1.0, help="imitation loss weight of steps whose observation shows a visible enemy (walking steps weigh 1)")
+    ap.add_argument("--league-final", type=float, default=None, help="league share of episodes at the end of --league-ramp-updates PPO updates (default: stays at its --opponents share); the other kinds shrink in proportion")
+    ap.add_argument("--league-ramp-updates", type=int, default=300)
+    ap.add_argument("--resume", action="store_true", help="continue from --out/state.pt if it exists (policy, optimiser, league, KL anchor, counters); --minutes is then this job's budget")
     ap.add_argument("--league-every", type=int, default=50, help="PPO updates between league snapshots of the learner")
     ap.add_argument("--league-size", type=int, default=6, help="most recent snapshots kept as opponents")
     ap.add_argument("--obs-mode", choices=["privileged", "legal"], default="privileged")
@@ -363,14 +366,38 @@ def main() -> None:
     eval_steps = 1500 if args.kind in ("full", "fullevalv2") else 400
     # Stored in every checkpoint so a labelling install can prove it builds the same observation.
     fingerprint = compute_fingerprint(env.max_players, args.obs_mode, args.live_compat, nav_hint=args.nav_hint, aim_hint=args.aim_hint)
-    baseline = evaluate(env, policy, device, eval_steps, 10_000, eval_names)
-    print(f"untrained policy: {baseline}", flush=True)
-    log = (out / "metrics.jsonl").open("w")
-    log.write(json.dumps({"update": 0, "env_steps": 0, **baseline}) + "\n")
+    import copy
+
+    def frozen(state: dict) -> nn.Module:
+        net = copy.deepcopy(policy).eval()
+        net.load_state_dict(state)
+        for prm in net.parameters():
+            prm.requires_grad_(False)
+        return net
+
+    saved_state = torch.load(out / "state.pt", map_location=device, weights_only=False) if args.resume and (out / "state.pt").is_file() else None
+    league_states: list[dict] = []
+    base_shares = dict(env.shares) if args.opponents else {}
+    if saved_state is None:
+        baseline = evaluate(env, policy, device, eval_steps, 10_000, eval_names)
+        print(f"untrained policy: {baseline}", flush=True)
+        log = (out / "metrics.jsonl").open("w")
+        log.write(json.dumps({"update": 0, "env_steps": 0, **baseline}) + "\n")
+    else:
+        baseline = saved_state["baseline"]
+        policy.load_state_dict(saved_state["policy"])
+        opt.load_state_dict(saved_state["opt"])
+        league_states = saved_state["league"]
+        league = [greedy_actor(frozen(st), device) for st in league_states]
+        if league:
+            env.set_league(league)
+        log = (out / "metrics.jsonl").open("a")
+        print(f"resumed at update {saved_state['update']}, {saved_state['env_steps']:,} env steps, {len(league)} league members", flush=True)
 
     space = ActionSpace()
     teacher_cfg = ScriptedTeacherConfig(aim_height=args.teacher_aim_height, version=args.teacher_version)
-    ref_policy = None  # frozen copy of the warm-started policy, for the KL anchor
+    # Frozen copy of the warm-started policy, for the KL anchor.
+    ref_policy = frozen(saved_state["ref"]) if saved_state is not None and saved_state["ref"] is not None else None
     btn_idx = list(TRAINABLE_BUTTONS)
 
     def train_scenarios(progress: float) -> tuple[str, ...]:
@@ -395,8 +422,20 @@ def main() -> None:
     trunc_buf = torch.zeros((t, b), device=device)
 
     start = time.time()
-    update = 0
-    env_steps = 0
+    update = saved_state["update"] if saved_state is not None else 0
+    env_steps = saved_state["env_steps"] if saved_state is not None else 0
+    steps_at_start, minutes_before = env_steps, (saved_state["minutes"] if saved_state is not None else 0.0)
+
+    def save_state() -> None:
+        torch.save(
+            {
+                "policy": policy.state_dict(), "opt": opt.state_dict(), "update": update, "env_steps": env_steps, "league": league_states,
+                "ref": None if ref_policy is None else ref_policy.state_dict(), "baseline": baseline,
+                "minutes": minutes_before + (time.time() - start) / 60,
+            },
+            out / "state.pt",
+        )  # fmt: skip
+
     while time.time() - start < args.minutes * 60 and env_steps < args.max_env_steps:
         update += 1
         stats.reset()
@@ -406,12 +445,14 @@ def main() -> None:
             env.set_scenarios(phase)
             print(f"curriculum: now training on {len(phase)} scenarios at {env_steps:,} env steps", flush=True)
         warm = update <= args.warmstart_updates
+        if args.opponents and args.league_final is not None and not warm:
+            # The league's share of episodes grows as training goes on; the other kinds shrink in proportion.
+            frac = min(1.0, (update - args.warmstart_updates) / max(1, args.league_ramp_updates))
+            lg = base_shares.get("league", 0.0) + frac * (args.league_final - base_shares.get("league", 0.0))
+            rest = max(1e-9, 1.0 - base_shares.get("league", 0.0))
+            env.set_shares({k: (lg if k == "league" else v * (1.0 - lg) / rest) for k, v in {**base_shares, "league": lg}.items()})
         if not warm and args.warmstart_updates and args.kl_anchor and ref_policy is None:
-            import copy
-
-            ref_policy = copy.deepcopy(policy).eval()
-            for prm in ref_policy.parameters():
-                prm.requires_grad_(False)
+            ref_policy = frozen(policy.state_dict())
             torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update, "obs_fingerprint": fingerprint, "arch": args.arch}, out / "warmstart.pt")
             ws_eval = {
                 "sampled": evaluate(env, policy, device, eval_steps, 10_000, eval_names),
@@ -544,18 +585,15 @@ def main() -> None:
                 opt.step()
                 kls.append(float((f_logp[mb] - logp).mean()))
         if args.opponents and not warm and (update - args.warmstart_updates) % args.league_every == 0:
-            import copy
-
-            snap = copy.deepcopy(policy).eval()
-            for prm in snap.parameters():
-                prm.requires_grad_(False)
-            league.append(greedy_actor(snap, device))
+            league_states.append(copy.deepcopy(policy.state_dict()))
+            league_states = league_states[-args.league_size :]
+            league.append(greedy_actor(frozen(league_states[-1]), device))
             league = league[-args.league_size :]
             env.set_league(league)
             print(f"league: snapshot at update {update}, {len(league)} members", flush=True)
         row = {
-            "update": update, "env_steps": env_steps, "minutes": (time.time() - start) / 60,
-            "steps_per_sec": env_steps / (time.time() - start), "kl": float(np.mean(kls)),
+            "update": update, "env_steps": env_steps, "minutes": minutes_before + (time.time() - start) / 60,
+            "steps_per_sec": (env_steps - steps_at_start) / (time.time() - start), "kl": float(np.mean(kls)),
             "value_loss": float(vloss), "train_scenarios": len(phase), "phase": "imitate" if warm else "ppo",
             "teacher_share": beta, "league": len(league), **stats.summary(),
         }  # fmt: skip
@@ -564,11 +602,17 @@ def main() -> None:
         if update % 5 == 1:
             print({k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()}, flush=True)
             torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update, "obs_fingerprint": fingerprint, "arch": args.arch}, out / "latest.pt")
+            save_state()
 
     torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update, "obs_fingerprint": fingerprint, "arch": args.arch}, out / "latest.pt")
+    save_state()
+    if env_steps < args.max_env_steps:
+        log.close()
+        print(f"stopped at this job's time budget: update {update}, {env_steps:,} of {args.max_env_steps:,.0f} env steps; run again with --resume", flush=True)
+        return
     final = evaluate(env, policy, device, eval_steps, 10_000, eval_names)
     final_greedy = evaluate(env, policy, device, eval_steps, 10_000, eval_names, greedy=True)
-    print(f"trained policy ({update} updates, {env_steps:,} env steps): sampled {final} greedy {final_greedy}", flush=True)
+    print(f"FINISHED trained policy ({update} updates, {env_steps:,} env steps): sampled {final} greedy {final_greedy}", flush=True)
     row = {"update": update, "env_steps": env_steps, "final_eval": final, "final_eval_greedy": final_greedy, "baseline_eval": baseline}
     log.write(json.dumps(row) + "\n")
     log.close()
