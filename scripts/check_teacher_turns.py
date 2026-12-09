@@ -50,6 +50,7 @@ def run(policy, cfg: ScriptedTeacherConfig, scenarios, n: int, steps: int, seed:
     space = ActionSpace()
     obs, _ = env.reset(seed)
     p = env.max_players
+    pad = 0 if policy is None else policy.trunk[0].in_features - env.obs_dim
     stats = _trainer.EpisodeStats(n)
     turns = {(seen, axis): [] for seen in (True, False) for axis in ("yaw", "pitch")}
     since_seen = np.full(n, -1)  # steps since an enemy came into sight this episode; -1 = not yet, -2 = shot taken
@@ -61,7 +62,10 @@ def run(policy, cfg: ScriptedTeacherConfig, scenarios, n: int, steps: int, seed:
             action = {"pitch_bin": pitch, "yaw_bin": yaw, "buttons": lab["buttons"]}
         else:
             with torch.no_grad():
-                tp, ty, btn, _, _ = policy.act(torch.from_numpy(obs), greedy=True)
+                o = obs
+                if pad:  # a 6-player teacher on fewer players: absent blocks go before the sound features
+                    o = np.concatenate([obs[:, :-48], np.zeros((n, pad), np.float32), obs[:, -48:]], axis=1)
+                tp, ty, btn, _, _ = policy.act(torch.from_numpy(o), greedy=True)
             action = _trainer.to_env_action(tp, ty, btn)
             pitch, yaw = action["pitch_bin"], action["yaw_bin"]
         players = env.players
