@@ -128,6 +128,7 @@ def main() -> None:
     ap.add_argument("--policy", action="append", default=[], metavar="NAME=CHECKPOINT")
     ap.add_argument("--sweep", action="append", default=[], metavar="NAME", help="also run the mean decoder at fire thresholds 0.2, 0.3, 0.4")
     ap.add_argument("--decoder", action="append", default=[], choices=tuple(DECODERS), help="closed-loop decoders to run (default: all three)")
+    ap.add_argument("--opponent", choices=("fitted_bot", "scripted_v2"), default="fitted_bot")
     ap.add_argument("--out", required=True)
     ap.add_argument("--name", default="recipes_eval", help="file stem of the JSON and the table")
     ap.add_argument("--num-envs", type=int, default=512)
@@ -150,10 +151,16 @@ def main() -> None:
     if unknown:
         raise SystemExit(f"--sweep names without a --policy: {unknown}")
     duels = tuple(s for s in default_sim_scenarios() if s.kind == "duel")
-    env = FastSimVecEnv(FastSimConfig(num_envs=args.num_envs, scenarios=duels, seed=args.seed, obs_mode="legal", params={("sim", "obs_live_compat"): 1}))
+    cfg = FastSimConfig(num_envs=args.num_envs, scenarios=duels, seed=args.seed, obs_mode="legal", params={("sim", "obs_live_compat"): 1})
+    if args.opponent == "scripted_v2":  # the enemy is the scripted sim teacher, version 2, instead of the fitted bot
+        from cs2rl.sim.scripted_teacher import ScriptedOpponentEnv
+
+        env = ScriptedOpponentEnv(cfg)
+    else:
+        env = FastSimVecEnv(cfg)
     space = ActionSpace()
     res: dict = {
-        "scenarios": [s.name for s in duels], "bot_params": {f"{g}.{k}": v for (g, k), v in FITTED_PARAMS.items() if g == "bot"},
+        "scenarios": [s.name for s in duels], "opponent": args.opponent, "bot_params": {f"{g}.{k}": v for (g, k), v in FITTED_PARAMS.items() if g == "bot"},
         "num_envs": args.num_envs, "episodes_per_env": args.episodes_per_env, "seed": args.seed, "sample_temperature": SAMPLE_TEMPERATURE,
         "closed_loop": {},
     }  # fmt: skip
