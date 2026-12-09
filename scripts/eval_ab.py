@@ -374,6 +374,8 @@ class TeacherEvalRunner:
         novis_steps = 0
         fire_vis = 0
         fire_novis = 0
+        vis_abs_dy: list[float] = []
+        novis_abs_dy: list[float] = []
         t0 = time.perf_counter()
 
         while active_sc or pending_resets:
@@ -409,12 +411,15 @@ class TeacherEvalRunner:
                 )
                 burst_counters[w] = int(act.get("next_burst_counter", 0))
                 fired = bool(act["buttons"][7] >= 0.5)
+                abs_dy = abs(float(act.get("delta_yaw", 0.0)))
                 if vis is not None and bool(vis.enemy_los):
                     vis_steps += 1
+                    vis_abs_dy.append(abs_dy)
                     if fired:
                         fire_vis += 1
                 else:
                     novis_steps += 1
+                    novis_abs_dy.append(abs_dy)
                     if fired:
                         fire_novis += 1
                 actions.append(act)
@@ -489,6 +494,8 @@ class TeacherEvalRunner:
             "fire_p_novis": (fire_novis / novis_steps) if novis_steps else float("nan"),
             "hm_loc_err_patches": float("nan"),
             "fire_p_teammate_only": float("nan"),
+            "vis_abs_dy": vis_abs_dy,
+            "novis_abs_dy": novis_abs_dy,
             "episodes": episodes,
         }
 
@@ -497,10 +504,12 @@ class SimTeacherEvalRunner:
     """Sim-bridge teacher runner (`sim_teacher:<path>`, `sim_scripted`, `sim_scripted:v2`)."""
 
     def __init__(self, vec_env: Any, ckpt_path: str | None, *, scripted_version: int = 1) -> None:
+        from cs2rl.models.action_space import ActionSpace
         from cs2rl.sim.live_teacher import ScriptedSimTeacherPolicy, SimTeacherPolicy
 
         self.vec_env = vec_env
         self.num_envs = len(vec_env.envs)
+        self._yaw_centers = np.asarray(ActionSpace().yaw_centers, dtype=np.float64)
         if ckpt_path is None:
             self.policy: Any = ScriptedSimTeacherPolicy(
                 num_envs=self.num_envs, max_players=6, version=int(scripted_version)
@@ -548,6 +557,8 @@ class SimTeacherEvalRunner:
         novis_steps = 0
         fire_vis = 0
         fire_novis = 0
+        vis_abs_dy: list[float] = []
+        novis_abs_dy: list[float] = []
         t0 = time.perf_counter()
 
         while active_sc or pending_resets:
@@ -573,12 +584,18 @@ class SimTeacherEvalRunner:
             for w, act in zip(active_workers, actions, strict=True):
                 vis = info_map[w].get("live_vis_targets")
                 fired = bool(act["buttons"][7] >= 0.5)
+                if "delta_yaw" in act:
+                    abs_dy = abs(float(act["delta_yaw"]))
+                else:
+                    abs_dy = abs(float(self._yaw_centers[int(act["yaw_bin"])]))
                 if vis is not None and bool(vis.enemy_los):
                     vis_steps += 1
+                    vis_abs_dy.append(abs_dy)
                     if fired:
                         fire_vis += 1
                 else:
                     novis_steps += 1
+                    novis_abs_dy.append(abs_dy)
                     if fired:
                         fire_novis += 1
 
@@ -648,6 +665,8 @@ class SimTeacherEvalRunner:
             "fire_p_novis": (fire_novis / novis_steps) if novis_steps else float("nan"),
             "hm_loc_err_patches": float("nan"),
             "fire_p_teammate_only": float("nan"),
+            "vis_abs_dy": vis_abs_dy,
+            "novis_abs_dy": novis_abs_dy,
             "episodes": episodes,
         }
 
@@ -774,6 +793,8 @@ def main() -> None:
             return SimTeacherEvalRunner(vec_env, None, scripted_version=1)
         if ckpt == "sim_scripted:v2":
             return SimTeacherEvalRunner(vec_env, None, scripted_version=2)
+        if ckpt == "sim_scripted:v4":
+            return SimTeacherEvalRunner(vec_env, None, scripted_version=4)
         if ckpt.startswith("sim_teacher:"):
             return SimTeacherEvalRunner(vec_env, ckpt.split(":", 1)[1])
         ppo_cfg = OnlinePPOConfig(
@@ -819,6 +840,10 @@ def main() -> None:
 
             raw_eps: dict[str, list[dict[str, Any]]] = {"A": [], "B": []}
             aux_stats: dict[str, list[dict[str, float]]] = {"A": [], "B": []}
+            turn_samples: dict[str, dict[str, list[float]]] = {
+                "A": {"vis": [], "novis": []},
+                "B": {"vis": [], "novis": []},
+            }
             total_dropped: dict[str, int] = {"A": 0, "B": 0}
 
             t0 = time.monotonic()
@@ -835,6 +860,10 @@ def main() -> None:
                         seed=b_seed,
                     )
                     total_dropped[arm] += int(res.get("dropped_episodes", 0))
+                    if "vis_abs_dy" in res:
+                        turn_samples[arm]["vis"].extend(res["vis_abs_dy"])
+                    if "novis_abs_dy" in res:
+                        turn_samples[arm]["novis"].extend(res["novis_abs_dy"])
                     aux_stats[arm].append(
                         {
                             "fire_p_vis": float(res.get("fire_p_vis", float("nan"))),
@@ -869,6 +898,29 @@ def main() -> None:
                 }
                 for arm in ("A", "B")
             }
+
+            def _quantiles(vals: list[float]) -> dict[str, float] | None:
+                if not vals:
+                    return None
+                arr = np.asarray(vals, dtype=np.float64)
+                p50, p75, p90, p99 = np.percentile(arr, [50, 75, 90, 99])
+                return {
+                    "n": int(arr.size),
+                    "p50": float(p50),
+                    "p75": float(p75),
+                    "p90": float(p90),
+                    "p99": float(p99),
+                }
+
+            turn_q = {
+                arm: {
+                    "vis": _quantiles(turn_samples[arm]["vis"]),
+                    "novis": _quantiles(turn_samples[arm]["novis"]),
+                }
+                for arm in ("A", "B")
+            }
+            if any(turn_q[arm]["vis"] or turn_q[arm]["novis"] for arm in ("A", "B")):
+                ab["turn_yaw_quantiles"] = turn_q
             report["difficulties"][f"d{diff}"] = ab
 
             oa = ab["a"]["overall"]

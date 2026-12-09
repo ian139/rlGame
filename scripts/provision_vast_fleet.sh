@@ -104,10 +104,10 @@ if [[ ! -x /opt/cs2/game/bin/linuxsteamrt64/cs2 ]]; then
   echo 'WARNING: /opt/cs2 not installed yet. Install CS2 + CounterStrikeSharp/CS2RLBridge to /opt/cs2 before launching fleet.'
   exit 3
 fi
-pgrep -f 'Xvfb :99' >/dev/null || (nohup Xvfb :99 -screen 0 1280x800x24 >/tmp/xvfb99.log 2>&1 < /dev/null &)
+pgrep -f 'Xvfb :99' >/dev/null || (nohup Xvfb :99 -screen 0 1280x800x24 -ac >/tmp/xvfb99.log 2>&1 < /dev/null &)
 sleep 2
 if ! pgrep -u user -f 'steamwebhelper|ubuntu12_32/steam' >/dev/null; then
-  su - user -c 'DISPLAY=:99 nohup steam -silent -no-browser >/tmp/steam99.log 2>&1 < /dev/null &'
+  su - user -c 'DISPLAY=:99 nohup dbus-run-session -- /home/user/.local/share/Steam/steam.sh -no-cef-sandbox >/tmp/steam99.log 2>&1 < /dev/null &'
   sleep 15
 fi
 cd /root/rlGame
