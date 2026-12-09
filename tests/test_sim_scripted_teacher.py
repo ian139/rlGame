@@ -249,3 +249,29 @@ def test_version3_walks_to_a_legal_goal_and_the_nav_hint_points_along_it() -> No
     assert steps >= 6
     np.testing.assert_array_equal(acts["there"][:steps], acts["moved"][:steps])
     assert acts["there"].any()
+
+
+def test_aim_hint_reports_the_enemy_in_the_egos_own_view_with_a_fine_error() -> None:
+    """Schema 5: block feature 3 is "in my own view", feature 13 the yaw error and own feature 19 the pitch error, both compressed."""
+    from cs2rl.live.scenarios import CombatScenario, SpawnPoint
+
+    ego, foe = (1420.0, 1280.0, -4.0), (1120.0, 560.0, 14.0)  # A long, open ground
+    toward = float(np.degrees(np.arctan2(foe[1] - ego[1], foe[0] - ego[0])))
+    params = {("bot", "reaction_time"): 1e9, ("bot", "move_mode"): 0, ("sim", "obs_live_compat"): 1}
+    fine = lambda deg: np.sign(deg) * np.minimum(1.0, np.sqrt(np.abs(deg) / 16.0))  # noqa: E731
+    for off, in_view in ((4.0, True), (-1.0, True), (40.0, True), (70.0, False), (150.0, False)):
+        sc = CombatScenario("probe", "duel", "de_dust2", "CT", (SpawnPoint("CT", ego, yaw=toward + off, weapon="weapon_m4a1"), SpawnPoint("T", foe, yaw=0.0, weapon="weapon_ak47")), max_steps=64)  # fmt: skip
+        obs = {}
+        for hint in (0, 1):
+            env = FastSimVecEnv(FastSimConfig(num_envs=1, scenarios=(sc,), obs_mode="legal", seed=1, params={**params, ("sim", "obs_aim_hint"): hint}))
+            obs[hint], _ = env.reset(1)
+            assert env.players[0, 0, PF["los_mask"]] != 0
+        block = obs[1][0, 24:44]
+        assert block[1] == 1.0 and block[3] == float(in_view)
+        # The enemy is to the right of the view when the view is turned left of it: error = -off.
+        want = fine(-off) if in_view else 0.0
+        assert abs(block[13] - want) < 0.02, (off, block[13], want)
+        assert (obs[1][0, 19] != 0.0) == in_view and abs(obs[1][0, 19]) < 0.5  # the head is a little below eye level here
+        # Without the hint the same slots are the old ones: team-spotted flag, zero health, constant 1.
+        assert obs[0][0, 24 + 13] == 0.0 and obs[0][0, 19] == 1.0
+        np.testing.assert_array_equal(np.delete(obs[0][0], [19, 24 + 3, 24 + 13]), np.delete(obs[1][0], [19, 24 + 3, 24 + 13]))

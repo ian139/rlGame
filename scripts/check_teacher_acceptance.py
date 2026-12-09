@@ -78,8 +78,9 @@ def teammate_probe_scenarios() -> tuple[CombatScenario, ...]:
     return tuple(out)
 
 
-def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = False, teacher_version: int = 1, hybrid: bool = False) -> dict[str, float]:
-    params = {("sim", "obs_live_compat"): 1}
+def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = False, teacher_version: int = 1, hybrid: bool = False,
+            extra_params: dict | None = None) -> dict[str, float]:  # fmt: skip
+    params = {("sim", "obs_live_compat"): 1, **(extra_params or {})}
     if probe:  # everyone but the ego stands still, so the teammate stays in front
         params.update({("bot", "reaction_time"): 1e9, ("bot", "move_mode"): 0})
     env = FastSimVecEnv(
@@ -224,6 +225,10 @@ def main() -> int:
     ap.add_argument("--scripted", action="store_true", help="judge the scripted sim teacher instead of a checkpoint (calibrates the check)")
     ap.add_argument("--teacher-version", type=int, default=1, help="scripted teacher version: the one judged with --scripted, and the perturbed driver")
     ap.add_argument("--hybrid", action="store_true", help="judge the hybrid labeller: --ckpt in fights, scripted version 2 otherwise")
+    ap.add_argument("--nav-hint", type=int, default=0, help="observation schema 4 or 5, for checkpoints trained with it")
+    ap.add_argument("--aim-hint", type=int, default=0, help="observation schema 5, for checkpoints trained with it")
+    ap.add_argument("--jitter-pos", type=float, default=32.0, help="random spawn offset (units, +-), so the check is not one trajectory per scenario")
+    ap.add_argument("--jitter-yaw", type=float, default=20.0, help="random spawn yaw offset (degrees, +-)")
     ap.add_argument("--envs", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=300)
     ap.add_argument("--json", default=None)
@@ -233,6 +238,8 @@ def main() -> int:
     policy = None
     if args.ckpt:
         policy = _trainer.load_teacher(args.ckpt)
+    hints = {("sim", "obs_nav_hint"): args.nav_hint, ("sim", "obs_aim_hint"): args.aim_hint}
+    extra = {**hints, ("sim", "spawn_jitter_pos"): args.jitter_pos, ("sim", "spawn_jitter_yaw"): args.jitter_yaw}
     groups = {
         "duels (1v1)": tuple(s for s in EVAL_V2_SCENARIOS if len(s.spawns) == 2),
         "skirmishes (2v2)": tuple(s for s in EVAL_V2_SCENARIOS if len(s.spawns) == 4),
@@ -240,7 +247,7 @@ def main() -> int:
     }
     report, failed = {}, 0
     for name, scenarios in groups.items():
-        r = measure(policy, scenarios, args.envs, args.steps, seed=11, teacher_version=args.teacher_version, hybrid=args.hybrid)
+        r = measure(policy, scenarios, args.envs, args.steps, seed=11, teacher_version=args.teacher_version, hybrid=args.hybrid, extra_params=extra)
         report[name] = r
         if "skipped" in r:
             print(f"{name}: skipped (checkpoint handles fewer players)")
@@ -253,7 +260,7 @@ def main() -> int:
             failed += not ok
             print(f"  {'PASS' if ok else 'FAIL'} {key:<30} {r[key]:.4f} {'<=' if kind == 'max' else '>='} {bound}")
     # The teammate threshold, tested on purpose: a teammate in front, no enemy in sight.
-    r = measure(policy, teammate_probe_scenarios(), 512, 40, seed=13, probe=True, teacher_version=args.teacher_version, hybrid=args.hybrid)
+    r = measure(policy, teammate_probe_scenarios(), 512, 40, seed=13, probe=True, teacher_version=args.teacher_version, hybrid=args.hybrid, extra_params=hints)
     report["teammate probe"] = r
     ok = r["fire_teammate_only_steps"] == 0
     failed += not ok
