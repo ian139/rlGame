@@ -199,6 +199,11 @@ def main() -> None:
     ap.add_argument("--warmstart-updates", type=int, default=0, help="first N updates imitate the scripted teacher (DAgger in the sim) instead of PPO")
     ap.add_argument("--kl-anchor", type=float, default=0.0, help="after the warm start: coefficient on KL(warm-start policy || policy), decaying linearly to 0")
     ap.add_argument("--kl-anchor-updates", type=int, default=300, help="updates over which the KL anchor decays to 0")
+    ap.add_argument(
+        "--perturb-frac", type=float, default=0.0,
+        help="PPO phase: share of envs per rollout driven by a noisy version of the scripted teacher; on those "
+        "steps the policy is trained to give the scripted teacher's action (states it did not choose)",
+    )
     ap.add_argument("--kl-anchor-floor", type=float, default=0.0, help="the KL anchor coefficient never decays below this")
     ap.add_argument("--spawn-jitter-yaw", type=float, default=0.0, help="training only: random yaw offset at spawn (degrees, +-), so off-target states are in the training distribution")
     ap.add_argument("--teacher-aim-height", type=float, default=61.0, help="scripted teacher aim point above the enemy's feet (61 = head)")
@@ -299,6 +304,7 @@ def main() -> None:
     btn_buf = torch.zeros((t, b, len(TRAINABLE_BUTTONS)), device=device)
     logp_buf = torch.zeros((t, b), device=device)
     val_buf = torch.zeros((t, b), device=device)
+    pert_buf = torch.zeros((t, b), device=device)  # 1 where a perturbed actor drove the ego
     cs_buf = torch.zeros((t, b, critic_dim), device=device) if critic_dim else None
     rew_buf = torch.zeros((t, b), device=device)
     term_buf = torch.zeros((t, b), device=device)
@@ -334,13 +340,32 @@ def main() -> None:
             stats = EpisodeStats(b)
         # Share of envs the scripted teacher drives this rollout (DAgger mixing), 1 -> 0 over the warm start.
         beta = max(0.0, 1.0 - (update - 1) / max(1, args.warmstart_updates)) if warm else 0.0
+        # Envs handed to a perturbed actor for this whole rollout (none while imitating).
+        pert_env = (torch.rand(b, device=device) < args.perturb_frac) if not warm else torch.zeros(b, dtype=torch.bool, device=device)
         for i in range(t):
             obs = torch.from_numpy(obs_np).to(device)
             ego_team = env.globals[:, GF["ego_team"]].copy()
             cs = torch.from_numpy(critic_state(env)).to(device) if critic_dim else None
             with torch.no_grad():
                 pitch, yaw, btn, logp, val = policy.act(obs, cs)
-            if warm:
+            pert_buf[i] = pert_env.float()
+            if not warm and bool(pert_env.any()):
+                lab = scripted_labels(env, space, teacher_cfg)
+                t_pitch = torch.from_numpy(lab["pitch_bin"]).to(device)
+                t_yaw = torch.from_numpy(lab["yaw_bin"]).to(device)
+                t_btn = torch.from_numpy(lab["buttons"][:, btn_idx]).to(device)
+                # The perturbed actor: the scripted action with a large aim error, random key
+                # holds and stray shots, so the ego ends up off target, moving, mid-fight.
+                n_pitch = (t_pitch + torch.randint(-6, 7, (b,), device=device)).clamp(0, 64)
+                n_yaw = (t_yaw + torch.randint(-14, 15, (b,), device=device)).clamp(0, 64)
+                n_btn = torch.where(torch.rand_like(t_btn) < 0.15, 1.0 - t_btn, t_btn)
+                p_mask = pert_env
+                step_action = to_env_action(torch.where(p_mask, n_pitch, pitch), torch.where(p_mask, n_yaw, yaw), torch.where(p_mask[:, None], n_btn, btn))
+                # What is stored for those envs is the scripted teacher's clean action: the label.
+                pitch = torch.where(p_mask, t_pitch, pitch)
+                yaw = torch.where(p_mask, t_yaw, yaw)
+                btn = torch.where(p_mask[:, None], t_btn, btn)
+            elif warm:
                 lab = scripted_labels(env, space, teacher_cfg)
                 t_pitch = torch.from_numpy(lab["pitch_bin"]).to(device)
                 t_yaw = torch.from_numpy(lab["yaw_bin"]).to(device)
@@ -381,20 +406,28 @@ def main() -> None:
         f_obs, f_pitch, f_yaw, f_btn = flat(obs_buf), flat(pitch_buf), flat(yaw_buf), flat(btn_buf)
         f_logp, f_adv, f_ret = flat(logp_buf), flat(adv), flat(ret)
         f_cs = flat(cs_buf) if critic_dim else None
-        f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
+        f_pert = flat(pert_buf)
+        own = f_pert < 0.5  # steps the policy itself drove: PPO applies only there
+        f_adv = (f_adv - f_adv[own].mean()) / (f_adv[own].std() + 1e-8)
         kls = []
         for _ in range(args.epochs):
             perm = torch.randperm(t * b, device=device)
             for mb in perm.chunk(args.minibatches):
                 logp, ent, val = policy.evaluate(f_obs[mb], f_pitch[mb], f_yaw[mb], f_btn[mb], None if f_cs is None else f_cs[mb])
-                vloss = 0.5 * (val - f_ret[mb]).pow(2).mean()
+                m_own = own[mb].float()
+                n_own = m_own.sum().clamp_min(1.0)
+                vloss = 0.5 * ((val - f_ret[mb]).pow(2) * m_own).sum() / n_own
                 if warm:
                     # Imitation: maximise the likelihood of the scripted teacher's action.
                     loss = -logp.mean() + 0.5 * vloss
                 else:
                     ratio = (logp - f_logp[mb]).exp()
-                    pg = -torch.min(ratio * f_adv[mb], ratio.clamp(0.8, 1.2) * f_adv[mb]).mean()
-                    loss = pg + 0.5 * vloss - args.ent_coef * ent.mean()
+                    pg = -(torch.min(ratio * f_adv[mb], ratio.clamp(0.8, 1.2) * f_adv[mb]) * m_own).sum() / n_own
+                    loss = pg + 0.5 * vloss - args.ent_coef * (ent * m_own).sum() / n_own
+                    if args.perturb_frac > 0:
+                        # On steps a perturbed actor drove, imitate the scripted teacher at full weight.
+                        m_pert = 1.0 - m_own
+                        loss = loss + (-(logp * m_pert).sum() / m_pert.sum().clamp_min(1.0))
                     if ref_policy is not None:
                         done_frac = (update - args.warmstart_updates - 1) / max(1, args.kl_anchor_updates)
                         coef = max(args.kl_anchor_floor, args.kl_anchor * max(0.0, 1.0 - done_frac))
