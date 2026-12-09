@@ -64,6 +64,9 @@ pub const PF_IS_BOT: usize = 26;
 pub const PF_LOS_MASK: usize = 27; // bit j set: this player has line of sight to slot j
 pub const PF_SHOTS_FIRED: usize = 28; // shots fired this step
 pub const PF_FLINCH: usize = 29;
+/// Input only (`observe_external`): 1 = the player holds the walk key, so its footsteps
+/// are silent. `step` never writes it.
+pub const PF_WALK_HELD: usize = 30;
 
 /// Per-env row written to the `globals` buffer (`[B, GLOBAL_FEATS]`).
 pub const GLOBAL_FEATS: usize = 12;
@@ -611,6 +614,7 @@ impl BatchEnv {
                         p.ws.reserve = r[PF_RESERVE] as i32;
                         p.ws.reloading = r[PF_RELOADING] != 0.0;
                         p.shots_step = r[PF_SHOTS_FIRED] as u32;
+                        p.buttons[BTN_WALK] = r[PF_WALK_HELD] != 0.0;
                         p.is_bot = i != 0;
                     }
                     e.n = n;
@@ -620,6 +624,35 @@ impl BatchEnv {
                 });
         }
         self.envs = envs;
+    }
+
+    /// Make `observe_external` resolve every standard item id to its own max speed and clip
+    /// size instead of the first scenario rifle. Appends to the weapon table, so the indices
+    /// of the scenario weapons do not move; nothing changes until this is called.
+    pub fn register_obs_weapons(&mut self) {
+        for def in combat::WEAPONS.iter().chain(combat::OBS_ONLY_WEAPONS.iter()) {
+            if !self.weapon_ids.contains(&def.item_id) {
+                self.weapon_ids.push(def.item_id);
+                self.weapons.push(WeaponEntry { def, table: combat::recoil_table(def) });
+            }
+        }
+    }
+
+    /// Item ids `observe_external` resolves exactly (others fall back to the first one).
+    pub fn weapon_ids(&self) -> &[u16] {
+        &self.weapon_ids
+    }
+
+    /// Per env and slot, the masks the last `step`/`observe_external` computed, flat
+    /// `[B, P, 2]`: (line-of-sight mask: bit j = this player has line of sight to slot j,
+    /// no view cone; spotted-by mask: bit i = slot i has this player in sight and in its cone).
+    pub fn visibility_masks(&self, out: &mut [i32]) {
+        for (e, o) in self.envs.iter().zip(out.chunks_mut(self.pmax * 2)) {
+            for i in 0..self.pmax {
+                o[i * 2] = e.players[i].los as i32;
+                o[i * 2 + 1] = e.players[i].spotted_by as i32;
+            }
+        }
     }
 
     /// Restart every env's episode counter from `seed` and reset all envs.

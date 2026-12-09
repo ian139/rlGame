@@ -238,6 +238,20 @@ impl SimCore {
         Ok(())
     }
 
+    /// See `BatchEnv::register_obs_weapons`; returns the item ids now resolved exactly.
+    fn register_obs_weapons(&mut self) -> Vec<u16> {
+        self.env.register_obs_weapons();
+        self.env.weapon_ids().to_vec()
+    }
+
+    /// See `BatchEnv::visibility_masks`; `out` is int32 `[B, P, 2]`.
+    fn visibility_masks(&self, mut out: RwI32<'_>) -> PyResult<()> {
+        let o = out.as_slice_mut()?;
+        want("out", o.len(), self.env.num_envs() * self.env.pmax * 2)?;
+        self.env.visibility_masks(o);
+        Ok(())
+    }
+
     /// Open-loop movement replay of recorded inputs; see `env::replay_movement`.
     #[allow(clippy::too_many_arguments)]
     fn replay_movement(
@@ -383,6 +397,7 @@ fn cs2rl_sim_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("OBS_SELF", env::OBS_SELF)?;
     m.add("OBS_OTHER", env::OBS_OTHER)?;
     m.add("OBS_SOUND", env::OBS_SOUND)?;
+    m.add("PF_WALK_HELD", env::PF_WALK_HELD)?;
     m.add("BLOCK_PLAYER", crate::world::BLOCK_PLAYER)?;
     m.add("BLOCK_BULLET", crate::world::BLOCK_BULLET)?;
     m.add("BLOCK_VISION", crate::world::BLOCK_VISION)?;
