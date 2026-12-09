@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""Interleaved A/B evaluation harness for live CS2 policies with paired SE math.
+
+Evaluates two checkpoints (`--ckpt-a` and `--ckpt-b`) interleaved in alternating blocks
+across the same live CS2 worker fleet and per-block seeds so session drift cancels out.
+Verifies `human_players == 1` on every worker, discards drop-cut episodes, and reports
+overall and per-scenario metrics with SE and paired `A - B` differences in SE units.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("eval_ab")
+
+
+def mean_and_se(values: Sequence[float]) -> tuple[float, float, int]:
+    """Return `(mean, se, n)` using sample std (`ddof=1`)."""
+    n = len(values)
+    if n == 0:
+        return (float("nan"), float("nan"), 0)
+    arr = np.asarray(values, dtype=np.float64)
+    mean = float(np.mean(arr))
+    if n == 1:
+        return (mean, 0.0, 1)
+    se = float(np.std(arr, ddof=1) / math.sqrt(n))
+    return (mean, se, n)
+
+
+def filter_valid_episodes(
+    episodes: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Discard drop-cut episodes and return `(valid_episodes, num_discarded)`."""
+    valid: list[dict[str, Any]] = []
+    discarded = 0
+    for ep in episodes:
+        if bool(ep.get("dropped", False)) or bool(ep.get("drop_cut", False)):
+            discarded += 1
+            continue
+        valid.append(dict(ep))
+    return valid, discarded
+
+
+def _extract_win(ep: Mapping[str, Any]) -> float | None:
+    if "round_won" in ep and ep["round_won"] is not None:
+        return 1.0 if bool(ep["round_won"]) else 0.0
+    if "won" in ep and ep["won"] is not None:
+        return 1.0 if bool(ep["won"]) else 0.0
+    return None
+
+
+def summarize_episodes(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute overall and per-scenario means + SEs from valid episode records."""
+    valid, discarded = filter_valid_episodes(episodes)
+
+    def _agg(eps: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        dmg_m, dmg_se, n = mean_and_se([float(e.get("damage", 0.0)) for e in eps])
+        k_m, k_se, _ = mean_and_se([float(e.get("kills", 0.0)) for e in eps])
+        d_m, d_se, _ = mean_and_se([float(e.get("deaths", 0.0)) for e in eps])
+        tk_m, tk_se, _ = mean_and_se([float(e.get("teamkills", 0.0)) for e in eps])
+        td_m, td_se, _ = mean_and_se([float(e.get("team_damage", 0.0)) for e in eps])
+        st_m, st_se, _ = mean_and_se([float(e.get("steps", 0.0)) for e in eps])
+
+        wins = [w for e in eps if (w := _extract_win(e)) is not None]
+        win_m, win_se, win_n = mean_and_se(wins)
+
+        duel_wins = [
+            w
+            for e in eps
+            if str(e.get("kind", "")).lower() == "duel" and (w := _extract_win(e)) is not None
+        ]
+        w1_m, w1_se, w1_n = mean_and_se(duel_wins)
+
+        return {
+            "n": n,
+            "damage": dmg_m,
+            "damage_se": dmg_se,
+            "kills": k_m,
+            "kills_se": k_se,
+            "deaths": d_m,
+            "deaths_se": d_se,
+            "win": win_m,
+            "win_se": win_se,
+            "win_n": win_n,
+            "win_1v1": w1_m,
+            "win_1v1_se": w1_se,
+            "win_1v1_n": w1_n,
+            "teamkills": tk_m,
+            "teamkills_se": tk_se,
+            "team_damage": td_m,
+            "team_damage_se": td_se,
+            "steps": st_m,
+            "steps_se": st_se,
+        }
+
+    by_sc: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ep in valid:
+        by_sc[str(ep.get("scenario", "unknown"))].append(ep)
+
+    return {
+        "overall": _agg(valid),
+        "discarded_drop_cut": discarded,
+        "per_scenario": {sc: _agg(eps) for sc, eps in sorted(by_sc.items())},
+    }
+
+
+def _pair_key(ep: Mapping[str, Any], slot_idx: int) -> tuple[int, str, int]:
+    return (int(ep.get("block_idx", 0)), str(ep.get("scenario", "unknown")), int(slot_idx))
+
+
+def _index_episodes_for_pairing(
+    episodes: Sequence[Mapping[str, Any]],
+) -> dict[tuple[int, str, int], dict[str, Any]]:
+    counts: dict[tuple[int, str], int] = defaultdict(int)
+    indexed: dict[tuple[int, str, int], dict[str, Any]] = {}
+    for ep in episodes:
+        b = int(ep.get("block_idx", 0))
+        sc = str(ep.get("scenario", "unknown"))
+        slot = counts[(b, sc)]
+        counts[(b, sc)] += 1
+        indexed[_pair_key(ep, slot)] = dict(ep)
+    return indexed
+
+
+def _paired_diff_stat(
+    pairs: Sequence[tuple[dict[str, Any], dict[str, Any]]],
+    extractor: Any,
+) -> dict[str, Any]:
+    diffs: list[float] = []
+    for ea, eb in pairs:
+        va = extractor(ea)
+        vb = extractor(eb)
+        if va is None or vb is None:
+            continue
+        diffs.append(float(va) - float(vb))
+    dm, dse, n = mean_and_se(diffs)
+    z = (dm / dse) if (n > 1 and dse > 0.0 and not math.isnan(dm)) else 0.0
+    verdict = "better" if z > 2.0 else ("worse" if z < -2.0 else "same")
+    return {"diff": dm, "se": dse, "z": z, "n_pairs": n, "verdict": verdict}
+
+
+def compute_paired_ab(
+    episodes_a: Sequence[Mapping[str, Any]],
+    episodes_b: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute paired `A - B` differences and SEs overall and per scenario.
+
+    Pairs episodes by `(block_idx, scenario, repeat_slot)` after discarding drop-cut episodes.
+    For win rate, also reports Welch unpaired diff/SE across all decisive episodes so draws
+    in one arm don't drop information.
+    """
+    valid_a, disc_a = filter_valid_episodes(episodes_a)
+    valid_b, disc_b = filter_valid_episodes(episodes_b)
+
+    idx_a = _index_episodes_for_pairing(valid_a)
+    idx_b = _index_episodes_for_pairing(valid_b)
+    common_keys = sorted(set(idx_a.keys()) & set(idx_b.keys()))
+    all_pairs = [(idx_a[k], idx_b[k]) for k in common_keys]
+
+    def _pair_block(pairs: Sequence[tuple[dict[str, Any], dict[str, Any]]]) -> dict[str, Any]:
+        return {
+            "n_pairs": len(pairs),
+            "damage": _paired_diff_stat(pairs, lambda e: float(e.get("damage", 0.0))),
+            "kills": _paired_diff_stat(pairs, lambda e: float(e.get("kills", 0.0))),
+            "deaths": _paired_diff_stat(pairs, lambda e: float(e.get("deaths", 0.0))),
+            "win_paired": _paired_diff_stat(pairs, _extract_win),
+            "teamkills": _paired_diff_stat(pairs, lambda e: float(e.get("teamkills", 0.0))),
+            "team_damage": _paired_diff_stat(pairs, lambda e: float(e.get("team_damage", 0.0))),
+        }
+
+    sum_a = summarize_episodes(valid_a)
+    sum_b = summarize_episodes(valid_b)
+
+    # Unpaired Welch win diff using all decisive episodes in A and B
+    oa, ob = sum_a["overall"], sum_b["overall"]
+    win_diff = oa["win"] - ob["win"] if not (math.isnan(oa["win"]) or math.isnan(ob["win"])) else float("nan")
+    win_se = (
+        math.hypot(oa["win_se"], ob["win_se"])
+        if not (math.isnan(oa["win_se"]) or math.isnan(ob["win_se"]))
+        else float("nan")
+    )
+    win_z = (win_diff / win_se) if (win_se and win_se > 0.0 and not math.isnan(win_diff)) else 0.0
+    win_verdict = "better" if win_z > 2.0 else ("worse" if win_z < -2.0 else "same")
+
+    pairs_by_sc: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+    for k in common_keys:
+        pairs_by_sc[k[1]].append((idx_a[k], idx_b[k]))
+
+    overall_paired = _pair_block(all_pairs)
+    overall_paired["win_welch"] = {
+        "diff": win_diff,
+        "se": win_se,
+        "z": win_z,
+        "verdict": win_verdict,
+    }
+
+    return {
+        "a": sum_a,
+        "b": sum_b,
+        "discarded_a": disc_a,
+        "discarded_b": disc_b,
+        "paired_overall": overall_paired,
+        "paired_per_scenario": {
+            sc: _pair_block(ps) for sc, ps in sorted(pairs_by_sc.items())
+        },
+    }
+
+
+def build_interleaved_schedule(
+    total_repeats: int,
+    block_repeats: int,
+    base_seed: int,
+) -> list[dict[str, Any]]:
+    """Build deterministic alternating A/B block schedule with matched per-block seeds."""
+    if total_repeats <= 0 or block_repeats <= 0:
+        raise ValueError("total_repeats and block_repeats must be positive")
+    schedule: list[dict[str, Any]] = []
+    rem = int(total_repeats)
+    block_idx = 0
+    while rem > 0:
+        reps = min(rem, int(block_repeats))
+        block_seed = int(base_seed) + block_idx * 1009
+        order = ("A", "B") if (block_idx % 2 == 0) else ("B", "A")
+        schedule.append(
+            {
+                "block_idx": block_idx,
+                "repeats": reps,
+                "seed": block_seed,
+                "order": order,
+            }
+        )
+        rem -= reps
+        block_idx += 1
+    return schedule
+
+
+def _verify_all_workers_healthy(vec_env: Any) -> None:
+    bad: list[str] = []
+    for idx, env in enumerate(vec_env.envs):
+        health = env.server.health()
+        hp = int(health.get("human_players", 0))
+        if not health.get("ok", False) or hp != 1:
+            bad.append(f"w{idx} ({env.cfg.server_url}): ok={health.get('ok')} human_players={hp}")
+    if bad:
+        raise RuntimeError(
+            "Pre-eval health check failed (every worker must have human_players == 1):\n  "
+            + "\n  ".join(bad)
+        )
+
+
+def _respawn_bots(vec_env: Any, diff: int) -> None:
+    cmd = f"bot_difficulty {int(diff)}; custom_bot_difficulty {int(diff)}; bot_kick; bot_quota 9"
+    for env in vec_env.envs:
+        env.server.send_command(cmd)
+    time.sleep(3.0)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Interleaved A/B live CS2 policy evaluation")
+    ap.add_argument("--ckpt-a", required=True, help="Checkpoint A path (candidate)")
+    ap.add_argument("--ckpt-b", required=True, help="Checkpoint B path (baseline)")
+    ap.add_argument("--label-a", default="A")
+    ap.add_argument("--label-b", default="B")
+    ap.add_argument("--num-workers", type=int, default=10)
+    ap.add_argument("--base-bridge-port", type=int, default=27099)
+    ap.add_argument("--base-display", type=int, default=10)
+    ap.add_argument("--difficulties", type=int, nargs="+", default=[0, 1])
+    ap.add_argument("--repeats", type=int, default=32, help="Repeats per scenario (32*8=256 eps)")
+    ap.add_argument("--block-repeats", type=int, default=4, help="Repeats per interleaved block")
+    ap.add_argument("--host-timescale", type=float, default=0.9)
+    ap.add_argument("--seed", type=int, default=12345)
+    ap.add_argument("--long", action="store_true", help="Evaluate LONG_EVAL_SCENARIO_NAMES")
+    ap.add_argument("--scenarios", nargs="*", default=None)
+    ap.add_argument("--output-json", required=True)
+    args = ap.parse_args()
+
+    import torch
+
+    from cs2rl.live.live_env import LiveCS2EnvConfig
+    from cs2rl.live.ppo import OnlinePPOConfig, OnlinePPOTrainer
+    from cs2rl.live.scenarios import (
+        FAST_EVAL_SCENARIO_NAMES,
+        LONG_EVAL_SCENARIO_NAMES,
+        resolve_scenarios,
+    )
+    from cs2rl.live.vec_live_env import VectorizedLiveCS2Env, default_worker_specs
+    from cs2rl.live.x11_bridge import X11BridgeConfig
+
+    sc_names = (
+        list(args.scenarios)
+        if args.scenarios
+        else (list(LONG_EVAL_SCENARIO_NAMES) if args.long else list(FAST_EVAL_SCENARIO_NAMES))
+    )
+    scenarios = resolve_scenarios(sc_names)
+    schedule = build_interleaved_schedule(args.repeats, args.block_repeats, args.seed)
+    logger.info(
+        "A/B eval: %s (%s) vs %s (%s) | %d scenarios x %d repeats (%d eps/ckpt/diff) in %d interleaved blocks | diffs=%s",
+        args.label_a,
+        args.ckpt_a,
+        args.label_b,
+        args.ckpt_b,
+        len(scenarios),
+        args.repeats,
+        len(scenarios) * args.repeats,
+        len(schedule),
+        args.difficulties,
+    )
+
+    specs = default_worker_specs(
+        num_workers=args.num_workers,
+        base_bridge_port=args.base_bridge_port,
+        base_display_num=args.base_display,
+    )
+    env_cfg = LiveCS2EnvConfig(
+        step_hz=16.0,
+        host_timescale=float(args.host_timescale),
+        freezetime=0,
+        round_time_min=1.25 if args.long else 0.45,
+        round_restart_delay=0.35,
+        terminate_on_ego_death=True,
+        use_combat_scenarios=True,
+        bot_difficulty=int(args.difficulties[0]),
+    )
+    bridge_cfg = X11BridgeConfig(target_width=448, target_height=252, focus_window_on_reset=True)
+    vec_env = VectorizedLiveCS2Env.from_worker_specs(
+        specs,
+        env_cfg_template=env_cfg,
+        bridge_cfg_template=bridge_cfg,
+    )
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    def _make_trainer(ckpt: str) -> OnlinePPOTrainer:
+        ppo_cfg = OnlinePPOConfig(
+            policy_checkpoint=ckpt,
+            output_dir="runs/eval_ab_tmp",
+            freeze_backbone=True,
+            compile_backbone=False,
+            combat_action_mask=True,
+            eval_aim_deterministic=True,
+            eval_fire_threshold=0.35,
+            eval_seed=int(args.seed),
+        )
+        return OnlinePPOTrainer(vec_env, ppo_cfg, device=device)
+
+    trainers = {"A": _make_trainer(args.ckpt_a), "B": _make_trainer(args.ckpt_b)}
+
+    report: dict[str, Any] = {
+        "label_a": args.label_a,
+        "label_b": args.label_b,
+        "ckpt_a": args.ckpt_a,
+        "ckpt_b": args.ckpt_b,
+        "num_workers": args.num_workers,
+        "host_timescale": float(args.host_timescale),
+        "seed": int(args.seed),
+        "repeats": int(args.repeats),
+        "block_repeats": int(args.block_repeats),
+        "scenarios": [s.name for s in scenarios],
+        "eval_config": {
+            "combat_action_mask": True,
+            "eval_aim_deterministic": True,
+            "eval_fire_threshold": 0.35,
+            "compile_backbone": False,
+        },
+        "difficulties": {},
+    }
+
+    try:
+        _verify_all_workers_healthy(vec_env)
+        for diff in args.difficulties:
+            _respawn_bots(vec_env, int(diff))
+            _verify_all_workers_healthy(vec_env)
+
+            raw_eps: dict[str, list[dict[str, Any]]] = {"A": [], "B": []}
+            aux_stats: dict[str, list[dict[str, float]]] = {"A": [], "B": []}
+            total_dropped: dict[str, int] = {"A": 0, "B": 0}
+
+            t0 = time.monotonic()
+            for blk in schedule:
+                b_idx = int(blk["block_idx"])
+                b_reps = int(blk["repeats"])
+                b_seed = int(blk["seed"])
+                for arm in blk["order"]:
+                    res = trainers[arm].evaluate_fast_slice(
+                        scenarios=scenarios,
+                        repeats=b_reps,
+                        host_timescale=float(args.host_timescale),
+                        bot_difficulty=int(diff),
+                        seed=b_seed,
+                    )
+                    total_dropped[arm] += int(res.get("dropped_episodes", 0))
+                    aux_stats[arm].append(
+                        {
+                            "fire_p_vis": float(res.get("fire_p_vis", float("nan"))),
+                            "fire_p_novis": float(res.get("fire_p_novis", float("nan"))),
+                            "hm_loc_err_patches": float(
+                                res.get("hm_loc_err_patches", float("nan"))
+                            ),
+                            "fire_p_teammate_only": float(
+                                res.get("fire_p_teammate_only", float("nan"))
+                            ),
+                        }
+                    )
+                    for ep in res.get("episodes", []):
+                        ep_copy = dict(ep)
+                        ep_copy["block_idx"] = b_idx
+                        raw_eps[arm].append(ep_copy)
+                logger.info(
+                    "[d%d block %d/%d] completed %d eps/arm (elapsed=%.0fs)",
+                    diff,
+                    b_idx + 1,
+                    len(schedule),
+                    len(raw_eps["A"]),
+                    time.monotonic() - t0,
+                )
+
+            ab = compute_paired_ab(raw_eps["A"], raw_eps["B"])
+            ab["dropped_episodes_reported"] = dict(total_dropped)
+            ab["aux_means"] = {
+                arm: {
+                    k: float(np.nanmean([row[k] for row in aux_stats[arm]]))
+                    for k in ("fire_p_vis", "fire_p_novis", "hm_loc_err_patches", "fire_p_teammate_only")
+                }
+                for arm in ("A", "B")
+            }
+            report["difficulties"][f"d{diff}"] = ab
+
+            oa = ab["a"]["overall"]
+            ob = ab["b"]["overall"]
+            po = ab["paired_overall"]
+            logger.info(
+                "[A/B d%d] %s: dmg=%.1f+/-%.1f k=%.3f win=%.3f+/-%.3f tk=%.3f tdmg=%.2f fv=%.3f fn=%.4f hm=%.3f | "
+                "%s: dmg=%.1f+/-%.1f k=%.3f win=%.3f+/-%.3f tk=%.3f tdmg=%.2f fv=%.3f fn=%.4f hm=%.3f",
+                diff,
+                args.label_a,
+                oa["damage"],
+                oa["damage_se"],
+                oa["kills"],
+                oa["win"],
+                oa["win_se"],
+                oa["teamkills"],
+                oa["team_damage"],
+                ab["aux_means"]["A"]["fire_p_vis"],
+                ab["aux_means"]["A"]["fire_p_novis"],
+                ab["aux_means"]["A"]["hm_loc_err_patches"],
+                args.label_b,
+                ob["damage"],
+                ob["damage_se"],
+                ob["kills"],
+                ob["win"],
+                ob["win_se"],
+                ob["teamkills"],
+                ob["team_damage"],
+                ab["aux_means"]["B"]["fire_p_vis"],
+                ab["aux_means"]["B"]["fire_p_novis"],
+                ab["aux_means"]["B"]["hm_loc_err_patches"],
+            )
+            logger.info(
+                "[A-B d%d] dmg_diff=%+.2f+/-%.2f (z=%+.2f, %s, n=%d) | win_diff=%+.3f+/-%.3f (z=%+.2f, %s) | dropped=(A:%d, B:%d)",
+                diff,
+                po["damage"]["diff"],
+                po["damage"]["se"],
+                po["damage"]["z"],
+                po["damage"]["verdict"],
+                po["damage"]["n_pairs"],
+                po["win_welch"]["diff"],
+                po["win_welch"]["se"],
+                po["win_welch"]["z"],
+                po["win_welch"]["verdict"],
+                total_dropped["A"] + ab["discarded_a"],
+                total_dropped["B"] + ab["discarded_b"],
+            )
+    finally:
+        vec_env.close()
+
+    out_path = Path(args.output_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+    logger.info("Saved A/B report to %s", out_path)
+
+
+if __name__ == "__main__":
+    main()
