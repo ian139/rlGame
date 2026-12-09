@@ -131,6 +131,45 @@ def _decode_all_mp4_rgb(mp4_path: Path) -> np.ndarray:
     return np.stack(frames, axis=0)
 
 
+def _decode_mp4_frame_range(
+    mp4_path: Path,
+    start_frame: int,
+    num_frames: int,
+    *,
+    fps: int = 16,
+) -> np.ndarray:
+    """Seek to nearest keyframe at or before `start_frame` and decode only `[start_frame, start_frame + num_frames)`."""
+    if num_frames <= 0:
+        raise ValueError(f"num_frames must be positive, got {num_frames}")
+    end_frame = int(start_frame) + int(num_frames)
+    frames: list[np.ndarray] = []
+    with av.open(str(mp4_path)) as container:
+        stream = container.streams.video[0]
+        stream.thread_type = "FRAME"
+        rate = float(stream.average_rate) if stream.average_rate else float(fps)
+        tb = float(stream.time_base) if stream.time_base else (1.0 / max(rate, 1.0))
+        if start_frame > 0:
+            target_pts = int(round((float(start_frame) / rate) / tb))
+            container.seek(target_pts, stream=stream, backward=True, any_frame=False)
+        for frame in container.decode(video=0):
+            if frame.pts is None:
+                # Fallback if PTS missing
+                break
+            f_idx = int(round(float(frame.pts) * tb * rate))
+            if f_idx < start_frame:
+                continue
+            if f_idx >= end_frame:
+                break
+            frames.append(np.transpose(frame.to_ndarray(format="rgb24"), (2, 0, 1)))
+            if len(frames) == num_frames:
+                break
+    if len(frames) == num_frames:
+        return np.stack(frames, axis=0)
+    # Safe fallback to full decode if seek missed due to container quirk.
+    all_rgb = _decode_all_mp4_rgb(mp4_path)
+    return all_rgb[start_frame:end_frame].copy()
+
+
 def _is_present_meta(val: Any) -> bool:
     if val is None:
         return False
@@ -911,6 +950,8 @@ class ShardGroupedSampler(Sampler[int]):
         weights: tuple[float, float, float] | Sequence[float] | dict[str, float] = DEFAULT_SCENARIO_WEIGHTS,
         num_samples: int | None = None,
         scenario_col: str = "scenario",
+        rank: int = 0,
+        world_size: int = 1,
     ):
         self.manifest = manifest
         self.shuffle = shuffle
@@ -918,6 +959,8 @@ class ShardGroupedSampler(Sampler[int]):
         self.ring_shards = max(1, int(ring_shards))
         self.epoch = 0
         self.balanced = bool(balanced)
+        self.rank = max(0, int(rank))
+        self.world_size = max(1, int(world_size))
         self._balanced_sampler: EventBalancedShardGroupedSampler | None = None
 
         if self.balanced:
@@ -942,11 +985,12 @@ class ShardGroupedSampler(Sampler[int]):
             self._balanced_sampler.set_epoch(self.epoch)
 
     def __len__(self) -> int:
-        if self._balanced_sampler is not None:
-            return len(self._balanced_sampler)
-        return len(self.manifest)
+        base = len(self._balanced_sampler) if self._balanced_sampler is not None else len(self.manifest)
+        if self.world_size <= 1:
+            return base
+        return base // self.world_size
 
-    def __iter__(self) -> Iterator[int]:
+    def _iter_full(self) -> Iterator[int]:
         if self._balanced_sampler is not None:
             yield from self._balanced_sampler
             return
@@ -966,6 +1010,17 @@ class ShardGroupedSampler(Sampler[int]):
             perm = rng.permutation(chunk_indices)
             for idx in perm:
                 yield int(idx)
+
+    def __iter__(self) -> Iterator[int]:
+        if self.world_size <= 1:
+            yield from self._iter_full()
+            return
+        total = (len(self) * self.world_size)
+        for pos, idx in enumerate(self._iter_full()):
+            if pos >= total:
+                break
+            if pos % self.world_size == self.rank:
+                yield idx
 
 
 class PackedShardDataset(Dataset):
@@ -997,26 +1052,50 @@ class PackedShardDataset(Dataset):
     def __len__(self) -> int:
         return len(self.manifest)
 
-    def _load_shard(self, shard_name: str, v: int, t: int, has_rgb: bool) -> dict[str, Any]:
+    def _load_shard_labels_only(self, shard_name: str) -> dict[str, Any]:
         if shard_name in self._cache:
             self._cache.move_to_end(shard_name)
             return self._cache[shard_name]
-
         sdir = self.shard_root / shard_name
         with np.load(sdir / "labels.npz") as npz:
             labels = {k: npz[k] for k in npz.files}
+        enemy_mask = None
+        if "enemy_mask_bits" in labels:
+            shape = tuple(int(x) for x in labels["enemy_mask_shape"])
+            total = int(np.prod(shape))
+            enemy_mask = np.unpackbits(labels["enemy_mask_bits"])[:total].reshape(shape)
+        entry = {"rgb": None, "labels": labels, "enemy_mask": enemy_mask}
+        self._cache[shard_name] = entry
+        while len(self._cache) > self.cache_shards:
+            self._cache.popitem(last=False)
+        return entry
+
+    def _load_shard(self, shard_name: str, v: int, t: int, has_rgb: bool) -> dict[str, Any]:
+        if shard_name in self._cache:
+            entry = self._cache[shard_name]
+            self._cache.move_to_end(shard_name)
+            if not has_rgb or entry["rgb"] is not None:
+                return entry
+
+        sdir = self.shard_root / shard_name
+        if shard_name in self._cache:
+            entry = self._cache[shard_name]
+            labels = entry["labels"]
+            enemy_mask = entry["enemy_mask"]
+        else:
+            with np.load(sdir / "labels.npz") as npz:
+                labels = {k: npz[k] for k in npz.files}
+            enemy_mask = None
+            if "enemy_mask_bits" in labels:
+                shape = tuple(int(x) for x in labels["enemy_mask_shape"])
+                total = int(np.prod(shape))
+                enemy_mask = np.unpackbits(labels["enemy_mask_bits"])[:total].reshape(shape)
 
         n = int(labels["valid_frames"].shape[0])
         rgb = None
         if has_rgb and (sdir / "rgb.mp4").exists():
             flat = _decode_all_mp4_rgb(sdir / "rgb.mp4")
             rgb = flat.reshape(n, v, t, 3, flat.shape[-2], flat.shape[-1])
-
-        enemy_mask = None
-        if "enemy_mask_bits" in labels:
-            shape = tuple(int(x) for x in labels["enemy_mask_shape"])
-            total = int(np.prod(shape))
-            enemy_mask = np.unpackbits(labels["enemy_mask_bits"])[:total].reshape(shape)
 
         entry = {"rgb": rgb, "labels": labels, "enemy_mask": enemy_mask}
         self._cache[shard_name] = entry
@@ -1032,7 +1111,12 @@ class PackedShardDataset(Dataset):
         t = int(row["num_steps"])
         has_rgb = bool(row["has_rgb"])
 
-        entry = self._load_shard(shard_name, v, t, has_rgb)
+        use_seek_crop = self.crop_steps is not None and 0 < self.crop_steps < t and v == 1
+        entry = (
+            self._load_shard_labels_only(shard_name)
+            if use_seek_crop
+            else self._load_shard(shard_name, v, t, has_rgb)
+        )
         labels = entry["labels"]
 
         if self.crop_steps is not None and 0 < self.crop_steps < t:
@@ -1067,7 +1151,14 @@ class PackedShardDataset(Dataset):
             "pov_ids": torch.from_numpy(labels["pov_ids"][local_i].astype(np.int64)),
             "player_ids": torch.from_numpy(labels["player_ids"][local_i].astype(np.int64)),
         }
-        if entry["rgb"] is not None:
+        if use_seek_crop and has_rgb:
+            mp4_path = self.shard_root / shard_name / "rgb.mp4"
+            if mp4_path.exists():
+                fps = int(row.get("fps", 16))
+                start_f = local_i * t + t0
+                crop_rgb = _decode_mp4_frame_range(mp4_path, start_f, int(self.crop_steps), fps=fps)
+                out["rgb"] = torch.from_numpy(crop_rgb[None, ...].copy())
+        elif entry["rgb"] is not None:
             out["rgb"] = torch.from_numpy(entry["rgb"][local_i, :, tsl].copy())
         if entry["enemy_mask"] is not None:
             out["enemy_mask"] = torch.from_numpy(entry["enemy_mask"][local_i, :, tsl].copy())

@@ -11,6 +11,7 @@ import os
 import random
 import shutil
 import signal
+import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +22,9 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
+import torch.distributed as dist
 import yaml
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset, Sampler
 from torch.utils.data._utils.collate import default_collate
 
@@ -162,6 +165,7 @@ _DEFAULT_POLICY_CONFIG: dict[str, Any] = {
         "precision": "bf16",
         "augment": False,
         "outcome_weight_sidecar": None,
+        "require_gpu_substr": None,
         "save_every_seconds": 900.0,
         "eval_every_steps": 2000,
         "keep_last": 4,
@@ -336,6 +340,7 @@ def resolve_policy_config(
         "lr_schedule": ("train", "lr_schedule"),
         "warmup_steps": ("train", "warmup_steps"),
         "precision": ("train", "precision"),
+        "require_gpu_substr": ("train", "require_gpu_substr"),
         "save_every_seconds": ("train", "save_every_seconds"),
         "eval_every_steps": ("train", "eval_every_steps"),
         "keep_last": ("train", "keep_last"),
@@ -1503,6 +1508,8 @@ def _build_train_sampler(
     cfg: dict[str, Any],
     *,
     seed: int,
+    rank: int = 0,
+    world_size: int = 1,
 ) -> Sampler[int]:
     sampler_cfg = cfg.get("sampler", {})
     mode = str(sampler_cfg.get("mode", "event_balanced")).strip().lower()
@@ -1524,6 +1531,8 @@ def _build_train_sampler(
                 ring_shards=ring_shards,
                 balanced=True,
                 weights=weights_cfg,
+                rank=rank,
+                world_size=world_size,
             )
         return ShardGroupedSampler(
             manifest,
@@ -1531,6 +1540,8 @@ def _build_train_sampler(
             seed=sampler_seed,
             ring_shards=ring_shards,
             balanced=False,
+            rank=rank,
+            world_size=world_size,
         )
 
     # Generic fallback for synthetic custom Datasets without `.manifest`.
@@ -1582,28 +1593,56 @@ def train_policy_from_datasets(
     )
     dev = _resolve_train_device(device)
 
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    is_distributed = world_size > 1 and dev.type == "cuda"
+    is_main = rank == 0
+    ddp_inited_here = False
+    if is_distributed:
+        torch.cuda.set_device(local_rank)
+        dev = torch.device("cuda", local_rank)
+        if not dist.is_initialized():
+            dist.init_process_group(backend="nccl")
+            ddp_inited_here = True
+
     train_cfg = cfg["train"]
     model_cfg_raw = cfg["model"]
     as_cfg_raw = cfg.get("action_space", {})
     aux_cfg = dict(cfg.get("aux", {}))
     awr_cfg = dict(cfg.get("awr", {}))
 
+    if dev.type == "cuda" and torch.cuda.is_available():
+        gpu_name = torch.cuda.get_device_name(dev)
+        gpu_vram_gb = torch.cuda.get_device_properties(dev).total_memory / (1024.0**3)
+        req_substr = train_cfg.get("require_gpu_substr")
+        if req_substr is not None and str(req_substr).strip():
+            allowed = [s.strip().lower() for s in str(req_substr).split(",") if s.strip()]
+            if allowed and not any(tok in gpu_name.lower() for tok in allowed):
+                raise RuntimeError(
+                    f"GPU card class mismatch: landed on {gpu_name!r}, required one of {allowed}."
+                )
+    else:
+        gpu_name = str(dev)
+        gpu_vram_gb = 0.0
+
     variant = str(train_cfg.get("variant", "b2")).strip().lower()
     if variant not in VALID_POLICY_VARIANTS:
         raise ValueError(f"Unsupported variant {variant!r}; expected one of {VALID_POLICY_VARIANTS}.")
 
     seed = int(train_cfg.get("seed", 42))
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
+    random.seed(seed + rank)
+    np.random.seed(seed + rank)
+    torch.manual_seed(seed + rank)
     if dev.type == "cuda" and torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+        torch.cuda.manual_seed_all(seed + rank)
 
     eff_precision, amp_dtype, use_scaler = _resolve_precision(train_cfg.get("precision", "bf16"), dev)
     scaler = torch.amp.GradScaler("cuda") if use_scaler else None
 
-    policy, policy_cfg = build_policy_from_config(cfg)
-    policy = policy.to(device=dev, dtype=torch.float32)
+    raw_policy, policy_cfg = build_policy_from_config(cfg)
+    raw_policy = raw_policy.to(device=dev, dtype=torch.float32)
+    policy: torch.nn.Module = raw_policy
     action_space = ActionSpace(policy_cfg.action_space)
     button_pos_weight_cap = float(as_cfg_raw.get("button_pos_weight_cap", 8.0))
     weapon_noop_weight = float(as_cfg_raw.get("weapon_noop_weight", 0.25))
@@ -1639,7 +1678,7 @@ def train_policy_from_datasets(
         logger.info("Loaded outcome weight sidecar %s (%d rows).", ow_path, len(ow_lookup))
 
     optimizer = _build_policy_optimizer(
-        policy,
+        raw_policy,
         lr=float(train_cfg.get("lr", 1e-4)),
         backbone_lr_scale=float(train_cfg.get("backbone_lr_scale", 0.2)),
         weight_decay=float(train_cfg.get("weight_decay", 0.01)),
@@ -1652,8 +1691,25 @@ def train_policy_from_datasets(
     non_blocking = dev.type == "cuda"
     use_amp = amp_dtype is not None and dev.type == "cuda"
 
-    base_sampler = _build_train_sampler(train_dataset, cfg, seed=seed)
-    batch_sampler = _EpochBatchSampler(base_sampler, batch_size=batch_size, drop_last=False)
+    if is_main:
+        eff_batch = batch_size * grad_accum_steps * world_size
+        logger.info(
+            "[STARTUP] gpu=%s vram=%.1fGB precision=%s amp_dtype=%s scaler=%s world_size=%d "
+            "bs=%d ga=%d eff_batch=%d num_workers=%d",
+            gpu_name,
+            gpu_vram_gb,
+            eff_precision,
+            str(amp_dtype),
+            bool(use_scaler),
+            world_size,
+            batch_size,
+            grad_accum_steps,
+            eff_batch,
+            num_workers,
+        )
+
+    base_sampler = _build_train_sampler(train_dataset, cfg, seed=seed, rank=rank, world_size=world_size)
+    batch_sampler = _EpochBatchSampler(base_sampler, batch_size=batch_size, drop_last=is_distributed)
     batches_per_epoch = len(batch_sampler)
     steps_per_epoch = max(1, math.ceil(batches_per_epoch / grad_accum_steps))
 
@@ -1749,7 +1805,7 @@ def train_policy_from_datasets(
         if resume_mode is not None:
             if resume_mode.lower() == "auto":
                 r_state: ResumeState = ckpt_mgr.resume(
-                    model=policy,
+                    model=raw_policy,
                     optimizer=optimizer,
                     scheduler=scheduler,
                     scaler=scaler,
@@ -1762,7 +1818,7 @@ def train_policy_from_datasets(
                 if not explicit_ckpt.exists():
                     raise FileNotFoundError(f"Requested resume checkpoint does not exist: {explicit_ckpt}")
                 r_state = ckpt_mgr.resume(
-                    model=policy,
+                    model=raw_policy,
                     optimizer=optimizer,
                     scheduler=scheduler,
                     scaler=scaler,
@@ -1777,13 +1833,14 @@ def train_policy_from_datasets(
                 resume_skip = int(r_state.shard_cursor)
                 last_metrics = dict(r_state.metrics or {})
                 last_saved_step = global_step
-                logger.info(
-                    "Resumed policy from %s (global_step=%d epoch=%d shard_cursor=%d)",
-                    resumed_from,
-                    global_step,
-                    start_epoch,
-                    resume_skip,
-                )
+                if is_main:
+                    logger.info(
+                        "Resumed policy from %s (global_step=%d epoch=%d shard_cursor=%d)",
+                        resumed_from,
+                        global_step,
+                        start_epoch,
+                        resume_skip,
+                    )
 
         # Warm-start from BC model weights only when not resuming.
         if resumed_from is None:
@@ -1793,17 +1850,31 @@ def train_policy_from_datasets(
                 if init_str and init_str.lower() != "none":
                     init_path = Path(init_str)
                     if init_path.exists():
-                        _load_init_weights(policy, init_path)
+                        _load_init_weights(raw_policy, init_path)
                     elif init_checkpoint_explicit:
                         raise FileNotFoundError(f"Requested init_checkpoint does not exist: {init_path}")
-                    else:
+                    elif is_main:
                         logger.warning(
                             "Configured init_checkpoint %s not found; starting variant %r from fresh weights.",
                             init_path,
                             variant,
                         )
 
-        policy = policy.to(device=dev, dtype=torch.float32)
+        raw_policy = raw_policy.to(device=dev, dtype=torch.float32)
+        if is_distributed:
+            dist.barrier()
+            policy = DDP(
+                raw_policy,
+                device_ids=[local_rank],
+                output_device=local_rank,
+                find_unused_parameters=True,
+            )
+        else:
+            policy = raw_policy
+
+        def _local_stop() -> bool:
+            # Under DDP a stop is only taken at the synced check in _commit_optimizer_step.
+            return preempt.should_stop and not is_distributed
 
         def _save_ckpt(
             *,
@@ -1815,10 +1886,12 @@ def train_policy_from_datasets(
             force: bool = False,
         ) -> None:
             nonlocal last_saved_step
+            if not is_main:
+                return
             if not force and save_step == last_saved_step and not metrics_to_save:
                 return
             ckpt_mgr.save(
-                model=policy,
+                model=raw_policy,
                 optimizer=optimizer,
                 global_step=save_step,
                 epoch=save_epoch,
@@ -1885,6 +1958,10 @@ def train_policy_from_datasets(
                 if start_batch_idx > 0
                 else batch_sampler
             )
+            loader_kwargs: dict[str, Any] = {}
+            if num_workers > 0:
+                loader_kwargs["prefetch_factor"] = 2
+                loader_kwargs["persistent_workers"] = True
             epoch_loader = DataLoader(
                 train_dataset,
                 batch_sampler=active_sampler,
@@ -1893,6 +1970,7 @@ def train_policy_from_datasets(
                 collate_fn=policy_collate_fn,
                 worker_init_fn=_worker_init_ignore_signals if num_workers > 0 else None,
                 generator=epoch_gen,
+                **loader_kwargs,
             )
 
             optimizer.zero_grad(set_to_none=True)
@@ -1904,6 +1982,10 @@ def train_policy_from_datasets(
             accum_unmatched = 0
             batch_offset = 0
             epoch_iter: Iterator[Any] | None = None
+            prof_logged = False
+            prof_start = time.perf_counter()
+            prof_load_s = 0.0
+            prof_steps = 0
 
             def _commit_optimizer_step(
                 *,
@@ -1913,7 +1995,7 @@ def train_policy_from_datasets(
             ) -> None:
                 nonlocal global_step, steps_this_run, accum_count
                 nonlocal last_epoch_completed, last_cursor_completed, last_metrics
-                nonlocal preempted, preempt_signal
+                nonlocal preempted, preempt_signal, prof_steps, prof_logged
 
                 if scaler is not None:
                     scaler.unscale_(optimizer)
@@ -1964,7 +2046,13 @@ def train_policy_from_datasets(
                 if on_step_end is not None:
                     on_step_end(global_step, step_next_epoch, step_next_cursor)
 
-                if preempt.should_stop:
+                stop_now = preempt.should_stop
+                if is_distributed:
+                    # Ranks receive the signal at different moments; agree once per step so none hangs in a collective.
+                    stop_flag = torch.tensor([1 if stop_now else 0], device=dev, dtype=torch.int32)
+                    dist.all_reduce(stop_flag, op=dist.ReduceOp.MAX)
+                    stop_now = bool(stop_flag.item())
+                if stop_now:
                     preempted = True
                     preempt_signal = preempt.signal_received
                     _save_ckpt(
@@ -1981,21 +2069,26 @@ def train_policy_from_datasets(
                     val_loader is not None and eff_eval_every is not None and global_step % eff_eval_every == 0
                 )
                 if ran_val and val_loader is not None:
-                    val_metrics = evaluate_policy_validation(
-                        policy,
-                        val_loader,
-                        dev,
-                        action_space,
-                        use_aux=use_aux,
-                        aux_cfg=aux_cfg,
-                        button_pos_weight_cap=button_pos_weight_cap,
-                        weapon_noop_weight=weapon_noop_weight,
-                        amp_dtype=amp_dtype,
-                    )
-                    step_metrics.update(val_metrics)
-                    last_metrics = dict(step_metrics)
+                    if is_distributed:
+                        dist.barrier()
+                    if is_main:
+                        val_metrics = evaluate_policy_validation(
+                            raw_policy,
+                            val_loader,
+                            dev,
+                            action_space,
+                            use_aux=use_aux,
+                            aux_cfg=aux_cfg,
+                            button_pos_weight_cap=button_pos_weight_cap,
+                            weapon_noop_weight=weapon_noop_weight,
+                            amp_dtype=amp_dtype,
+                        )
+                        step_metrics.update(val_metrics)
+                        last_metrics = dict(step_metrics)
+                    if is_distributed:
+                        dist.barrier()
 
-                if ran_val or ckpt_mgr.should_time_save():
+                if is_main and (ran_val or ckpt_mgr.should_time_save()):
                     _save_ckpt(
                         save_step=global_step,
                         save_epoch=step_next_epoch,
@@ -2003,6 +2096,25 @@ def train_policy_from_datasets(
                         metrics_to_save=step_metrics,
                         block_mirror=False,
                     )
+                if is_main and not prof_logged:
+                    prof_steps += 1
+                    elapsed = time.perf_counter() - prof_start
+                    if prof_steps >= 20 or elapsed >= 60.0:
+                        comp_s = max(0.0, elapsed - prof_load_s)
+                        sph = prof_steps / max(elapsed / 3600.0, 1e-9)
+                        logger.info(
+                            "[PROFILE] steps=%d elapsed=%.1fs steps_per_hr=%.0f step_s=%.3f "
+                            "load_s=%.3f (%.1f%%) comp_s=%.3f (%.1f%%)",
+                            prof_steps,
+                            elapsed,
+                            sph,
+                            elapsed / prof_steps,
+                            prof_load_s / prof_steps,
+                            100.0 * prof_load_s / max(elapsed, 1e-9),
+                            comp_s / prof_steps,
+                            100.0 * comp_s / max(elapsed, 1e-9),
+                        )
+                        prof_logged = True
 
             try:
                 epoch_iter = iter(epoch_loader)
@@ -2010,11 +2122,14 @@ def train_policy_from_datasets(
                     if global_step >= total_steps:
                         break
                     try:
+                        _t_l0 = time.perf_counter()
                         raw_batch = next(epoch_iter)
+                        if not prof_logged:
+                            prof_load_s += time.perf_counter() - _t_l0
                     except StopIteration:
                         break
                     except RuntimeError:
-                        if preempt.should_stop:
+                        if _local_stop():
                             preempted = True
                             preempt_signal = preempt.signal_received
                             optimizer.zero_grad(set_to_none=True)
@@ -2033,7 +2148,7 @@ def train_policy_from_datasets(
                         raise
 
                     batch_idx = start_batch_idx + batch_offset
-                    if preempt.should_stop:
+                    if _local_stop():
                         preempted = True
                         preempt_signal = preempt.signal_received
                         optimizer.zero_grad(set_to_none=True)
@@ -2144,10 +2259,16 @@ def train_policy_from_datasets(
                         )
 
                     scaled_loss = loss / float(grad_accum_steps)
-                    if scaler is not None:
-                        scaler.scale(scaled_loss).backward()
-                    else:
-                        scaled_loss.backward()
+                    sync_ctx = (
+                        policy.no_sync()
+                        if is_distributed and (accum_count + 1) < grad_accum_steps
+                        else contextlib.nullcontext()
+                    )
+                    with sync_ctx:
+                        if scaler is not None:
+                            scaler.scale(scaled_loss).backward()
+                        else:
+                            scaled_loss.backward()
 
                     for lk, lv in loss_dict.items():
                         accum_metrics_sum[lk] = accum_metrics_sum.get(lk, 0.0) + float(lv.item())
@@ -2170,7 +2291,7 @@ def train_policy_from_datasets(
                         )
                         if preempted or global_step >= total_steps:
                             break
-                    elif preempt.should_stop:
+                    elif _local_stop():
                         # Preempted mid-accumulation window: discard uncommitted gradients and rewind cursor.
                         preempted = True
                         preempt_signal = preempt.signal_received
@@ -2187,7 +2308,7 @@ def train_policy_from_datasets(
 
                 # Flush trailing partial accumulation window at natural epoch boundary.
                 if not preempted and accum_count > 0 and global_step < total_steps:
-                    if not preempt.should_stop:
+                    if not _local_stop():
                         _commit_optimizer_step(
                             step_next_epoch=epoch + 1,
                             step_next_cursor=0,
@@ -2213,10 +2334,12 @@ def train_policy_from_datasets(
             epoch += 1
 
         if not preempted:
+            if is_distributed:
+                dist.barrier()
             final_metrics = dict(last_metrics)
-            if val_loader is not None and "val_loss" not in final_metrics:
+            if is_main and val_loader is not None and "val_loss" not in final_metrics:
                 val_metrics = evaluate_policy_validation(
-                    policy,
+                    raw_policy,
                     val_loader,
                     dev,
                     action_space,
@@ -2229,23 +2352,29 @@ def train_policy_from_datasets(
                 final_metrics.update(val_metrics)
                 last_metrics = dict(final_metrics)
 
-            _save_ckpt(
-                save_step=global_step,
-                save_epoch=last_epoch_completed,
-                save_cursor=last_cursor_completed,
-                metrics_to_save=final_metrics or None,
-                block_mirror=True,
-                force=(last_saved_step != global_step or not (run_dir / "latest.pt").exists()),
-            )
+            if is_main:
+                _save_ckpt(
+                    save_step=global_step,
+                    save_epoch=last_epoch_completed,
+                    save_cursor=last_cursor_completed,
+                    metrics_to_save=final_metrics or None,
+                    block_mirror=True,
+                    force=(last_saved_step != global_step or not (run_dir / "latest.pt").exists()),
+                )
 
-            latest_path = run_dir / "latest.pt"
-            best_path = run_dir / "best.pt"
-            if latest_path.exists() and not best_path.exists():
-                shutil.copy2(latest_path, best_path)
-                if mirror_dir is not None:
-                    mirror_best = mirror_dir / "best.pt"
-                    mirror_best.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(best_path, mirror_best)
+                latest_path = run_dir / "latest.pt"
+                best_path = run_dir / "best.pt"
+                if latest_path.exists() and not best_path.exists():
+                    shutil.copy2(latest_path, best_path)
+                    if mirror_dir is not None:
+                        mirror_best = mirror_dir / "best.pt"
+                        mirror_best.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(best_path, mirror_best)
+            if is_distributed:
+                dist.barrier()
+
+    if ddp_inited_here and dist.is_initialized():
+        dist.destroy_process_group()
 
     total_valid_seen = total_matched_frames + total_unmatched_frames
     overall_match_rate = float(total_matched_frames / total_valid_seen) if total_valid_seen > 0 else 0.0

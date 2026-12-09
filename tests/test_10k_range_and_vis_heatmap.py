@@ -309,3 +309,42 @@ def test_policy_augment_and_event_jitter() -> None:
     assert float(ab.min()) >= 0.0 and float(ab.max()) <= 1.0
     assert (ab[:, :, 0, 2] > ab[:, :, 0, 0]).all()
 
+
+
+def test_keyframe_seek_crop_exact_and_ddp_sampler(tmp_path: Path) -> None:
+    import pandas as pd
+
+    from cs2rl.data.pack import (
+        ShardGroupedSampler,
+        _decode_all_mp4_rgb,
+        _decode_mp4_frame_range,
+        _encode_h264_mp4,
+    )
+
+    # Encode 3 windows x 32 frames = 96 frames with gop_size=32
+    rng = np.random.default_rng(7)
+    raw = rng.integers(0, 255, size=(96, 3, 64, 96), dtype=np.uint8)
+    mp4 = tmp_path / "test_gop.mp4"
+    _encode_h264_mp4(raw, mp4, fps=16, crf=24, preset="fast", gop_size=32)
+
+    full = _decode_all_mp4_rgb(mp4)
+    assert full.shape == raw.shape
+    for start_f in (0, 7, 32, 41, 64, 80):
+        sub = _decode_mp4_frame_range(mp4, start_f, 16, fps=16)
+        assert sub.shape == (16, 3, 64, 96)
+        assert np.array_equal(sub, full[start_f : start_f + 16]), f"Mismatch at start_f={start_f}"
+
+    # Verify DDP sampler partitioning is disjoint and equal-length across 4 ranks
+    df = pd.DataFrame(
+        {
+            "shard_dir": [f"shard_{i // 4:05d}" for i in range(40)],
+            "scenario": ["navigation"] * 20 + ["enemy_los"] * 12 + ["bomb_planted"] * 8,
+        }
+    )
+    parts = [list(ShardGroupedSampler(df, seed=11, ring_shards=2, balanced=True, rank=r, world_size=4)) for r in range(4)]
+    assert all(len(p) == 10 for p in parts)
+    combined = [x for p in parts for x in p]
+    assert len(combined) == 40
+    # Verify balanced full stream equals union of rank slices
+    full_order = list(ShardGroupedSampler(df, seed=11, ring_shards=2, balanced=True, rank=0, world_size=1))
+    assert sorted(combined) == sorted(full_order)
