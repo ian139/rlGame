@@ -249,6 +249,7 @@ def main() -> None:
     ap.add_argument("--teammates", choices=["fitted", "scripted_v2", "scripted_v1"], default="scripted_v2", help="with --opponents: who drives the ego's teammates")
     ap.add_argument("--aim-hint", type=int, default=0, choices=[0, 1, 2], help="observation schema 5: own-view flag and fine aim error to the visible point, for the ego (1) or every player (2); needs --live-compat")
     ap.add_argument("--fight-weight", type=float, default=1.0, help="imitation loss weight of steps whose observation shows a visible enemy (walking steps weigh 1)")
+    ap.add_argument("--stuck-weight", type=float, default=1.0, help="imitation loss weight of steps where the teacher presses a direction key while the ego moves slower than 100 u/s")
     ap.add_argument("--league-final", type=float, default=None, help="league share of episodes at the end of --league-ramp-updates PPO updates (default: stays at its --opponents share); the other kinds shrink in proportion")
     ap.add_argument("--league-ramp-updates", type=int, default=300)
     ap.add_argument("--resume", action="store_true", help="continue from --out/state.pt if it exists (policy, optimiser, league, KL anchor, counters); --minutes is then this job's budget")
@@ -555,6 +556,11 @@ def main() -> None:
                 # Other-player blocks are 20 wide: [1] is_enemy, [3] visible.
                 blocks = f_obs[mb][:, 24:-48].reshape(len(mb), -1, 20)
                 w_im = 1.0 + (args.fight_weight - 1.0) * ((blocks[:, :, 1] > 0.5) & (blocks[:, :, 3] > 0.5)).any(dim=1).float()
+                if args.stuck_weight != 1.0:
+                    # The teacher is pressing a direction key and the ego is barely moving: it is
+                    # against something. Rare steps, and the ones that teach how to get free.
+                    slow = torch.hypot(f_obs[mb][:, 8], f_obs[mb][:, 9]) * 250.0 < 100.0
+                    w_im = w_im * (1.0 + (args.stuck_weight - 1.0) * (slow & (f_btn[mb][:, :4].sum(dim=1) > 0)).float())
                 if warm:
                     # Imitation: maximise the likelihood of the scripted teacher's action.
                     loss = -(logp * w_im).sum() / w_im.sum() + 0.5 * vloss
