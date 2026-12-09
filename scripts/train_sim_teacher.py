@@ -79,14 +79,17 @@ class EpisodeStats:
 
     def __init__(self, n: int) -> None:
         self.ret = np.zeros(n)
+        self.len = np.zeros(n, dtype=np.int64)
         self.reset()
 
     def reset(self) -> None:
         self.returns: list[float] = []
+        self.lengths: list[int] = []
         self.wins = self.losses = self.timeouts = 0
 
     def update(self, env: FastSimVecEnv, ego_team: np.ndarray, reward: np.ndarray, term: np.ndarray, trunc: np.ndarray) -> None:
         self.ret += reward
+        self.len += 1
         done = (term | trunc).astype(bool)
         for b in np.flatnonzero(done):
             winner = 0
@@ -100,7 +103,9 @@ class EpisodeStats:
             else:
                 self.losses += 1  # ego died or the enemy team won
             self.returns.append(float(self.ret[b]))
+            self.lengths.append(int(self.len[b]))
             self.ret[b] = 0.0
+            self.len[b] = 0
 
     def summary(self) -> dict[str, float]:
         n = self.wins + self.losses + self.timeouts
@@ -112,6 +117,8 @@ class EpisodeStats:
             "loss_rate": self.losses / n,
             "timeout_rate": self.timeouts / n,
             "mean_return": float(np.mean(self.returns)),
+            "mean_episode_steps": float(np.mean(self.lengths)),
+            "mean_episode_seconds": float(np.mean(self.lengths)) / 16.0,
         }
 
 
@@ -133,7 +140,9 @@ def main() -> None:
     ap.add_argument("--minutes", type=float, default=15.0)
     ap.add_argument("--num-envs", type=int, default=4096)
     ap.add_argument("--rollout", type=int, default=64)
-    ap.add_argument("--kind", choices=["duel", "all"], default="duel")
+    ap.add_argument("--kind", choices=["duel", "all", "full"], default="duel", help="full = 30-60 s sim rounds")
+    ap.add_argument("--obs-mode", choices=["privileged", "legal"], default="privileged")
+    ap.add_argument("--eval-only", type=str, default=None, help="checkpoint to evaluate instead of training")
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--gamma", type=float, default=0.995)
     ap.add_argument("--lam", type=float, default=0.95)
@@ -148,14 +157,27 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
-    names = tuple(s.name for s in default_sim_scenarios() if args.kind == "all" or s.kind == "duel")
-    env = FastSimVecEnv(FastSimConfig(num_envs=args.num_envs, scenario_names=names, seed=args.seed, obs_mode="privileged"))
+    if args.kind == "full":
+        from cs2rl.sim.scenarios import FULL_ROUND_SCENARIOS
+
+        scenarios = FULL_ROUND_SCENARIOS
+    else:
+        scenarios = tuple(s for s in default_sim_scenarios() if args.kind == "all" or s.kind == "duel")
+    names = tuple(s.name for s in scenarios)
+    env = FastSimVecEnv(FastSimConfig(num_envs=args.num_envs, scenarios=scenarios, seed=args.seed, obs_mode=args.obs_mode))
     policy = TeacherPolicy(env.obs_dim).to(device)
+    if args.eval_only:
+        policy.load_state_dict(torch.load(args.eval_only, map_location=device)["policy"])
+        result = evaluate(env, policy, device, 1500, seed=10_000)
+        print(json.dumps(result))
+        (out / "eval.json").write_text(json.dumps(result, indent=1))
+        return
     opt = torch.optim.Adam(policy.parameters(), lr=args.lr, eps=1e-5)
     b, t = args.num_envs, args.rollout
     (out / "config.json").write_text(json.dumps({**vars(args), "scenarios": names, "obs_dim": env.obs_dim, "mesh": env.mesh_source}, indent=1))
 
-    baseline = evaluate(env, policy, device, 400, seed=10_000)
+    eval_steps = 1500 if args.kind == "full" else 400
+    baseline = evaluate(env, policy, device, eval_steps, seed=10_000)
     print(f"untrained policy: {baseline}", flush=True)
     log = (out / "metrics.jsonl").open("w")
     log.write(json.dumps({"update": 0, "env_steps": 0, **baseline}) + "\n")
@@ -235,7 +257,7 @@ def main() -> None:
             torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update}, out / "latest.pt")
 
     torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update}, out / "latest.pt")
-    final = evaluate(env, policy, device, 400, seed=10_000)
+    final = evaluate(env, policy, device, eval_steps, seed=10_000)
     print(f"trained policy ({update} updates, {env_steps:,} env steps): {final}", flush=True)
     log.write(json.dumps({"update": update, "env_steps": env_steps, "final_eval": final, "baseline_eval": baseline}) + "\n")
     log.close()
