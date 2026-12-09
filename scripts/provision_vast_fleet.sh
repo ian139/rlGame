@@ -53,16 +53,21 @@ if ! swapon --show | grep -q /swapfile; then
 fi
 '
 
-echo "=== [2/6] Sync repo, Python venv, and uv dependencies ==="
-ssh "${SSH_OPTS[@]}" "root@${HOST}" 'set -euo pipefail
+echo "=== [2/6] Stream clean committed HEAD via git bundle (no remote token), set up Python venv ==="
+git -C "${LOCAL_REPO}" bundle create - HEAD | ssh "${SSH_OPTS[@]}" "root@${HOST}" 'set -euo pipefail
 if ! command -v uv >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/uv" ]]; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
 fi
 export PATH="$HOME/.local/bin:$PATH"
-if [[ ! -d /root/rlGame/.git ]]; then
-  git clone https://github.com/ian139/rlGame.git /root/rlGame
+cat > /tmp/rlGame_head.bundle
+rm -rf /root/rlGame_repo_tmp
+git clone /tmp/rlGame_head.bundle /root/rlGame_repo_tmp
+rm -f /tmp/rlGame_head.bundle
+if [[ ! -d /root/rlGame ]]; then
+  mv /root/rlGame_repo_tmp /root/rlGame
 else
-  git -C /root/rlGame fetch origin && git -C /root/rlGame reset --hard origin/main
+  rsync -a --delete --exclude .venv --exclude runs --exclude data/cs2_extract /root/rlGame_repo_tmp/ /root/rlGame/
+  rm -rf /root/rlGame_repo_tmp
 fi
 cd /root/rlGame
 if [[ ! -x .venv/bin/python ]]; then
@@ -86,6 +91,7 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 cd /root/rlGame/rust/cs2sim_core
 VIRTUAL_ENV=/root/rlGame/.venv /root/rlGame/.venv/bin/maturin develop --release
 cd /root/rlGame
+PYTHONPATH=src .venv/bin/pytest --collect-only -q tests/test_live_cs2.py tests/test_eval_ab.py tests/test_sim_bridge.py tests/test_sim_fingerprint.py tests/test_sim_nav.py
 PYTHONPATH=src .venv/bin/pytest tests/test_sim_bridge.py tests/test_sim_fingerprint.py tests/test_sim_nav.py -v
 PYTHONPATH=src .venv/bin/python -m cs2rl.sim.fingerprint --show --max-players 6
 '
