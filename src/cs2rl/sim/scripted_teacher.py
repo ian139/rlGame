@@ -37,13 +37,25 @@ class ScriptedTeacherConfig:
 
 def scripted_action(env: FastSimVecEnv, cfg: ScriptedTeacherConfig | None = None) -> dict[str, np.ndarray]:
     """Ego actions `[B]` (continuous view deltas, 12 buttons) for the env's current state."""
+    waypoint = np.zeros((env.num_envs, 3), dtype=np.float32)
+    env.core.ego_waypoints(waypoint)
+    return scripted_action_arrays(env.players, env.players[:, 0, PF["los_mask"]].astype(np.int64), waypoint, cfg)
+
+
+def scripted_action_arrays(
+    players: np.ndarray, los_bits: np.ndarray, waypoint: np.ndarray, cfg: ScriptedTeacherConfig | None = None
+) -> dict[str, np.ndarray]:
+    """The scripted action from raw arrays (sim state or a live snapshot through the bridge).
+
+    `players` is `[B, P, PLAYER_FEATS]` with the ego in slot 0, `los_bits[b]` the ego's
+    line-of-sight mask over slots, `waypoint` `[B, 3]` the point to walk toward when no
+    enemy is in sight.
+    """
     cfg = cfg or ScriptedTeacherConfig()
-    b, p = env.num_envs, env.max_players
-    players = env.players
+    b, p = players.shape[0], players.shape[1]
     me = players[:, 0]
     alive = players[:, :, PF["alive"]] > 0
     enemy = alive & (players[:, :, PF["team"]] != me[:, None, PF["team"]]) & (players[:, :, PF["active"]] > 0)
-    los_bits = me[:, PF["los_mask"]].astype(np.int64)
     visible = enemy & (((los_bits[:, None] >> np.arange(p)[None, :]) & 1) > 0)
 
     eye = me[:, PF["pos"] : PF["pos"] + 3] + np.stack([np.zeros(b), np.zeros(b), 64.0 - 18.0 * me[:, PF["duck"]]], axis=1)
@@ -65,8 +77,6 @@ def scripted_action(env: FastSimVecEnv, cfg: ScriptedTeacherConfig | None = None
         shots_in_mag = 30 - me[:, PF["clip"]]
         fire &= (shots_in_mag % (cfg.burst + 2)) < cfg.burst
 
-    waypoint = np.zeros((b, 3), dtype=np.float32)
-    env.core.ego_waypoints(waypoint)
     w = waypoint - me[:, PF["pos"] : PF["pos"] + 3]
     walk_err = (np.degrees(np.arctan2(w[:, 1], w[:, 0])) - me[:, PF["yaw"]] + 180.0) % 360.0 - 180.0
     walk_dy = np.clip(walk_err, -cfg.walk_turn_step, cfg.walk_turn_step)

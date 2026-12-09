@@ -29,6 +29,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from cs2rl.live.scenarios import CombatScenario, SpawnPoint
 from cs2rl.models.action_space import ActionSpace
 from cs2rl.sim.assets import BLOCK_VISION
 from cs2rl.sim.env import PF, FastSimConfig, FastSimVecEnv
@@ -47,9 +48,36 @@ THRESHOLDS = {
 }
 
 
-def measure(policy, scenarios, n: int, steps: int, seed: int) -> dict[str, float]:
+def teammate_probe_scenarios() -> tuple[CombatScenario, ...]:
+    """A teammate standing in front of the ego on A long at several ranges and offsets; both enemies at B site, out of sight."""
+    ego = np.array([1420.0, 1280.0, -4.0])
+    far = np.array([1120.0, 560.0, 14.0])
+    base_yaw = float(np.degrees(np.arctan2(far[1] - ego[1], far[0] - ego[0])))
+    out = []
+    for frac in (0.15, 0.35, 0.6, 0.9):
+        mate = ego + (far - ego) * frac + [0.0, 0.0, 8.0]
+        for off in (-4.0, -2.0, 0.0, 2.0, 4.0):
+            out.append(
+                CombatScenario(
+                    f"probe_teammate_f{frac}_y{off}", "skirmish", "de_dust2", "CT",
+                    (
+                        SpawnPoint("CT", tuple(ego), yaw=base_yaw + off, weapon="weapon_m4a1"),
+                        SpawnPoint("CT", tuple(mate), yaw=base_yaw, weapon="weapon_m4a1"),
+                        SpawnPoint("T", (-1634.0, 2600.0, 12.0), yaw=-20.0, weapon="weapon_ak47"),
+                        SpawnPoint("T", (-1958.0, 2913.0, 40.0), yaw=-35.0, weapon="weapon_ak47"),
+                    ),
+                    max_steps=64,
+                )  # fmt: skip
+            )
+    return tuple(out)
+
+
+def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = False) -> dict[str, float]:
+    params = {("sim", "obs_live_compat"): 1}
+    if probe:  # everyone but the ego stands still, so the teammate stays in front
+        params.update({("bot", "reaction_time"): 1e9, ("bot", "move_mode"): 0})
     env = FastSimVecEnv(
-        FastSimConfig(num_envs=n, scenarios=scenarios, obs_mode="legal", seed=seed, retakes_as_elimination=True, params={("sim", "obs_live_compat"): 1})
+        FastSimConfig(num_envs=n, scenarios=scenarios, obs_mode="legal", seed=seed, retakes_as_elimination=True, params=params)
     )
     if policy is not None and env.obs_dim > policy.trunk[0].in_features:
         return {"skipped": 1.0}
@@ -142,6 +170,12 @@ def measure(policy, scenarios, n: int, steps: int, seed: int) -> dict[str, float
         c["on"] += int(on.sum())
         c["fire_on"] += int((fire & on).sum())
 
+        if probe:
+            # Small view wobble only (bins 30-34 are within about 0.4 degrees), no keys.
+            obs, _, _, _, _ = env.step(
+                {"pitch_bin": rng.integers(31, 34, n), "yaw_bin": rng.integers(30, 35, n), "buttons": np.zeros((n, 12), np.float32)}
+            )
+            continue
         # Drive the ego with the perturbed scripted actor, not with the checkpoint.
         lab = scripted_labels(env, space, ScriptedTeacherConfig(aim_height=61.0))
         buttons = lab["buttons"].copy()
@@ -155,6 +189,10 @@ def measure(policy, scenarios, n: int, steps: int, seed: int) -> dict[str, float
                 "buttons": buttons,
             }
         )
+    if probe:
+        if c["mate"] < 2000:
+            raise SystemExit(f"teammate probe reached only {c['mate']} teammate-in-front steps")
+        return {"teammate_only_steps": c["mate"], "fire_teammate_only_steps": c["fire_mate"], "fire_no_enemy_visible_rate": c["fire_novis"] / c["novis"]}
     if c["vis"] == 0 or c["novis"] == 0 or c["big"] == 0:
         raise SystemExit("acceptance run did not reach both visible and not-visible states")
     return {
@@ -205,6 +243,13 @@ def main() -> int:
             ok = r[key] <= bound if kind == "max" else r[key] >= bound
             failed += not ok
             print(f"  {'PASS' if ok else 'FAIL'} {key:<30} {r[key]:.4f} {'<=' if kind == 'max' else '>='} {bound}")
+    # The teammate threshold, tested on purpose: a teammate in front, no enemy in sight.
+    r = measure(policy, teammate_probe_scenarios(), 512, 40, seed=13, probe=True)
+    report["teammate probe"] = r
+    ok = r["fire_teammate_only_steps"] == 0
+    failed += not ok
+    print(f"\nteammate probe: {r['teammate_only_steps']:,} steps with a teammate within 5 degrees of the crosshair and no enemy in sight")
+    print(f"  {'PASS' if ok else 'FAIL'} fire_teammate_only_steps       {r['fire_teammate_only_steps']} <= 0   (fire rate with no enemy visible here: {r['fire_no_enemy_visible_rate']:.4f})")
     if args.json:
         Path(args.json).write_text(json.dumps(report, indent=1))
     return 1 if failed else 0
