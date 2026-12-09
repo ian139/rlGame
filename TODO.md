@@ -88,7 +88,7 @@ Revised order:
 12. [ ] Next fleet session (reference baseline: **`live_dagger_v2`, HUD-off, Eval Set v2.1**; wait for Data thread's first checkpoints):
     - [ ] Time `scripts/provision_vast_fleet.sh` on fresh box and record setup duration here.
     - [ ] First fleet minutes: measure and report `capture_to_snapshot_ms` and `tick_delta` distributions before any training.
-    - [ ] Zero-shot `eval_ab` of Data thread's checkpoints vs `v2` (HUD-off, Eval Set v2.1), plus `sim_teacher` vs scripted `teacher`.
+    - [ ] Zero-shot `eval_ab` of Data thread's checkpoints vs `v2` (HUD-off, Eval Set v2.1), plus sim teacher arms (`--ckpt-a sim_scripted` and `--ckpt-a sim_teacher:runs/sim_teacher_v11_evalv2_perturb/latest.pt`, staged locally with sha256 `20a636c883428ea9` and fingerprint verified) vs scripted `teacher`.
     - [ ] Real 5,000-frame live overfit gate: collect ~5,000 labeled frames into `DiskChunkStore`, train `v2`-init policy (backbone frozen) on that fixed set for a few hundred updates, report train & 10% held-out aim NLL vs marginal entropy, exact-bin and direction accuracy. Stop and diagnose if train NLL does not drop well below marginal before scaling up to the full fixed-loop DAgger run from `v2`.
 
 ## Main thread: backlog and open questions (not scheduled)
