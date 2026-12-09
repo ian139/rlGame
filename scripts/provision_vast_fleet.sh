@@ -48,7 +48,7 @@ echo "=== [1/6] Base packages, swap, and user groups on ${HOST}:${PORT} ==="
 ssh "${SSH_OPTS[@]}" "root@${HOST}" 'set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq xvfb xdotool dbus-x11 libva2 libva-x11-2 libva-drm2 libcurl4 libvulkan1 mesa-vulkan-drivers git curl rsync unzip ca-certificates build-essential pkg-config libssl-dev lib32gcc-s1 lib32stdc++6 libsdl2-2.0-0
+apt-get install -y -qq xvfb xdotool x11-utils x11-apps dbus-x11 libva2 libva-x11-2 libva-drm2 libcurl4 libvulkan1 mesa-vulkan-drivers git curl rsync unzip ca-certificates build-essential pkg-config libssl-dev lib32gcc-s1 lib32stdc++6 libsdl2-2.0-0
 id -u user >/dev/null 2>&1 || useradd -m -s /bin/bash -G users,video user
 getent group render >/dev/null && usermod -aG render user || true
 if ! swapon --show 2>/dev/null | grep -q /swapfile; then
@@ -157,8 +157,18 @@ pgrep -f 'Xvfb :99' >/dev/null || (nohup Xvfb :99 -screen 0 1280x800x24 -ac >/tm
 sleep 2
 if ! pgrep -u user -f 'steamwebhelper|ubuntu12_32/steam' >/dev/null; then
   su - user -c 'DISPLAY=:99 nohup dbus-run-session -- /home/user/.local/share/Steam/steam.sh -no-cef-sandbox >/tmp/steam99.log 2>&1 < /dev/null &'
-  sleep 15
 fi
+# A fresh Steam client self-updates for a few minutes before its UI (steamwebhelper) starts and it
+# signs in with the restored session. Clients launched before that never join their servers.
+echo 'Waiting up to 6 min for the Steam client UI...'
+for i in \$(seq 1 72); do
+  pgrep -u user -f steamwebhelper >/dev/null && break
+  sleep 5
+done
+pgrep -u user -f steamwebhelper >/dev/null && echo \"Steam UI up after ~\$((i * 5))s\" || echo 'WARNING: Steam UI not up after 6 min'
+sleep 30
+CONN_LOG=/home/user/.local/share/Steam/logs/connection_log.txt
+[[ -f \$CONN_LOG ]] && { echo '--- Steam connection_log (tail) ---'; tail -n 5 \$CONN_LOG; } || true
 cd /root/rlGame
 NUM_WORKERS=${NUM_WORKERS} GPU0_CLIENTS=${GPU0_CLIENTS} CS2_HUD_OFF=1 bash scripts/launch_live_fleet.sh
 "
@@ -170,7 +180,17 @@ for i in \$(seq 0 $((NUM_WORKERS - 1))); do
   hp=\$(curl -s http://127.0.0.1:\${port}/health | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get(\"human_players\",0))')
   echo \"w\${i} (:\${port}): human_players=\${hp}\"
   if [[ \"\${hp}\" != \"1\" ]]; then
-    echo \"ERROR: w\${i} has human_players=\${hp} != 1\" >&2
+    echo \"ERROR: w\${i} has human_players=\${hp} != 1; diagnostics follow\" >&2
+    echo '--- /tmp/steam99.log (tail) ---'; tail -n 25 /tmp/steam99.log 2>/dev/null || true
+    echo '--- Steam connection_log (tail) ---'; tail -n 15 /home/user/.local/share/Steam/logs/connection_log.txt 2>/dev/null || true
+    echo '--- windows on :99 and :10 ---'
+    DISPLAY=:99 xwininfo -root -tree 2>/dev/null | grep -v 'has no name' | head -15 || true
+    DISPLAY=:10 xwininfo -root -tree 2>/dev/null | grep -v 'has no name' | head -15 || true
+    echo '--- w0 client.log (tail) ---'; tail -n 25 /tmp/cs2rl_fleet/w0/client.log 2>/dev/null || true
+    for d in 99 10; do
+      DISPLAY=:\${d} xwd -root -silent 2>/dev/null > /tmp/screen_\${d}.xwd || true
+    done
+    echo 'Screenshots: /tmp/screen_99.xwd /tmp/screen_10.xwd (convert with ImageMagick or Pillow)'
     exit 1
   fi
 done
