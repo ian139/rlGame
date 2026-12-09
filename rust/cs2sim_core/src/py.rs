@@ -226,6 +226,18 @@ impl SimCore {
         Ok(())
     }
 
+    /// Observations for externally supplied state; see `BatchEnv::observe_external`.
+    fn observe_external(&mut self, py: Python<'_>, players: RoF<'_>, meta: RoF<'_>, mut obs: RwF<'_>) -> PyResult<()> {
+        let (b, p) = (self.env.num_envs(), self.env.pmax);
+        let (players, meta, obs) = (players.as_slice()?, meta.as_slice()?, obs.as_slice_mut()?);
+        want("players", players.len(), b * p * env::PLAYER_FEATS)?;
+        want("meta", meta.len(), b * 3)?;
+        want("obs", obs.len(), b * p * self.env.obs_dim())?;
+        let env = &mut self.env;
+        py.detach(|| env.observe_external(players, meta, obs));
+        Ok(())
+    }
+
     /// Open-loop movement replay of recorded inputs; see `env::replay_movement`.
     #[allow(clippy::too_many_arguments)]
     fn replay_movement(

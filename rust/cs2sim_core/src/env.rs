@@ -157,6 +157,10 @@ pub struct SimParams {
     /// Radius multiplier for the arm hitbox capsules. The extracted idle rifle pose holds
     /// the arms in front of the chest; live hits land on arms far less often. FIT.
     pub arm_radius_scale: f32,
+    /// Blank the observation features a live snapshot cannot supply (own inaccuracy, aim
+    /// punch, tagging slowdown). A teacher meant to label live states must be trained with
+    /// this on, so its inputs are the same in the sim and on the fleet.
+    pub obs_live_compat: bool,
 }
 
 impl Default for SimParams {
@@ -182,6 +186,7 @@ impl Default for SimParams {
             auto_reset: true,
             spawn_deploy: true,
             arm_radius_scale: 1.0,
+            obs_live_compat: false,
         }
     }
 }
@@ -338,6 +343,9 @@ pub struct Env {
     seen_time: [[f32; MAXP]; 2],
     seen_pos: [[V3; MAXP]; 2],
     rng_ctr: u64,
+    /// Step limit used for the observation's time feature when state is supplied from
+    /// outside (`observe_external`); 0 = use the scenario's.
+    ext_max_steps: u32,
 }
 
 /// Action inputs for one `step`, flat row-major `[B, P, ..]`.
@@ -471,6 +479,7 @@ impl BatchEnv {
                 seen_time: [[-1.0; MAXP]; 2],
                 seen_pos: [[V3::ZERO; MAXP]; 2],
                 rng_ctr: 0,
+                ext_max_steps: 0,
             })
             .collect();
         let allowed = (0..scenarios.len()).collect();
@@ -514,6 +523,72 @@ impl BatchEnv {
     }
     pub fn obs_dim(&self) -> usize {
         obs_dim(self.pmax)
+    }
+
+    /// Build observations for externally supplied state (a live game snapshot) instead of
+    /// simulated state. `players` is `[B, P, PLAYER_FEATS]` in the same layout `step` writes
+    /// (slot 0 = ego; active, team, alive, health, armor, helmet, pos, vel, pitch, yaw,
+    /// grounded, duck, weapon, clip, reserve, reloading and shots-fired are read; the rest
+    /// is ignored). `meta` is `[B, 3]` = (episode step, step limit, 1 to start a new episode
+    /// and clear the team's last-seen memory). Line of sight, spotting and the last-seen
+    /// memory are computed with the simulator's own rules on its own map geometry.
+    pub fn observe_external(&mut self, players: &[f32], meta: &[f32], obs: &mut [f32]) {
+        let pmax = self.pmax;
+        let od = obs_dim(pmax);
+        let mut envs = std::mem::take(&mut self.envs);
+        {
+            let this = &*self;
+            (
+                envs.par_iter_mut(),
+                players.par_chunks(pmax * PLAYER_FEATS),
+                meta.par_chunks(3),
+                obs.par_chunks_mut(pmax * od),
+            )
+                .into_par_iter()
+                .with_min_len(8)
+                .for_each(|(e, rows, m, o)| {
+                    if m[2] != 0.0 {
+                        e.seen_time = [[-1.0; MAXP]; 2];
+                        e.seen_pos = [[V3::ZERO; MAXP]; 2];
+                    }
+                    e.step = m[0].max(0.0) as u32;
+                    e.tick = e.step as u64 * this.sp.ticks_per_step as u64;
+                    e.ext_max_steps = m[1].max(1.0) as u32;
+                    let mut n = 0;
+                    for i in 0..pmax {
+                        let r = &rows[i * PLAYER_FEATS..(i + 1) * PLAYER_FEATS];
+                        let p = &mut e.players[i];
+                        *p = blank_player();
+                        if r[PF_ACTIVE] == 0.0 {
+                            continue;
+                        }
+                        n = i + 1;
+                        p.active = true;
+                        p.team = r[PF_TEAM] as u8;
+                        p.alive = r[PF_ALIVE] != 0.0;
+                        p.health = r[PF_HEALTH];
+                        p.armor = r[PF_ARMOR] as i32;
+                        p.helmet = r[PF_HELMET] != 0.0;
+                        p.mv.pos = v3(r[PF_POS], r[PF_POS + 1], r[PF_POS + 2]);
+                        p.mv.vel = v3(r[PF_VEL], r[PF_VEL + 1], r[PF_VEL + 2]);
+                        p.pitch = r[PF_PITCH];
+                        p.yaw = r[PF_YAW];
+                        p.mv.on_ground = r[PF_GROUNDED] != 0.0;
+                        p.mv.duck_amount = r[PF_DUCK].clamp(0.0, 1.0);
+                        // Unknown weapons fall back to the first registered rifle.
+                        p.wtab = this.weapon_ids.iter().position(|&w| w == r[PF_WEAPON] as u16).unwrap_or(0);
+                        p.ws.clip = r[PF_CLIP] as i32;
+                        p.ws.reserve = r[PF_RESERVE] as i32;
+                        p.ws.reloading = r[PF_RELOADING] != 0.0;
+                        p.shots_step = r[PF_SHOTS_FIRED] as u32;
+                        p.is_bot = i != 0;
+                    }
+                    e.n = n;
+                    this.update_visibility(e);
+                    this.write_obs(e, o);
+                });
+        }
+        self.envs = envs;
     }
 
     /// Restart every env's episode counter from `seed` and reset all envs.
@@ -626,6 +701,7 @@ impl BatchEnv {
         e.winner = 0;
         e.events.clear();
         e.events_dropped = 0;
+        e.ext_max_steps = 0;
         e.dmg = [[0.0; MAXP]; MAXP];
         e.seen_time = [[-1.0; MAXP]; 2];
         e.seen_pos = [[V3::ZERO; MAXP]; 2];
@@ -1230,11 +1306,16 @@ impl BatchEnv {
             o[15] = me.mv.duck_amount;
             o[16] = me.ws.clip as f32 / w.clip_size.max(1) as f32;
             o[17] = me.ws.reloading as u8 as f32;
-            o[18] = (me.inaccuracy * 20.0).min(1.0);
-            o[19] = me.mv.vel_modifier;
-            o[20] = me.ws.punch_pitch / 5.0;
-            o[21] = me.ws.punch_yaw / 5.0;
-            o[22] = e.step as f32 / sc.max_steps.max(1) as f32;
+            if self.sp.obs_live_compat {
+                o[19] = 1.0;
+            } else {
+                o[18] = (me.inaccuracy * 20.0).min(1.0);
+                o[19] = me.mv.vel_modifier;
+                o[20] = me.ws.punch_pitch / 5.0;
+                o[21] = me.ws.punch_yaw / 5.0;
+            }
+            let max_steps = if e.ext_max_steps > 0 { e.ext_max_steps } else { sc.max_steps };
+            o[22] = e.step as f32 / max_steps.max(1) as f32;
             o[23] = w.max_speed / 250.0;
 
             let eye = self.eye(me);
@@ -1456,7 +1537,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     ticks_per_step, tick_dt, mouse_count_deg, mouse_delay_ticks, key_delay_ticks, spawn_armor,
     spawn_helmet, ff_damage_scale, spot_fov_half_deg, spot_max_dist, terminate_on_ego_death,
     spawn_jitter_pos, spawn_jitter_yaw, obs_mode, hear_step_radius, hear_shot_radius,
-    assist_damage, auto_reset, spawn_deploy, arm_radius_scale,
+    assist_damage, auto_reset, spawn_deploy, arm_radius_scale, obs_live_compat,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
