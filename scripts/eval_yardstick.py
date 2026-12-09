@@ -352,9 +352,68 @@ def _aggregate_scores(win_stats: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 @torch.no_grad()
+def _select_fire_threshold_on_val(
+    pol: Any,
+    val_ds: PackedShardDataset,
+    *,
+    device: torch.device,
+    chunk_steps: int = 16,
+    candidates: tuple[float, ...] = (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55),
+) -> tuple[float, float]:
+    """Sweep fire threshold on a separate validation shard set to maximize duel fire F1."""
+    use_amp = device.type == "cuda"
+    tp = np.zeros(len(candidates), dtype=np.float64)
+    fp = np.zeros(len(candidates), dtype=np.float64)
+    fn = np.zeros(len(candidates), dtype=np.float64)
+    thr_arr = np.asarray(candidates, dtype=np.float32)
+
+    for i in range(len(val_ds)):
+        row = val_ds.manifest.iloc[i]
+        is_duel = scenario_to_category(row.get("scenario")) == "combat_los"
+        s = val_ds[i]
+        rgb = s["rgb"][0]
+        t_len = int(rgb.shape[0])
+        vf = s["valid_frames"][0].numpy().astype(bool)
+        gt_fire = s["actions"]["buttons"][0].numpy()[:, FIRE_IDX] >= 0.5
+        vis = s.get("visibility") or {}
+        if "boxes" in vis and "box_valid" in vis and "annotated" in vis:
+            vb = vis["boxes"][0].numpy()
+            vv = vis["box_valid"][0].numpy().astype(bool)
+            ve = vis["enemy_visible"][0].numpy().astype(bool) if "enemy_visible" in vis else (vis["is_enemy"][0].numpy().astype(bool) & vv)
+            va = vis["annotated"][0].numpy().astype(bool)
+            any_vis = (vv & ve & (vb[..., 2] > vb[..., 0]) & (vb[..., 3] > vb[..., 1])).any(axis=-1) & va & vf
+        else:
+            any_vis = np.zeros(t_len, dtype=bool)
+        duel_mask = vf & (any_vis | is_duel)
+        if not duel_mask.any():
+            continue
+
+        fire_probs = np.zeros(t_len, dtype=np.float32)
+        for t0 in range(0, t_len, chunk_steps):
+            t1 = min(t_len, t0 + chunk_steps)
+            rgb_chunk = rgb[t0:t1].unsqueeze(0).to(device=device)
+            vf_chunk = torch.from_numpy(vf[t0:t1]).unsqueeze(0).to(device=device)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else torch.no_grad():
+                out = pol(rgb_chunk, prev_action=None, valid_frames=vf_chunk, return_aux=False)
+            fire_probs[t0:t1] = torch.sigmoid(out["button_logits"][0, :, FIRE_IDX].float()).cpu().numpy()
+
+        fp_m = fire_probs[duel_mask][:, None] >= thr_arr[None, :]
+        gt_m = gt_fire[duel_mask][:, None]
+        tp += (fp_m & gt_m).sum(axis=0)
+        fp += (fp_m & ~gt_m).sum(axis=0)
+        fn += (~fp_m & gt_m).sum(axis=0)
+
+    denom = 2.0 * tp + fp + fn
+    f1s = np.where(denom > 0.0, 2.0 * tp / np.maximum(denom, 1e-12), 0.0)
+    best_idx = int(np.argmax(f1s))
+    return float(candidates[best_idx]), float(f1s[best_idx])
+
+
+@torch.no_grad()
 def evaluate_yardstick(
     shards_dir: str | Path,
     *,
+    val_shards_dir: str | Path | None = None,
     checkpoints: dict[str, str | Path] | None = None,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
     chunk_steps: int = 16,
@@ -378,11 +437,17 @@ def evaluate_yardstick(
         btn_den += float(vf.sum())
     unigram_btn = (btn_sum / max(btn_den, 1.0) >= 0.5).astype(np.float32)
 
+    dev = torch.device(device)
+    val_ds = PackedShardDataset(val_shards_dir, cache_shards=2) if val_shards_dir is not None else None
     loaded: dict[str, tuple[Any, ActionSpace]] = {}
+    val_selected_fire_thr: dict[str, dict[str, float]] = {}
     for name, path in (checkpoints or {}).items():
         pol, _ = load_policy_checkpoint(path, device=device)
         pol.eval()
         loaded[name] = (pol, ActionSpace(pol.cfg.action_space))
+        if val_ds is not None:
+            best_thr, best_f1 = _select_fire_threshold_on_val(pol, val_ds, device=dev, chunk_steps=chunk_steps)
+            val_selected_fire_thr[name] = {"threshold": best_thr, "val_duel_fire_f1": best_f1}
 
     decoder_specs: tuple[tuple[str, str, float], ...] = (
         ("expected_f035", "expected", 0.35),
@@ -397,10 +462,11 @@ def evaluate_yardstick(
         "unigram": [],
     }
     for name in loaded:
+        if name in val_selected_fire_thr:
+            stats_by_model[f"{name}__expected_fval"] = []
         for suffix, _, _ in decoder_specs:
             stats_by_model[f"{name}__{suffix}"] = []
 
-    dev = torch.device(device)
     use_amp = dev.type == "cuda"
     sample_rng = np.random.default_rng(12345)
 
@@ -500,6 +566,13 @@ def evaluate_yardstick(
                 "argmax": (dp_arg, dy_arg),
                 "sample_t025": (dp_smp, dy_smp),
             }
+            if name in val_selected_fire_thr:
+                v_thr = val_selected_fire_thr[name]["threshold"]
+                p_btn_val = (b_probs_all >= float(button_threshold)).astype(np.float32)
+                p_btn_val[:, FIRE_IDX] = (b_probs_all[:, FIRE_IDX] >= float(v_thr)).astype(np.float32)
+                stats_by_model[f"{name}__expected_fval"].append(
+                    _score_window(pred_dp=dp_exp, pred_dy=dy_exp, pred_btn=p_btn_val, **common)
+                )
             for suffix, aim_mode, fire_thr in decoder_specs:
                 p_dp_dec, p_dy_dec = aim_map[aim_mode]
                 p_btn_dec = (b_probs_all >= float(button_threshold)).astype(np.float32)
@@ -510,6 +583,8 @@ def evaluate_yardstick(
 
     return {
         "shards_dir": str(Path(shards_dir).resolve()),
+        "val_shards_dir": str(Path(val_shards_dir).resolve()) if val_shards_dir is not None else None,
+        "val_selected_fire_thresholds": val_selected_fire_thr,
         "num_windows": n_total,
         "chunk_steps": int(chunk_steps),
         "results": {k: _aggregate_scores(v) for k, v in stats_by_model.items()},
@@ -529,6 +604,11 @@ def _fmt(val: float | None, se: float | None = None, *, pct: bool = False) -> st
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate Stage 2 policies on a fixed held-out yardstick.")
     parser.add_argument("--shards-dir", required=True, help="Packed held-out shard directory")
+    parser.add_argument(
+        "--val-shards-dir",
+        default=None,
+        help="Optional disjoint validation shard directory for per-model fire threshold selection",
+    )
     parser.add_argument(
         "--checkpoint",
         action="append",
@@ -550,6 +630,7 @@ def main() -> None:
 
     report = evaluate_yardstick(
         args.shards_dir,
+        val_shards_dir=args.val_shards_dir,
         checkpoints=ckpts,
         device=args.device,
         chunk_steps=args.chunk_steps,
