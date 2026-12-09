@@ -287,37 +287,24 @@ def hybrid_labels(
 
 
 def scripted_action_for_slot(env: FastSimVecEnv, slot: int, cfg: ScriptedTeacherConfig | None = None) -> dict[str, np.ndarray]:
-    """Scripted version 2's action for the player in `slot`, as if it were the ego (an opponent for evaluations).
-
-    Same rule as `scripted_action` except for the aim point: the sim computes visible body
-    points for slot 0 only, so this player aims at `aim_height` (the head by default) even
-    when only another part shows.
-    """
-    from cs2rl.sim.nav import get_navigator
-
+    """The scripted teacher's action for the player in `slot`, as if it were the ego (an opponent or a teammate driven by the script)."""
     cfg = cfg or ScriptedTeacherConfig(aim_height=61.0, version=2)
-    if cfg.version < 2:
-        raise ValueError("scripted_action_for_slot implements version 2")
     n, p = env.num_envs, env.max_players
     order = [slot] + [j for j in range(p) if j != slot]
     players = env.players[:, order]
-    masks = np.zeros((n, p, 2), dtype=np.int32)
-    env.core.visibility_masks(masks)
-    old = masks[:, slot, 0].astype(np.int64)
+    old = env.players[:, slot, PF["los_mask"]].astype(np.int64)
     los = np.zeros(n, dtype=np.int64)
     for k, j in enumerate(order):
         los |= ((old >> j) & 1) << k
-    nav = get_navigator()
-    me = players[:, 0]
-    pos = players[:, :, PF["pos"] : PF["pos"] + 3]
-    walk, look = pos[:, 0].copy(), pos[:, 0].copy()
-    foes = (players[:, :, PF["alive"]] > 0) & (players[:, :, PF["active"]] > 0) & (players[:, :, PF["team"]] != me[:, None, PF["team"]])
-    nearest = np.where(foes, np.linalg.norm(pos - pos[:, :1], axis=2), np.inf).argmin(axis=1)
-    for b in np.flatnonzero(foes.any(axis=1) & (me[:, PF["alive"]] > 0)):
-        goal = tuple(float(v) for v in pos[b, nearest[b]])
-        route = nav.route(tuple(float(v) for v in pos[b, 0]), goal)
-        walk[b], look[b] = route if route is not None else (goal, goal)
-    return scripted_action_arrays(players, los, walk, cfg, look, np.full((n, p, 3), np.nan, dtype=np.float32))
+    walk = np.zeros((n, 3), dtype=np.float32)
+    look = np.zeros((n, 3), dtype=np.float32)
+    env.core.ego_routes(walk, look, slot=slot)
+    aim = None
+    if cfg.version >= 2:
+        aim = np.zeros((n, p, 3), dtype=np.float32)
+        env.core.ego_aim_points(aim, cfg.aim_first, slot)
+        aim = aim[:, order]
+    return scripted_action_arrays(players, los, walk, cfg, look, aim)
 
 
 class ScriptedOpponentEnv(FastSimVecEnv):

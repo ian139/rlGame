@@ -57,7 +57,7 @@ def run(policy, cfg: ScriptedTeacherConfig, scenarios, n: int, steps: int, seed:
     obs, _ = env.reset(seed)
     switch = HybridSwitch(n) if hybrid else None
     learned_steps = all_steps = 0
-    pad = 0 if policy is None else policy.trunk[0].in_features - env.obs_dim
+    pad = 0 if policy is None or not hasattr(policy, "trunk") else policy.trunk[0].in_features - env.obs_dim
     stats = _trainer.EpisodeStats(n)
     turns = {(seen, axis): [] for seen in (True, False) for axis in ("yaw", "pitch")}
     since_seen = np.full(n, -1)  # steps since an enemy came into sight this episode; -1 = not yet, -2 = shot taken
@@ -128,10 +128,7 @@ def main() -> None:
         raise SystemExit("give exactly one of --ckpt and --scripted")
     policy = None
     if args.ckpt:
-        ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-        policy = _trainer.TeacherPolicy(ckpt["obs_dim"])
-        policy.load_state_dict({k: v for k, v in ckpt["policy"].items() if not k.startswith("critic_net")}, strict=False)
-        policy.eval()
+        policy = _trainer.load_teacher(args.ckpt)
     scenarios = FULL_ROUND_SCENARIOS if args.full_rounds else EVAL_V2_SCENARIOS
     out = run(policy, ScriptedTeacherConfig(aim_height=61.0, version=args.scripted or 1), scenarios, args.envs, args.steps, seed=10_000, hybrid=args.hybrid)
     human = json.loads(HUMAN.read_text()) if HUMAN.is_file() else None

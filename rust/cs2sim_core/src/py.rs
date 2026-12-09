@@ -252,13 +252,16 @@ impl SimCore {
         Ok(())
     }
 
-    /// See `BatchEnv::ego_aim_points`; `out` is float32 `[B, P, 3]`.
-    #[pyo3(signature = (out, first=0))]
-    fn ego_aim_points(&self, py: Python<'_>, mut out: RwF<'_>, first: usize) -> PyResult<()> {
+    /// See `BatchEnv::slot_aim_points` (`slot` 0 = the ego); `out` is float32 `[B, P, 3]`.
+    #[pyo3(signature = (out, first=0, slot=0))]
+    fn ego_aim_points(&self, py: Python<'_>, mut out: RwF<'_>, first: usize, slot: usize) -> PyResult<()> {
         let o = out.as_slice_mut()?;
         want("out", o.len(), self.env.num_envs() * self.env.pmax * 3)?;
         let env = &self.env;
-        py.detach(|| env.ego_aim_points(first, o));
+        if slot >= self.env.pmax {
+            return Err(PyValueError::new_err("slot out of range"));
+        }
+        py.detach(|| env.slot_aim_points(slot, first, o));
         Ok(())
     }
 
@@ -273,13 +276,16 @@ impl SimCore {
     }
 
     /// Walk point and look point from each env's ego toward its nearest living enemy, `[B, 3]` each.
-    #[pyo3(signature = (walk, look, lookahead=3, look_nodes=48))]
-    fn ego_routes(&self, py: Python<'_>, mut walk: RwF<'_>, mut look: RwF<'_>, lookahead: usize, look_nodes: usize) -> PyResult<()> {
+    #[pyo3(signature = (walk, look, lookahead=3, look_nodes=48, slot=0))]
+    fn ego_routes(&self, py: Python<'_>, mut walk: RwF<'_>, mut look: RwF<'_>, lookahead: usize, look_nodes: usize, slot: usize) -> PyResult<()> {
         let (w, l) = (walk.as_slice_mut()?, look.as_slice_mut()?);
         want("walk", w.len(), self.env.num_envs() * 3)?;
         want("look", l.len(), self.env.num_envs() * 3)?;
         let env = &self.env;
-        py.detach(|| env.ego_routes(lookahead, look_nodes, w, l));
+        if slot >= self.env.pmax {
+            return Err(PyValueError::new_err("slot out of range"));
+        }
+        py.detach(|| env.slot_routes(slot, lookahead, look_nodes, w, l));
         Ok(())
     }
 

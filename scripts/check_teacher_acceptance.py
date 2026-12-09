@@ -85,11 +85,11 @@ def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = F
     env = FastSimVecEnv(
         FastSimConfig(num_envs=n, scenarios=scenarios, obs_mode="legal", seed=seed, retakes_as_elimination=True, params=params)
     )
-    if policy is not None and env.obs_dim > policy.trunk[0].in_features:
+    if policy is not None and hasattr(policy, "trunk") and env.obs_dim > policy.trunk[0].in_features:
         return {"skipped": 1.0}
     space, rng = ActionSpace(), np.random.default_rng(seed)
     # A 6-player teacher on a 2- or 4-player env needs absent blocks added.
-    pad = 0 if policy is None else policy.trunk[0].in_features - env.obs_dim
+    pad = 0 if policy is None or not hasattr(policy, "trunk") else policy.trunk[0].in_features - env.obs_dim
     obs, _ = env.reset(seed)
     p = env.max_players
     switch = HybridSwitch(n) if hybrid else None
@@ -232,10 +232,7 @@ def main() -> int:
         raise SystemExit("give exactly one of --ckpt and --scripted")
     policy = None
     if args.ckpt:
-        ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-        policy = _trainer.TeacherPolicy(ckpt["obs_dim"])
-        policy.load_state_dict({k: v for k, v in ckpt["policy"].items() if not k.startswith("critic_net")}, strict=False)
-        policy.eval()
+        policy = _trainer.load_teacher(args.ckpt)
     groups = {
         "duels (1v1)": tuple(s for s in EVAL_V2_SCENARIOS if len(s.spawns) == 2),
         "skirmishes (2v2)": tuple(s for s in EVAL_V2_SCENARIOS if len(s.spawns) == 4),

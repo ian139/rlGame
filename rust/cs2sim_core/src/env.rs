@@ -562,20 +562,21 @@ impl BatchEnv {
         });
     }
 
-    /// Walk point and look point (`Nav::route`) from each env's ego toward its nearest living
-    /// enemy, `[B, 3]` each. With no path both are the enemy's position; with no enemy, the ego's.
-    pub fn ego_routes(&self, lookahead: usize, look_nodes: usize, walk: &mut [f32], look: &mut [f32]) {
+    /// Walk point and look point (`Nav::route`) from the player in `slot` of each env toward
+    /// its nearest living enemy, `[B, 3]` each. With no path both are the enemy's position;
+    /// with no enemy (or an empty or dead slot), the player's own.
+    pub fn slot_routes(&self, slot: usize, lookahead: usize, look_nodes: usize, walk: &mut [f32], look: &mut [f32]) {
         let nav = self.nav();
         self.envs.par_iter().zip(walk.par_chunks_mut(3)).zip(look.par_chunks_mut(3)).for_each(|((e, w), l)| {
-            let ego = &e.players[0];
-            let goal = (1..e.n)
+            let me = &e.players[slot.min(e.players.len() - 1)];
+            let goal = (0..e.n)
                 .map(|j| &e.players[j])
-                .filter(|q| q.alive && q.team != ego.team)
+                .filter(|q| slot < e.n && me.alive && q.alive && q.team != me.team)
                 .map(|q| q.mv.pos)
-                .min_by(|a, b| (*a - ego.mv.pos).len().total_cmp(&(*b - ego.mv.pos).len()));
+                .min_by(|a, b| (*a - me.mv.pos).len().total_cmp(&(*b - me.mv.pos).len()));
             let (wp, lp) = match goal {
-                Some(g) => nav.route(&self.world, ego.mv.pos, g, lookahead, look_nodes).unwrap_or((g, g)),
-                None => (ego.mv.pos, ego.mv.pos),
+                Some(g) => nav.route(&self.world, me.mv.pos, g, lookahead, look_nodes).unwrap_or((g, g)),
+                None => (me.mv.pos, me.mv.pos),
             };
             w.copy_from_slice(&wp.to_array());
             l.copy_from_slice(&lp.to_array());
@@ -1206,20 +1207,20 @@ impl BatchEnv {
             .find(|&pt| !self.world.occluded(eye, pt, BLOCK_VISION))
     }
 
-    /// Where the ego can aim at each other player: body point `first` (0 head, 1 chest,
-    /// 2 knees) when it is in clear sight, else the first one that is (`visible_point`), flat
-    /// `[B, P, 3]`; NaN for a slot that is not a living enemy in sight.
-    pub fn ego_aim_points(&self, first: usize, out: &mut [f32]) {
+    /// Where the player in `slot` can aim at each other player: body point `first` (0 head,
+    /// 1 chest, 2 knees) when it is in clear sight, else the first one that is
+    /// (`visible_point`), flat `[B, P, 3]`; NaN for a slot that is not a living enemy in sight.
+    pub fn slot_aim_points(&self, slot: usize, first: usize, out: &mut [f32]) {
         self.envs.par_iter().zip(out.par_chunks_mut(self.pmax * 3)).for_each(|(e, o)| {
             o.fill(f32::NAN);
-            let ego = &e.players[0];
-            if !ego.alive {
+            if slot >= e.n || !e.players[slot].alive {
                 return;
             }
-            let eye = self.eye(ego);
-            for j in 1..e.n {
+            let me = &e.players[slot];
+            let eye = self.eye(me);
+            for j in 0..e.n {
                 let q = &e.players[j];
-                if q.alive && q.team != ego.team && (self.body_points(q)[1] - eye).len() <= self.sp.spot_max_dist {
+                if j != slot && q.alive && q.team != me.team && (self.body_points(q)[1] - eye).len() <= self.sp.spot_max_dist {
                     let pts = self.body_points(q);
                     let want = pts[first.min(2)];
                     let seen = if self.world.occluded(eye, want, BLOCK_VISION) { self.visible_point(eye, &pts) } else { Some(want) };

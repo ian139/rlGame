@@ -99,6 +99,55 @@ class TeacherPolicy(nn.Module):
         return logp, ent, v
 
 
+class SetTeacherPolicy(nn.Module):
+    """Same interface as `TeacherPolicy` on a set encoder (`HumanPriorPolicy`): the other
+    players are encoded one by one and pooled, so one policy handles 2 to 10 players."""
+
+    critic_net = None
+
+    def __init__(self, hidden: int = 512, embed: int = 192) -> None:
+        super().__init__()
+        from cs2rl.sim.human_prior_policy import HumanPriorPolicy
+
+        self.net = HumanPriorPolicy(hidden=hidden, embed=embed)
+        for head in (self.net.pitch, self.net.yaw, self.net.buttons):
+            nn.init.normal_(head.weight, std=0.01)
+            nn.init.zeros_(head.bias)
+
+    def dists(self, obs: torch.Tensor, cstate: torch.Tensor | None = None):
+        return self.net.dists(obs)
+
+    act = TeacherPolicy.act
+    evaluate = TeacherPolicy.evaluate
+
+
+def make_policy(arch: str, obs_dim: int, critic_dim: int | None = None) -> nn.Module:
+    if arch == "set":
+        return SetTeacherPolicy()
+    return TeacherPolicy(obs_dim, critic_dim=critic_dim)
+
+
+def load_teacher(path: str | Path, device: torch.device | str = "cpu") -> nn.Module:
+    """The actor of a checkpoint written by this trainer, in eval mode (either architecture)."""
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    policy = make_policy(ckpt.get("arch", "mlp"), ckpt["obs_dim"])
+    policy.load_state_dict({k: v for k, v in ckpt["policy"].items() if not k.startswith("critic_net")}, strict=False)
+    return policy.to(device).eval()
+
+
+def greedy_actor(policy: nn.Module, device: torch.device):
+    """`obs [N, D] -> (pitch deg, yaw deg, buttons [N, 12])` for `OpponentPoolEnv` league members."""
+    space = ActionSpace()
+
+    @torch.no_grad()
+    def act(obs: np.ndarray):
+        pitch, yaw, btn, _, _ = policy.act(torch.from_numpy(np.ascontiguousarray(obs)).to(device), greedy=True)
+        a = to_env_action(pitch, yaw, btn)
+        return space.dequantize_pitch(a["pitch_bin"]), space.dequantize_yaw(a["yaw_bin"]), a["buttons"]
+
+    return act
+
+
 def to_env_action(pitch: torch.Tensor, yaw: torch.Tensor, btn: torch.Tensor) -> dict[str, np.ndarray]:
     buttons = np.zeros((len(pitch), 12), dtype=np.float32)
     buttons[:, TRAINABLE_BUTTONS] = btn.cpu().numpy()
@@ -163,11 +212,16 @@ def evaluate(
     for k in saved:
         env.core.set_param("sim", k, 0.0)
     env.set_scenarios(eval_names)
+    shares = getattr(env, "shares", None)
+    if shares is not None:  # with an opponent pool the fixed evaluation is against scripted v2 only
+        env.set_shares({"scripted_v2": 1.0})
     try:
         return _evaluate(env, policy, device, steps, seed, greedy)
     finally:
         for k, v in saved.items():
             env.core.set_param("sim", k, v)
+        if shares is not None:
+            env.set_shares(shares)
 
 
 def _evaluate(env: FastSimVecEnv, policy: TeacherPolicy, device: torch.device, steps: int, seed: int, greedy: bool) -> dict[str, float]:
@@ -189,7 +243,12 @@ def main() -> None:
     ap.add_argument("--minutes", type=float, default=15.0)
     ap.add_argument("--num-envs", type=int, default=4096)
     ap.add_argument("--rollout", type=int, default=64)
-    ap.add_argument("--kind", choices=["duel", "all", "full", "evalv2"], default="duel", help="full = 30-60 s sim rounds; evalv2 = the live eval set v2 (retakes as elimination) plus the other short scenarios")
+    ap.add_argument("--kind", choices=["duel", "all", "full", "evalv2", "fullevalv2"], default="duel", help="full = 30-60 s sim rounds; evalv2 = the live eval set v2 (retakes as elimination) plus the other short scenarios; fullevalv2 = full rounds plus eval set v2")
+    ap.add_argument("--arch", choices=["mlp", "set"], default="mlp", help="set = set encoder over the other players (2-10 players with one policy)")
+    ap.add_argument("--opponents", default="", help="enemy mix by episode, e.g. scripted_v2:0.4,scripted_v1:0.2,league:0.3,fitted:0.1 (empty = the fitted bot only)")
+    ap.add_argument("--teammates", choices=["fitted", "scripted_v2", "scripted_v1"], default="scripted_v2", help="with --opponents: who drives the ego's teammates")
+    ap.add_argument("--league-every", type=int, default=50, help="PPO updates between league snapshots of the learner")
+    ap.add_argument("--league-size", type=int, default=6, help="most recent snapshots kept as opponents")
     ap.add_argument("--obs-mode", choices=["privileged", "legal"], default="privileged")
     ap.add_argument("--asym-critic", action="store_true", help="critic sees privileged state, actor the observation")
     ap.add_argument("--live-compat", action="store_true", help="blank features a live snapshot cannot supply")
@@ -232,6 +291,10 @@ def main() -> None:
             if not np.isfinite(args.max_env_steps):
                 raise SystemExit("--curriculum needs --max-env-steps to schedule its phases")
             scenarios = (*FULL_ROUND_SCENARIOS, *default_sim_scenarios())
+    elif args.kind == "fullevalv2":
+        from cs2rl.sim.scenarios import EVAL_V2_SCENARIOS, FULL_ROUND_SCENARIOS
+
+        scenarios = (*FULL_ROUND_SCENARIOS, *EVAL_V2_SCENARIOS)
     elif args.kind == "evalv2":
         from cs2rl.sim.scenarios import EVAL_V2_SCENARIOS
 
@@ -240,7 +303,9 @@ def main() -> None:
     else:
         scenarios = tuple(s for s in default_sim_scenarios() if args.kind == "all" or s.kind == "duel")
     names = tuple(s.name for s in scenarios)
-    if args.kind == "full":
+    if args.kind == "fullevalv2":
+        eval_names = names
+    elif args.kind == "full":
         eval_names = tuple(n for n in names if n.startswith("sim_"))
     elif args.kind == "evalv2":
         eval_names = tuple(s.name for s in EVAL_V2_SCENARIOS)
@@ -255,17 +320,25 @@ def main() -> None:
     if args.nav_shaping_coef:
         params[("sim", "nav_shaping_coef")] = args.nav_shaping_coef
         params[("sim", "nav_shaping_gamma")] = args.gamma
-    env = FastSimVecEnv(
-        FastSimConfig(
-            num_envs=args.num_envs, scenarios=scenarios, seed=args.seed, obs_mode=args.obs_mode, params=params,
-            retakes_as_elimination=args.kind == "evalv2",
-        )
+    env_cfg = FastSimConfig(
+        num_envs=args.num_envs, scenarios=scenarios, seed=args.seed, obs_mode=args.obs_mode, params=params,
+        retakes_as_elimination=args.kind in ("evalv2", "fullevalv2"),
     )
+    if args.opponents:
+        from cs2rl.sim.opponents import OpponentPoolEnv
+
+        shares = {k: float(v) for k, v in (item.split(":") for item in args.opponents.split(","))}
+        env = OpponentPoolEnv(env_cfg, shares, teammates=args.teammates, seed=args.seed)
+    else:
+        env = FastSimVecEnv(env_cfg)
     env.reset(args.seed)
     critic_dim = critic_state(env).shape[1] if args.asym_critic else None
-    policy = TeacherPolicy(env.obs_dim, critic_dim=critic_dim).to(device)
+    if args.arch == "set" and critic_dim is not None:
+        raise SystemExit("--arch set has no asymmetric critic")
+    policy = make_policy(args.arch, env.obs_dim, critic_dim).to(device)
+    league: list = []
     if args.eval_only:
-        policy.load_state_dict(torch.load(args.eval_only, map_location=device, weights_only=False)["policy"])
+        policy = load_teacher(args.eval_only, device)
         result = {
             "sampled": evaluate(env, policy, device, 1500, 10_000, eval_names),
             "greedy": evaluate(env, policy, device, 1500, 10_000, eval_names, greedy=True),
@@ -277,7 +350,7 @@ def main() -> None:
     b, t = args.num_envs, args.rollout
     (out / "config.json").write_text(json.dumps({**vars(args), "scenarios": names, "obs_dim": env.obs_dim, "mesh": env.mesh_source}, indent=1))
 
-    eval_steps = 1500 if args.kind == "full" else 400
+    eval_steps = 1500 if args.kind in ("full", "fullevalv2") else 400
     # Stored in every checkpoint so a labelling install can prove it builds the same observation.
     fingerprint = compute_fingerprint(env.max_players, args.obs_mode, args.live_compat)
     baseline = evaluate(env, policy, device, eval_steps, 10_000, eval_names)
@@ -329,7 +402,7 @@ def main() -> None:
             ref_policy = copy.deepcopy(policy).eval()
             for prm in ref_policy.parameters():
                 prm.requires_grad_(False)
-            torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update, "obs_fingerprint": fingerprint}, out / "warmstart.pt")
+            torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update, "obs_fingerprint": fingerprint, "arch": args.arch}, out / "warmstart.pt")
             ws_eval = {
                 "sampled": evaluate(env, policy, device, eval_steps, 10_000, eval_names),
                 "greedy": evaluate(env, policy, device, eval_steps, 10_000, eval_names, greedy=True),
@@ -456,19 +529,29 @@ def main() -> None:
                 nn.utils.clip_grad_norm_(policy.parameters(), 0.5)
                 opt.step()
                 kls.append(float((f_logp[mb] - logp).mean()))
+        if args.opponents and not warm and (update - args.warmstart_updates) % args.league_every == 0:
+            import copy
+
+            snap = copy.deepcopy(policy).eval()
+            for prm in snap.parameters():
+                prm.requires_grad_(False)
+            league.append(greedy_actor(snap, device))
+            league = league[-args.league_size :]
+            env.set_league(league)
+            print(f"league: snapshot at update {update}, {len(league)} members", flush=True)
         row = {
             "update": update, "env_steps": env_steps, "minutes": (time.time() - start) / 60,
             "steps_per_sec": env_steps / (time.time() - start), "kl": float(np.mean(kls)),
             "value_loss": float(vloss), "train_scenarios": len(phase), "phase": "imitate" if warm else "ppo",
-            "teacher_share": beta, **stats.summary(),
+            "teacher_share": beta, "league": len(league), **stats.summary(),
         }  # fmt: skip
         log.write(json.dumps(row) + "\n")
         log.flush()
         if update % 5 == 1:
             print({k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()}, flush=True)
-            torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update, "obs_fingerprint": fingerprint}, out / "latest.pt")
+            torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update, "obs_fingerprint": fingerprint, "arch": args.arch}, out / "latest.pt")
 
-    torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update, "obs_fingerprint": fingerprint}, out / "latest.pt")
+    torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update, "obs_fingerprint": fingerprint, "arch": args.arch}, out / "latest.pt")
     final = evaluate(env, policy, device, eval_steps, 10_000, eval_names)
     final_greedy = evaluate(env, policy, device, eval_steps, 10_000, eval_names, greedy=True)
     print(f"trained policy ({update} updates, {env_steps:,} env steps): sampled {final} greedy {final_greedy}", flush=True)

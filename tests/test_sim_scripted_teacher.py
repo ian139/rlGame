@@ -170,3 +170,43 @@ def test_scripted_opponent_walks_to_an_idle_ego_and_kills_it() -> None:
     assert (np.linalg.norm(env.players[:, 1, PF["pos"] : PF["pos"] + 2] - start, axis=1) > 100.0).all()
     assert (env.players[:, 0, PF["alive"]] == 0).mean() >= 0.9
     assert (env.players[:, 1, PF["alive"]] > 0).all()
+
+
+def test_opponent_pool_drives_enemies_and_teammates_by_kind() -> None:
+    """Each env's enemy team is driven by its drawn kind; a league member sees each enemy's own observation."""
+    from cs2rl.sim.opponents import KINDS, OpponentPoolEnv
+
+    n = 24
+    cfg = FastSimConfig(num_envs=n, scenario_names=("dust2_a_long_skirmish_2v2_t",), obs_mode="legal", seed=4, auto_reset=False)
+    env = OpponentPoolEnv(cfg, {"fitted": 1, "scripted_v2": 1, "scripted_v1": 1, "league": 1}, seed=4)
+    calls = []
+
+    def member(obs: np.ndarray):  # stands still and holds fire
+        calls.append(obs.shape)
+        assert ((obs[:, 0] == 1.0) | (obs.sum(axis=1) == 0)).all()  # a living player's own observation, or a dead one's zeros
+        return np.zeros(len(obs), np.float32), np.zeros(len(obs), np.float32), np.zeros((len(obs), 12), np.float32)
+
+    env.set_league([member])
+    env.reset(4)
+    assert set(env.kind.tolist()) == set(range(len(KINDS))), "24 envs should draw all four kinds"
+    kind = env.kind.copy()
+    team = env.players[:, :, PF["team"]]
+    enemy = team != team[:, :1]
+    start = env.players[:, :, PF["pos"] : PF["pos"] + 2].copy()
+    idle = {"delta_pitch": np.zeros(n, np.float32), "delta_yaw": np.zeros(n, np.float32), "buttons": np.zeros((n, 12), np.float32)}
+    fired = np.zeros((n, env.max_players), dtype=bool)
+    for _ in range(30):
+        env.step(idle)
+        # Slot 0 is the ego; the fitted bot's slots are the only others left uncontrolled.
+        want = np.ones_like(enemy)
+        want[enemy & (kind[:, None] == KINDS.index("fitted"))] = False
+        np.testing.assert_array_equal(env.controlled.astype(bool), want)
+        fired |= env.players[:, :, PF["shots_fired"]] > 0
+    moved = np.linalg.norm(env.players[:, :, PF["pos"] : PF["pos"] + 2] - start, axis=2)
+    league = enemy & (kind[:, None] == KINDS.index("league"))
+    assert calls and all(shape[1] == env.obs_dim for shape in calls)
+    assert (moved[league] < 1.0).all() and not fired[league].any(), "league enemies do what the member says: nothing"
+    scripted = enemy & np.isin(kind, [KINDS.index("scripted_v2"), KINDS.index("scripted_v1")])[:, None]
+    # A scripted player walks until it has an enemy in view, then stands and shoots.
+    assert ((moved[scripted] > 50.0) | fired[scripted]).mean() > 0.9, "scripted enemies walk or shoot"
+    assert ((moved[:, 1] > 50.0) | fired[:, 1]).mean() > 0.9, "the scripted teammate walks or shoots"
