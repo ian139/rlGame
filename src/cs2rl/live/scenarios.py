@@ -322,13 +322,68 @@ DUST2_LONG_SCENARIOS: tuple[CombatScenario, ...] = (
     ),
 )
 
+# Eval Set v2 replacements for the four dead/one-sided v1 scenarios (verified walkable on Dust2 mesh).
+# Old v1 numbers and v2 numbers must never be compared directly.
+DUST2_EVAL_V2_REPLACEMENTS: tuple[CombatScenario, ...] = (
+    CombatScenario(
+        name="dust2_a_long_duel_ct_v2",
+        kind="duel",
+        map_name="de_dust2",
+        ego_team="CT",
+        max_steps=288,
+        spawns=(
+            SpawnPoint("CT", (1393.0, 1515.0, 2.0), yaw=-106.0, weapon="weapon_m4a1"),
+            SpawnPoint("T", (1220.0, 920.0, 2.0), yaw=74.0, weapon="weapon_ak47"),
+        ),
+    ),
+    CombatScenario(
+        name="dust2_b_tunnels_duel_ct_v2",
+        kind="duel",
+        map_name="de_dust2",
+        ego_team="CT",
+        max_steps=288,
+        spawns=(
+            SpawnPoint("CT", (-1634.0, 2400.0, 12.0), yaw=-110.0, weapon="weapon_m4a1"),
+            SpawnPoint("T", (-1820.0, 1880.0, 6.0), yaw=70.0, weapon="weapon_ak47"),
+        ),
+    ),
+    CombatScenario(
+        name="dust2_mid_xbox_duel_ct_v2",
+        kind="duel",
+        map_name="de_dust2",
+        ego_team="CT",
+        max_steps=288,
+        spawns=(
+            SpawnPoint("CT", (-430.0, 1980.0, -118.0), yaw=-84.0, weapon="weapon_m4a1"),
+            SpawnPoint("T", (-360.0, 1320.0, -116.0), yaw=96.0, weapon="weapon_ak47"),
+        ),
+    ),
+    CombatScenario(
+        name="dust2_b_retake_3v3_ct_v2",
+        kind="retake",
+        map_name="de_dust2",
+        ego_team="CT",
+        max_steps=384,
+        spawns=(
+            SpawnPoint("CT", (-1260.0, 2280.0, 14.0), yaw=150.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (-950.0, 2380.0, -38.0), yaw=165.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (-1896.0, 1375.0, 44.0), yaw=75.0, weapon="weapon_m4a1"),
+            SpawnPoint("T", (-1634.0, 2600.0, 12.0), yaw=-30.0, weapon="weapon_ak47", has_bomb=True),
+            SpawnPoint("T", (-1958.0, 2913.0, 40.0), yaw=-35.0, weapon="weapon_ak47"),
+            SpawnPoint("T", (-1720.0, 1980.0, 6.0), yaw=40.0, weapon="weapon_ak47"),
+        ),
+    ),
+)
+
 DUST2_TRAIN_SCENARIOS: tuple[CombatScenario, ...] = (
     DUST2_COMBAT_SCENARIOS + DUST2_DENSE_DUELS + DUST2_LONG_SCENARIOS
 )
 
-SCENARIO_BY_NAME: dict[str, CombatScenario] = {s.name: s for s in DUST2_TRAIN_SCENARIOS}
+SCENARIO_BY_NAME: dict[str, CombatScenario] = {
+    s.name: s for s in (*DUST2_TRAIN_SCENARIOS, *DUST2_EVAL_V2_REPLACEMENTS)
+}
 
-# Fixed-seed fast evaluation slice covering duels, skirmishes, and retakes on both CT and T.
+# Fixed-seed fast evaluation slice (v1) covering duels, skirmishes, and retakes on both CT and T.
 FAST_EVAL_SCENARIO_NAMES: tuple[str, ...] = (
     "dust2_a_long_duel_ct",
     "dust2_a_short_duel_ct",
@@ -336,6 +391,18 @@ FAST_EVAL_SCENARIO_NAMES: tuple[str, ...] = (
     "dust2_b_tunnels_duel_ct",
     "dust2_a_retake_3v3_ct",
     "dust2_b_retake_3v3_ct",
+    "dust2_a_long_skirmish_2v2_t",
+    "dust2_mid_cat_skirmish_2v2_t",
+)
+
+# Eval Set v2: keeps the 4 balanced v1 scenarios and replaces the 4 dead/one-sided scenarios.
+EVAL_SET_V2_SCENARIO_NAMES: tuple[str, ...] = (
+    "dust2_a_long_duel_ct_v2",
+    "dust2_a_short_duel_ct",
+    "dust2_mid_xbox_duel_ct_v2",
+    "dust2_b_tunnels_duel_ct_v2",
+    "dust2_a_retake_3v3_ct",
+    "dust2_b_retake_3v3_ct_v2",
     "dust2_a_long_skirmish_2v2_t",
     "dust2_mid_cat_skirmish_2v2_t",
 )

@@ -308,10 +308,187 @@ def _respawn_bots(vec_env: Any, diff: int) -> None:
     time.sleep(3.0)
 
 
+class TeacherEvalRunner:
+    """Beta=1 scripted DAgger teacher runner with the same `evaluate_fast_slice` API as PPO."""
+
+    def __init__(self, vec_env: Any, *, allow_occluded_oracle: bool = False) -> None:
+        from cs2rl.data.action_space import ActionSpace
+
+        from cs2rl.live.dagger import LiveDAggerConfig
+
+        self.vec_env = vec_env
+        self.num_envs = len(vec_env.envs)
+        self.action_space = ActionSpace()
+        self.cfg = LiveDAggerConfig(
+            teacher_allow_occluded_oracle=bool(allow_occluded_oracle),
+        )
+
+    def evaluate_fast_slice(
+        self,
+        scenarios: Sequence[Any],
+        *,
+        repeats: int = 4,
+        host_timescale: float = 0.9,
+        bot_difficulty: int | None = None,
+        seed: int = 12345,
+    ) -> dict[str, Any]:
+        from cs2rl.live.dagger import compute_privileged_teacher_action
+        from cs2rl.live.live_env import episode_win_score
+
+        rng = np.random.default_rng(int(seed))
+        queue = [sc for _ in range(int(repeats)) for sc in scenarios]
+        rng.shuffle(queue)
+        q_idx = 0
+
+        pending_resets: dict[int, tuple[Any, Any]] = {}
+        active_sc: dict[int, Any] = {}
+        info_map: dict[int, dict[str, Any]] = {}
+        step_counts: dict[int, int] = {}
+        burst_counters: dict[int, int] = {}
+
+        for w in range(self.num_envs):
+            if q_idx >= len(queue):
+                break
+            sc = queue[q_idx]
+            q_idx += 1
+            opts: dict[str, Any] = {"scenario": sc, "host_timescale": float(host_timescale)}
+            if bot_difficulty is not None:
+                opts["bot_difficulty"] = int(bot_difficulty)
+            pending_resets[w] = (
+                sc,
+                self.vec_env._reset_pool.submit(self.vec_env.envs[w].reset, options=opts),
+            )
+
+        episodes: list[dict[str, Any]] = []
+        dropped_episodes = 0
+        total_steps = 0
+        vis_steps = 0
+        novis_steps = 0
+        fire_vis = 0
+        fire_novis = 0
+        t0 = time.perf_counter()
+
+        while active_sc or pending_resets:
+            wait_for_any = not active_sc
+            for w in list(pending_resets.keys()):
+                sc_w, fut = pending_resets[w]
+                if not wait_for_any and not fut.done():
+                    continue
+                pending_resets.pop(w)
+                _, info_w = fut.result()
+                active_sc[w] = sc_w
+                info_map[w] = info_w
+                step_counts[w] = 0
+                burst_counters[w] = 0
+
+            if not active_sc:
+                continue
+
+            active_workers = sorted(active_sc.keys())
+            actions: list[dict[str, Any]] = []
+            for w in active_workers:
+                inf = info_map[w]
+                snap = inf.get("snapshot")
+                vis = inf.get("live_vis_targets")
+                act = compute_privileged_teacher_action(
+                    snap,
+                    vis,
+                    self.action_space,
+                    self.cfg,
+                    ego_slot=inf.get("ego_slot"),
+                    step_idx=step_counts[w],
+                    burst_counter=burst_counters[w],
+                )
+                burst_counters[w] = int(act.get("next_burst_counter", 0))
+                fired = bool(act["buttons"][0] >= 0.5)
+                if vis is not None and bool(vis.enemy_los):
+                    vis_steps += 1
+                    if fired:
+                        fire_vis += 1
+                else:
+                    novis_steps += 1
+                    if fired:
+                        fire_novis += 1
+                actions.append(act)
+
+            # Apply actions, wait for step pacing, and observe
+            t_step0 = time.perf_counter()
+            for w, act in zip(active_workers, actions, strict=True):
+                self.vec_env.envs[w].apply_action_only(act)
+            step_dt = float(self.vec_env.envs[active_workers[0]]._step_dt)
+            rem = step_dt - (time.perf_counter() - t_step0)
+            if rem > 0.0:
+                time.sleep(rem)
+
+            futs = [
+                (w, self.vec_env._step_pool.submit(self.vec_env.envs[w].observe_after_action, t_step0))
+                for w in active_workers
+            ]
+            for w, fut in futs:
+                _obs, _rew, term, trunc, info = fut.result()
+                total_steps += 1
+                step_counts[w] += 1
+                if term or trunc:
+                    sc_done = active_sc.pop(w)
+                    info_map.pop(w, None)
+                    step_counts.pop(w, None)
+                    burst_counters.pop(w, None)
+                    if bool(info.get("client_dropped", False)):
+                        dropped_episodes += 1
+                    else:
+                        episodes.append(
+                            {
+                                "scenario": sc_done.name,
+                                "kind": sc_done.kind,
+                                "ego_team": sc_done.ego_team,
+                                "steps": int(info.get("episode_step", 0)),
+                                "reward": float(info.get("episode_reward", 0.0)),
+                                "damage": float(info.get("episode_damage", 0.0)),
+                                "damage_taken": float(info.get("episode_damage_taken", 0.0)),
+                                "kills": int(info.get("episode_kills", 0)),
+                                "team_damage": float(info.get("episode_team_damage", 0.0)),
+                                "teamkills": int(info.get("episode_teamkills", 0)),
+                                "deaths": int(info.get("episode_deaths", 0)),
+                                "won": info.get("ego_won_round"),
+                                "win_score": episode_win_score(
+                                    info.get("ego_won_round"), int(info.get("episode_deaths", 0))
+                                ),
+                            }
+                        )
+                    if q_idx < len(queue):
+                        next_sc = queue[q_idx]
+                        q_idx += 1
+                        opts = {"scenario": next_sc, "host_timescale": float(host_timescale)}
+                        if bot_difficulty is not None:
+                            opts["bot_difficulty"] = int(bot_difficulty)
+                        pending_resets[w] = (
+                            next_sc,
+                            self.vec_env._reset_pool.submit(
+                                self.vec_env.envs[w].reset, options=opts
+                            ),
+                        )
+                else:
+                    info_map[w] = info
+
+        elapsed = max(1e-6, time.perf_counter() - t0)
+        return {
+            "host_timescale": float(host_timescale),
+            "num_episodes": len(episodes),
+            "dropped_episodes": dropped_episodes,
+            "total_steps": total_steps,
+            "elapsed_sec": elapsed,
+            "fire_p_vis": (fire_vis / vis_steps) if vis_steps else float("nan"),
+            "fire_p_novis": (fire_novis / novis_steps) if novis_steps else float("nan"),
+            "hm_loc_err_patches": float("nan"),
+            "fire_p_teammate_only": float("nan"),
+            "episodes": episodes,
+        }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Interleaved A/B live CS2 policy evaluation")
-    ap.add_argument("--ckpt-a", required=True, help="Checkpoint A path (candidate)")
-    ap.add_argument("--ckpt-b", required=True, help="Checkpoint B path (baseline)")
+    ap.add_argument("--ckpt-a", required=True, help="Checkpoint A path, or 'teacher' / 'teacher:occluded'")
+    ap.add_argument("--ckpt-b", required=True, help="Checkpoint B path, or 'teacher' / 'teacher:occluded'")
     ap.add_argument("--label-a", default="A")
     ap.add_argument("--label-b", default="B")
     ap.add_argument("--num-workers", type=int, default=10)
@@ -322,7 +499,13 @@ def main() -> None:
     ap.add_argument("--block-repeats", type=int, default=4, help="Repeats per interleaved block")
     ap.add_argument("--host-timescale", type=float, default=0.9)
     ap.add_argument("--seed", type=int, default=12345)
-    ap.add_argument("--long", action="store_true", help="Evaluate LONG_EVAL_SCENARIO_NAMES")
+    ap.add_argument(
+        "--eval-set",
+        choices=["v1", "v2", "long"],
+        default="v1",
+        help="Versioned eval scenario set (v1=FAST_EVAL, v2=EVAL_SET_V2, long=LONG_EVAL)",
+    )
+    ap.add_argument("--long", action="store_true", help="Alias for --eval-set long")
     ap.add_argument("--scenarios", nargs="*", default=None)
     ap.add_argument("--output-json", required=True)
     args = ap.parse_args()
@@ -332,6 +515,7 @@ def main() -> None:
     from cs2rl.live.live_env import LiveCS2EnvConfig
     from cs2rl.live.ppo import OnlinePPOConfig, OnlinePPOTrainer
     from cs2rl.live.scenarios import (
+        EVAL_SET_V2_SCENARIO_NAMES,
         FAST_EVAL_SCENARIO_NAMES,
         LONG_EVAL_SCENARIO_NAMES,
         resolve_scenarios,
@@ -339,15 +523,21 @@ def main() -> None:
     from cs2rl.live.vec_live_env import VectorizedLiveCS2Env, default_worker_specs
     from cs2rl.live.x11_bridge import X11BridgeConfig
 
-    sc_names = (
-        list(args.scenarios)
-        if args.scenarios
-        else (list(LONG_EVAL_SCENARIO_NAMES) if args.long else list(FAST_EVAL_SCENARIO_NAMES))
-    )
+    eval_set = "long" if args.long else str(args.eval_set)
+    if args.scenarios:
+        sc_names = list(args.scenarios)
+        eval_set = "custom"
+    elif eval_set == "v2":
+        sc_names = list(EVAL_SET_V2_SCENARIO_NAMES)
+    elif eval_set == "long":
+        sc_names = list(LONG_EVAL_SCENARIO_NAMES)
+    else:
+        sc_names = list(FAST_EVAL_SCENARIO_NAMES)
     scenarios = resolve_scenarios(sc_names)
     schedule = build_interleaved_schedule(args.repeats, args.block_repeats, args.seed)
     logger.info(
-        "A/B eval: %s (%s) vs %s (%s) | %d scenarios x %d repeats (%d eps/ckpt/diff) in %d interleaved blocks | diffs=%s",
+        "A/B eval [%s]: %s (%s) vs %s (%s) | %d scenarios x %d repeats (%d eps/ckpt/diff) in %d interleaved blocks | diffs=%s",
+        eval_set,
         args.label_a,
         args.ckpt_a,
         args.label_b,
@@ -368,7 +558,7 @@ def main() -> None:
         step_hz=16.0,
         host_timescale=float(args.host_timescale),
         freezetime=0,
-        round_time_min=1.25 if args.long else 0.45,
+        round_time_min=1.25 if eval_set == "long" else 0.45,
         round_restart_delay=0.35,
         terminate_on_ego_death=True,
         use_combat_scenarios=True,
@@ -383,7 +573,11 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    def _make_trainer(ckpt: str) -> OnlinePPOTrainer:
+    def _make_trainer(ckpt: str) -> Any:
+        if ckpt == "teacher":
+            return TeacherEvalRunner(vec_env, allow_occluded_oracle=False)
+        if ckpt == "teacher:occluded":
+            return TeacherEvalRunner(vec_env, allow_occluded_oracle=True)
         ppo_cfg = OnlinePPOConfig(
             policy_checkpoint=ckpt,
             output_dir="runs/eval_ab_tmp",
@@ -399,6 +593,7 @@ def main() -> None:
     trainers = {"A": _make_trainer(args.ckpt_a), "B": _make_trainer(args.ckpt_b)}
 
     report: dict[str, Any] = {
+        "eval_set": eval_set,
         "label_a": args.label_a,
         "label_b": args.label_b,
         "ckpt_a": args.ckpt_a,
