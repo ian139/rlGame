@@ -400,7 +400,7 @@ class TeacherEvalRunner:
                     burst_counter=burst_counters[w],
                 )
                 burst_counters[w] = int(act.get("next_burst_counter", 0))
-                fired = bool(act["buttons"][0] >= 0.5)
+                fired = bool(act["buttons"][7] >= 0.5)
                 if vis is not None and bool(vis.enemy_los):
                     vis_steps += 1
                     if fired:

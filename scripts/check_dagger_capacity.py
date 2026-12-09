@@ -182,18 +182,18 @@ def _eval_chunks(
             )
             yaw_dir_tot += int(np.sum(nonzero))
 
-        # Fire button is index 4 in BUTTON_NAMES ("forward","back","left","right","fire",...)
-        pf = pred_b_prob[:, 4] >= 0.35
-        tf = tgt_b[:, 4] > 0.5
+        # Fire button is index 7 in BUTTON_NAMES ("forward","back","left","right","jump","duck","walk","fire",...)
+        pf = pred_b_prob[:, 7] >= 0.35
+        tf = tgt_b[:, 7] > 0.5
         fire_tp += int(np.sum(pf & tf))
         fire_fp += int(np.sum(pf & ~tf))
         fire_fn += int(np.sum(~pf & tf))
         fire_tn += int(np.sum(~pf & ~tf))
         if np.any(vis):
-            fire_vis_pred_sum += float(np.sum(pred_b_prob[vis, 4]))
+            fire_vis_pred_sum += float(np.sum(pred_b_prob[vis, 7]))
             fire_vis_n += int(np.sum(vis))
         if np.any(~vis):
-            fire_novis_pred_sum += float(np.sum(pred_b_prob[~vis, 4]))
+            fire_novis_pred_sum += float(np.sum(pred_b_prob[~vis, 7]))
             fire_novis_n += int(np.sum(~vis))
 
         # Move WASD buttons are indices 0..3
