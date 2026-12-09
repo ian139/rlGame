@@ -3817,3 +3817,81 @@ def test_long_scenarios_registered_and_no_dagger_truncation() -> None:
     assert buf.size == 900
     chunks = buf.build_context_chunks(chunk_len=16, context_len=16)
     assert sum(int(end) - int(tstart) for _ctx_start, tstart, end in chunks) == 900
+
+
+def test_project_visible_enemies_geometric_los_fallback() -> None:
+    """Unspotted Dust2 enemies with clear 9-pt sim-LOS are visible; occluded ones are not."""
+    from cs2rl.live.protocol import _get_dust2_sim_los_checker
+
+    if _get_dust2_sim_los_checker() is None:
+        pytest.skip("Dust2 collision mesh or cs2rl_sim_core unavailable")
+
+    # Open A Long duel: clear LOS, spotted_by_slots intentionally empty (simulating game lag).
+    ego_long = LivePlayerState(
+        slot=0,
+        team_num=3,
+        player_alive=True,
+        pos_x=1420.0,
+        pos_y=1280.0,
+        pos_z=-4.0,
+        yaw=-113.0,
+        pitch=0.0,
+    )
+    enemy_long = LivePlayerState(
+        slot=1,
+        team_num=2,
+        player_alive=True,
+        pos_x=1120.0,
+        pos_y=560.0,
+        pos_z=14.0,
+        yaw=68.0,
+        pitch=0.0,
+        spotted_by_slots=[],
+    )
+    snap_open = LiveServerSnapshot(
+        tick=1,
+        map_name="de_dust2",
+        players=[ego_long, enemy_long],
+    )
+    vis_open = project_visible_enemies(snap_open, ego_player=ego_long, require_spotted=True)
+    assert vis_open.enemy_los is True
+    assert vis_open.visible_enemy_count == 1
+    assert float(vis_open.heatmap.sum()) > 0.0
+
+    # With use_sim_los=False, strict spotted_by_slots returns no visible enemy.
+    vis_strict = project_visible_enemies(
+        snap_open, ego_player=ego_long, require_spotted=True, use_sim_los=False
+    )
+    assert vis_strict.enemy_los is False
+
+    # Occluded enemy behind solid walls (CT Mid -> Upper B Tunnels): must remain invisible.
+    ego_mid = LivePlayerState(
+        slot=0,
+        team_num=3,
+        player_alive=True,
+        pos_x=-430.0,
+        pos_y=1980.0,
+        pos_z=-118.0,
+        yaw=-157.0,
+        pitch=0.0,
+    )
+    enemy_tunnels = LivePlayerState(
+        slot=1,
+        team_num=2,
+        player_alive=True,
+        pos_x=-1896.0,
+        pos_y=1375.0,
+        pos_z=44.0,
+        yaw=78.0,
+        pitch=0.0,
+        spotted_by_slots=[],
+    )
+    snap_occ = LiveServerSnapshot(
+        tick=2,
+        map_name="de_dust2",
+        players=[ego_mid, enemy_tunnels],
+    )
+    vis_occ = project_visible_enemies(snap_occ, ego_player=ego_mid, require_spotted=True)
+    assert vis_occ.enemy_los is False
+    assert vis_occ.visible_enemy_count == 0
+

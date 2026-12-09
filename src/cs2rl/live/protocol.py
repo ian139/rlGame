@@ -9,6 +9,7 @@ import threading
 import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -398,12 +399,101 @@ def _resolve_fov_43_and_intrinsics(
     return fov_43, fx, fy
 
 
+_SIM_LOS_EDGE_OFFSETS: tuple[tuple[int, float], ...] = (
+    (1, 12.0),
+    (1, -12.0),
+    (0, 8.0),
+    (0, -8.0),
+    (2, 12.0),
+    (2, -12.0),
+)
+
+
+class _Dust2SimLOSChecker:
+    """Thread-safe 9-point geometric LOS checker on the Dust2 collision mesh (fast-sim 5e1095d)."""
+
+    def __init__(self) -> None:
+        import cs2rl_sim_core as core
+
+        from cs2rl.sim.assets import load_collision_mesh
+
+        mesh = load_collision_mesh()
+        scen_meta = np.array([[3, 100, 2]], dtype=np.int32)
+        spawns = np.zeros((1, 2, 8), dtype=np.float32)
+        spawns[0, 0] = [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7.0, 100.0]
+        spawns[0, 1] = [2.0, 100.0, 0.0, 0.0, 180.0, 0.0, 7.0, 100.0]
+        self._core = core.SimCore(
+            np.ascontiguousarray(mesh.triangles, dtype=np.float32),
+            np.ascontiguousarray(mesh.flags, dtype=np.uint8),
+            scen_meta,
+            spawns,
+            1,
+            2,
+            0,
+        )
+        self._mask = int(core.BLOCK_VISION)
+
+    def has_los(self, ego: LivePlayerState, target: LivePlayerState) -> bool:
+        ego_dk = max(0.0, min(1.0, float(ego.duck_amount)))
+        eye_x = float(ego.pos_x)
+        eye_y = float(ego.pos_y)
+        eye_z = float(ego.pos_z) + _CS2_EYE_STAND - _CS2_EYE_DUCK_DELTA * ego_dk
+
+        dk = max(0.0, min(1.0, float(target.duck_amount)))
+        tx = float(target.pos_x)
+        ty = float(target.pos_y)
+        tz = float(target.pos_z)
+        pts = (
+            (tx, ty, tz + 62.0 - 18.0 * dk),  # head
+            (tx, ty, tz + 44.0 - 12.0 * dk),  # chest
+            (tx, ty, tz + 20.0 - 4.0 * dk),   # knee
+        )
+        dx = tx - eye_x
+        dy = ty - eye_y
+        horiz = math.hypot(dx, dy)
+        sx, sy = (-dy / horiz, dx / horiz) if horiz > 1.0 else (0.0, 1.0)
+
+        a = np.empty((9, 3), dtype=np.float32)
+        b = np.empty((9, 3), dtype=np.float32)
+        out = np.empty(9, dtype=np.uint8)
+        a[:, 0] = eye_x
+        a[:, 1] = eye_y
+        a[:, 2] = eye_z
+        b[0] = pts[0]
+        b[1] = pts[1]
+        b[2] = pts[2]
+        for j, (k, off) in enumerate(_SIM_LOS_EDGE_OFFSETS, start=3):
+            px, py, pz = pts[k]
+            b[j] = (px + sx * off, py + sy * off, pz)
+        self._core.occluded(a, b, self._mask, out)
+        return bool(np.any(out == 0))
+
+
+@lru_cache(maxsize=1)
+def _get_dust2_sim_los_checker() -> _Dust2SimLOSChecker | None:
+    try:
+        return _Dust2SimLOSChecker()
+    except Exception:
+        return None
+
+
+def has_geometric_los(map_name: str, ego: LivePlayerState, target: LivePlayerState) -> bool:
+    """Return True if `target` has clear 9-point collision-mesh LOS from `ego`'s eye."""
+    if "dust2" not in str(map_name).lower():
+        return False
+    checker = _get_dust2_sim_los_checker()
+    if checker is None:
+        return False
+    return checker.has_los(ego, target)
+
+
 def project_visible_enemies(
     snapshot: LiveServerSnapshot,
     ego_slot: int | None = None,
     *,
     ego_player: LivePlayerState | None = None,
     require_spotted: bool = True,
+    use_sim_los: bool = True,
     teammates: bool = False,
     grid_h: int = 18,
     grid_w: int = 32,
@@ -476,8 +566,10 @@ def project_visible_enemies(
             continue
         if (p.team_num == ego.team_num) != teammates or p.slot == ego.slot:
             continue
-        if require_spotted and (ego.slot < 0 or ego.slot not in p.spotted_by_slots):
-            continue
+        if require_spotted:
+            is_spotted = ego.slot >= 0 and (ego.slot in p.spotted_by_slots)
+            if not is_spotted and not (use_sim_los and has_geometric_los(snapshot.map_name, ego, p)):
+                continue
 
         dk = max(0.0, min(1.0, float(p.duck_amount)))
         box_h = _CS2_STAND_HEIGHT - _CS2_DUCK_HEIGHT_DELTA * dk
