@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # One-command provisioning for a fresh Vast.ai KVM Linux box running the CS2 live RL fleet.
 #
+# Rent a KVM VM (requires vms_enabled=True, e.g. Ubuntu Desktop VM template):
+#   vastai search offers 'num_gpus=2 gpu_name=RTX_4090 vms_enabled=True disk_space>=220 inet_down>=500 reliability>=0.98 rented=False' -o 'dph+'
+#   vastai create instance <OFFER_ID> --template_hash f9bb9652ab48da78a288dc982035ccb4 --disk 220
+#
 # Usage (from Mac):
 #   ./scripts/provision_vast_fleet.sh <HOST> <PORT> [NUM_WORKERS] [SSH_KEY]
 #
@@ -23,6 +27,8 @@ HOST="$1"
 PORT="$2"
 NUM_WORKERS="${3:-10}"
 SSH_KEY="${4:-${HOME}/.ssh/id_ed25519_vast}"
+# Clients on GPU 0 (shared with PyTorch); the rest go to GPU 1. ~2.5-3 GB VRAM per client on a 24 GB card.
+GPU0_CLIENTS="${GPU0_CLIENTS:-$(( NUM_WORKERS * 2 / 5 ))}"
 STEAM_AUTH_LOCAL="${HOME}/.config/cs2rl/cs2rl_steam_auth_state.tar.gz"
 LOCAL_REPO="$(cd "$(dirname "$0")/.." && pwd)"
 SSH_OPTS=(-i "${SSH_KEY}" -p "${PORT}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null)
@@ -42,14 +48,15 @@ echo "=== [1/6] Base packages, swap, and user groups on ${HOST}:${PORT} ==="
 ssh "${SSH_OPTS[@]}" "root@${HOST}" 'set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq xvfb xdotool libva2 libva-x11-2 libva-drm2 libcurl4 libvulkan1 mesa-vulkan-drivers git curl rsync unzip ca-certificates build-essential pkg-config libssl-dev
-id -u user >/dev/null 2>&1 || useradd -m -s /bin/bash -G users,video,render user
-usermod -aG video,render user || true
-if ! swapon --show | grep -q /swapfile; then
+apt-get install -y -qq xvfb xdotool dbus-x11 libva2 libva-x11-2 libva-drm2 libcurl4 libvulkan1 mesa-vulkan-drivers git curl rsync unzip ca-certificates build-essential pkg-config libssl-dev lib32gcc-s1 lib32stdc++6 libsdl2-2.0-0
+id -u user >/dev/null 2>&1 || useradd -m -s /bin/bash -G users,video user
+getent group render >/dev/null && usermod -aG render user || true
+if ! swapon --show 2>/dev/null | grep -q /swapfile; then
   if [[ ! -f /swapfile ]]; then
-    fallocate -l 32G /swapfile && chmod 600 /swapfile && mkswap /swapfile
+    (fallocate -l 32G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile) || rm -f /swapfile
+  else
+    swapon /swapfile || true
   fi
-  swapon /swapfile
 fi
 '
 
@@ -98,11 +105,53 @@ PYTHONPATH=src .venv/bin/python -m cs2rl.sim.fingerprint --show --max-players 6
 echo "=== [4/6] Stream Steam auth backup over SSH stdin (no tarball saved on remote) ==="
 ssh "${SSH_OPTS[@]}" "root@${HOST}" 'mkdir -p /home/user && tar -xzf - -C /home/user && chown -R user:users /home/user/.steam /home/user/.local 2>/dev/null || true' < "${STEAM_AUTH_LOCAL}"
 
-echo "=== [5/6] Start Xvfb :99 + Steam and launch ${NUM_WORKERS}-worker HUD-free fleet ==="
+echo "=== [5/6] Install CS2 + Metamod + CounterStrikeSharp + CS2RLBridge (if missing), start Steam + HUD-free fleet ==="
 ssh "${SSH_OPTS[@]}" "root@${HOST}" "set -euo pipefail
 if [[ ! -x /opt/cs2/game/bin/linuxsteamrt64/cs2 ]]; then
-  echo 'WARNING: /opt/cs2 not installed yet. Install CS2 + CounterStrikeSharp/CS2RLBridge to /opt/cs2 before launching fleet.'
-  exit 3
+  echo 'Installing CS2 (appid 730) via steamcmd...'
+  mkdir -p /opt/steamcmd /opt/cs2
+  if [[ ! -x /opt/steamcmd/steamcmd.sh ]]; then
+    curl -sqL 'https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz' | tar -xzf - -C /opt/steamcmd
+  fi
+  /opt/steamcmd/steamcmd.sh +force_install_dir /opt/cs2 +login anonymous +app_update 730 validate +quit
+fi
+mkdir -p /root/.steam/sdk64 /home/user/.steam/sdk64
+if [[ -f /opt/steamcmd/linux64/steamclient.so ]]; then
+  ln -sf /opt/steamcmd/linux64/steamclient.so /root/.steam/sdk64/steamclient.so
+  ln -sf /opt/steamcmd/linux64/steamclient.so /home/user/.steam/sdk64/steamclient.so
+fi
+if [[ ! -x /home/user/.local/share/Steam/steam.sh ]]; then
+  dpkg --add-architecture i386
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libgl1:i386 libc6:i386 libstdc++6:i386 libx11-6:i386 libxtst6:i386 xz-utils
+  curl -sSL https://cdn.akamai.steamstatic.com/client/installer/steam.deb -o /tmp/steam.deb
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/steam.deb || apt-get -f install -y -qq
+  rm -f /tmp/steam.deb
+  mkdir -p /home/user/.local/share/Steam
+  tar -xJf /usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz -C /home/user/.local/share/Steam
+fi
+chown -R user:users /home/user/.local /home/user/.steam 2>/dev/null || true
+if [[ ! -f /opt/cs2/game/csgo/addons/counterstrikesharp/plugins/CS2RLBridge/CS2RLBridge.dll ]]; then
+  echo 'Installing Metamod:Source 2.0, CounterStrikeSharp v1.0.381, and building CS2RLBridge...'
+  mkdir -p /tmp/cs2_addons
+  if [[ ! -x /root/.dotnet/dotnet ]]; then
+    curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0 --install-dir /root/.dotnet
+  fi
+  export PATH=\"/root/.dotnet:\$PATH\"
+  cd /root/rlGame/cs2_plugin/CS2RLBridge
+  dotnet build -c Release -o /tmp/cs2_addons/CS2RLBridge_out
+  MM_FILE=\$(curl -sL https://mms.alliedmods.net/mmsdrop/2.0/mmsource-latest-linux)
+  curl -sSL \"https://mms.alliedmods.net/mmsdrop/2.0/\${MM_FILE}\" -o /tmp/cs2_addons/mmsource.tar.gz
+  tar -xzf /tmp/cs2_addons/mmsource.tar.gz -C /opt/cs2/game/csgo/
+  curl -sSL 'https://github.com/roflmuffin/CounterStrikeSharp/releases/download/v1.0.381/counterstrikesharp-with-runtime-linux-1.0.381.zip' -o /tmp/cs2_addons/css.zip
+  unzip -qo /tmp/cs2_addons/css.zip -d /opt/cs2/game/csgo/
+  mkdir -p /opt/cs2/game/csgo/addons/counterstrikesharp/plugins/CS2RLBridge
+  cp -a /tmp/cs2_addons/CS2RLBridge_out/* /opt/cs2/game/csgo/addons/counterstrikesharp/plugins/CS2RLBridge/
+  if ! grep -q 'csgo/addons/metamod' /opt/cs2/game/csgo/gameinfo.gi; then
+    python3 -c 'p=\"/opt/cs2/game/csgo/gameinfo.gi\"; s=open(p).read(); s=s.replace(\"Game_LowViolence\tcsgo_lv\", \"Game\tcsgo/addons/metamod\n\t\t\tGame_LowViolence\tcsgo_lv\", 1); open(p,\"w\").write(s)'
+  fi
+  rm -rf /tmp/cs2_addons
+  chown -R user:users /opt/cs2/game/csgo/cfg 2>/dev/null || true
 fi
 pgrep -f 'Xvfb :99' >/dev/null || (nohup Xvfb :99 -screen 0 1280x800x24 -ac >/tmp/xvfb99.log 2>&1 < /dev/null &)
 sleep 2
@@ -111,7 +160,7 @@ if ! pgrep -u user -f 'steamwebhelper|ubuntu12_32/steam' >/dev/null; then
   sleep 15
 fi
 cd /root/rlGame
-NUM_WORKERS=${NUM_WORKERS} CS2_HUD_OFF=1 bash scripts/launch_live_fleet.sh
+NUM_WORKERS=${NUM_WORKERS} GPU0_CLIENTS=${GPU0_CLIENTS} CS2_HUD_OFF=1 bash scripts/launch_live_fleet.sh
 "
 
 echo "=== [6/6] Preflight health check (human_players == 1 on all ${NUM_WORKERS} workers) ==="
