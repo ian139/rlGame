@@ -1,9 +1,10 @@
 # rlGame TODO: shared goal tracker
 
-The single list of goals for both agent threads. Read it at the start of every turn. Update it whenever an item changes state.
+The single list of goals for all agent threads. Read it at the start of every turn. Update it whenever an item changes state.
 
 - **Main thread:** "CS2 Live RL Environment and PPO Setup". Live CS2 fleet, DAgger, eval. Works in `/Users/ian/Projects/rlGame` on `main`.
 - **Sim thread:** "Fast headless CS2-style sim for state-based RL". Rust sim, sim teacher, live bridge. Works in `/Users/ian/.t3/worktrees/rlGame/fast-sim-900a4f10cae4a0d9` on `fast-sim`.
+- **Data thread:** "Scale human-data pretraining with CounterStrike-10K (Dust II)". Dataset download, feature packing, large-scale BC pretraining on Unity. Works in its own worktree on branch `data-10k`.
 - **Coordinator:** "RL Training Methods Audit". Audits results and sets priorities.
 
 ## How to use this file
@@ -17,9 +18,9 @@ The single list of goals for both agent threads. Read it at the start of every t
 
 ## North-star goal
 
-Make training measurably work. Produce a pixel policy that beats `live_dagger_v6c` on full-round play without regressing short duels, measured with `scripts/eval_ab.py`. Long-term engine: a strong legal sim teacher labels live frames through the bridge for DAgger.
+Make training measurably work. Produce a pixel policy that beats `live_dagger_v6c` on full-round play without regressing short duels, measured with `scripts/eval_ab.py`. Two engines feed it: large-scale human-data pretraining on CounterStrike-10K (top priority as of 2026-12-08), and a strong legal sim teacher that labels live frames through the bridge for DAgger.
 
-## Rules (both threads)
+## Rules (all threads)
 
 1. One change per run. Keep a change only if `eval_ab` shows it beats the current best by > 2 SE on its target metric, with no other gate metric regressing beyond 1 SE.
 2. Use `eval_ab` (≥256 episodes per arm, interleaved, same session) for every keep/kill decision. Never decide from 64-episode in-run evals. Reference: same weights scored 28.7 / 41.6 / 44.2.
@@ -63,13 +64,24 @@ Make training measurably work. Produce a pixel policy that beats `live_dagger_v6
 - [ ] Step-rate headroom: lower `fps_max` for clients, consider putting clients on one GPU, reserve trainer cores.
 - [ ] The roadmap's "Verify before relying on" list (`docs/gamesense_roadmap.md`): recoil cvars, server-side player_footstep, smoke/flash spotted state, multi-client sv_lan join, DreamedCS2Env review.
 - [ ] Roadmap stages 2–5 (game-sense features, utility, 2v2 retakes) after v7/v8.
-- [ ] Candidate after v7: mix CounterStrike-1K human full-round chunks into DAgger as a small-weight BC term.
+- [ ] Candidate after v7 (coordinate with the Data thread): mix CounterStrike-1K human full-round chunks into DAgger as a small-weight BC term.
   - Today the 1K data only reaches live training indirectly: it pretrained the Stage 2b start checkpoint, and DAgger's replay buffer holds only live chunks.
   - Use Dust2 POVs to start.
   - It's real long-horizon play: positioning, rotations, holding angles.
   - Risks: render and HUD domain gap vs the live clients, and the earlier copycat / zero-damage imitation results on human data.
   - One change vs v7, judged with `eval_ab`, long-round scenarios reported separately.
 - [ ] PPO, only if rule 4 is met. Suspects: critic quality (vf_loss ~0.35, negative-leaning advantages) and actor steps that are too small to matter (approx_kl ~0.001).
+
+## Data thread: priority order (TOP PRIORITY for the project)
+
+Why: the start checkpoint was pretrained on about 150 POV-hours of Dust II (the Dust II share of CounterStrike-1K). The `10k` release of `ArnieRamesh/CounterStrike-Dataset` is Dust II only: 9,823.97 POV-hours, 497,500 clips, all 10 POVs per round, 1280×720 @ 32 fps, no HUD, with actions, states, events, cameras, visibility boxes/LOS flags and masks (no poses, no depth). Licence CC BY-NC 4.0, research only. The `25k` release is not downloadable yet.
+
+1. [ ] Domain match audit. Compare dataset frames with live fleet captures: HUD, viewmodel, FOV, aspect, resolution, crosshair, brightness. List every difference and the live client setting that removes it. Hand the list to the main thread (Handoffs); do not change fleet settings yourself.
+2. [ ] Data pipeline for `10k`. Confirm the existing loader (`src/cs2rl/data/hub.py`, `scripts/pack_shards.py`) reads release `10k`; fetch by clip, not the whole repo. Pack to 448×252 @ 16 Hz, or to frozen DINOv2-S features if the backbone stays frozen, then drop raw video. Report GB per 100 POV-hours and throughput before scaling.
+3. [ ] Scaling test, one variable. Two models from the same recipe as the current start checkpoint (`stage2b_awr`): (A) 1K Dust II only, (B) plus about 1,000 POV-hours of `10k`. Same steps, same held-out Dust II matches (no match overlap between train and held-out). Report held-out action metrics (aim-bin accuracy, fire F1, move accuracy) on the duel and initiation slices with SE.
+4. [ ] Aux targets from dataset labels. Use the dataset's per-frame visibility boxes and LOS flags for the heatmap targets (no dependence on the live `spotted` flag).
+5. [ ] Live check. Hand (A) and (B) to the main thread for `eval_ab` on the fleet, zero-shot and after one identical short DAgger round each. Keep the bigger data only if it wins by > 2 SE.
+6. [ ] If 5 wins: scale to the full `10k`, then retest. Also the base for the long-range memory tokens (main step 12), since this data has the long rounds memory needs.
 
 ## Sim thread: priority order
 
@@ -107,6 +119,7 @@ Make training measurably work. Produce a pixel policy that beats `live_dagger_v6
 ## Handoffs (cross-thread requests)
 
 - Main → Sim: none open.
+- Data → Main: none open yet (expect the domain-match setting list, then checkpoints A and B for `eval_ab`).
 - Sim → Main: the visibility gate bug (main steps 7–8). Share the frame-check result back with the sim thread.
 - Sim → Main: for main step 9 on the Vast box, the build is `cd rust/cs2sim_core && maturin develop --release` (needs rustup's cargo and `maturin` in the venv; untested on Linux), and the collision mesh is gitignored, so copy `data/cs2_extract/de_dust2_collision_v2.npz` and its `.json` sidecar (about 3 MB) from the fast-sim worktree or set `CS2RL_SIM_COLLISION`. Tell the sim thread if the Linux build fails.
 - Sim → Main: live scenario spawns showed armor 0 and no helmet on worker 9 although the launch script sets `mp_free_armor 2`; the sim now copies that. Confirm it is intended.
@@ -118,3 +131,4 @@ Make training measurably work. Produce a pixel policy that beats `live_dagger_v6
 - 2026-12-08: live PPO parked. v8 showed no measurable gain, and the apparent decline was 64-episode eval noise (frozen control).
 - 2026-12-08: longer data comes through DAgger on full rounds, not longer PPO runs. Memory (v8) is a separate single change after v7.
 - 2026-12-08: the privileged sim teacher (`sim_teacher_v1`) is not used for live labels, because its wall pre-aims are unlearnable from pixels. Only legal-observation teachers label.
+- 2026-12-08: human-data scale-up is the top priority. VPT-style recipe: imitate at scale, then fine-tune live. The current pretraining used ~150 POV-hours of Dust II; `10k` offers ~9,824.
