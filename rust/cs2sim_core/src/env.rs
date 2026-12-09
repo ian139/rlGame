@@ -89,7 +89,7 @@ pub const EV_DEATH: f32 = 2.0;
 pub const EV_ROUND_END: f32 = 3.0;
 
 pub const OBS_SELF: usize = 24;
-pub const OBS_OTHER: usize = 16;
+pub const OBS_OTHER: usize = 20;
 pub const SOUND_SECTORS: usize = 8;
 pub const SOUND_RANGES: usize = 3;
 pub const OBS_SOUND: usize = SOUND_SECTORS * SOUND_RANGES * 2;
@@ -342,6 +342,10 @@ pub struct Env {
     /// Legal-mode team memory: last time/position an enemy slot was spotted by team t (0 = T, 1 = CT).
     seen_time: [[f32; MAXP]; 2],
     seen_pos: [[V3; MAXP]; 2],
+    /// Per listener: last time each enemy slot was heard (-1 never) and where the cue
+    /// placed it (listener position + sector centre direction * range band centre).
+    heard_time: [[f32; MAXP]; MAXP],
+    heard_pos: [[V3; MAXP]; MAXP],
     rng_ctr: u64,
     /// Step limit used for the observation's time feature when state is supplied from
     /// outside (`observe_external`); 0 = use the scenario's.
@@ -478,6 +482,8 @@ impl BatchEnv {
                 dmg: [[0.0; MAXP]; MAXP],
                 seen_time: [[-1.0; MAXP]; 2],
                 seen_pos: [[V3::ZERO; MAXP]; 2],
+                heard_time: [[-1.0; MAXP]; MAXP],
+                heard_pos: [[V3::ZERO; MAXP]; MAXP],
                 rng_ctr: 0,
                 ext_max_steps: 0,
             })
@@ -550,6 +556,7 @@ impl BatchEnv {
                     if m[2] != 0.0 {
                         e.seen_time = [[-1.0; MAXP]; 2];
                         e.seen_pos = [[V3::ZERO; MAXP]; 2];
+                        e.heard_time = [[-1.0; MAXP]; MAXP];
                     }
                     e.step = m[0].max(0.0) as u32;
                     e.tick = e.step as u64 * this.sp.ticks_per_step as u64;
@@ -585,6 +592,7 @@ impl BatchEnv {
                     }
                     e.n = n;
                     this.update_visibility(e);
+                    this.update_heard(e);
                     this.write_obs(e, o);
                 });
         }
@@ -705,6 +713,7 @@ impl BatchEnv {
         e.dmg = [[0.0; MAXP]; MAXP];
         e.seen_time = [[-1.0; MAXP]; 2];
         e.seen_pos = [[V3::ZERO; MAXP]; 2];
+        e.heard_time = [[-1.0; MAXP]; MAXP];
         for i in 0..MAXP {
             e.players[i] = blank_player();
         }
@@ -914,6 +923,7 @@ impl BatchEnv {
         }
         e.step += 1;
         self.update_visibility(e);
+        self.update_heard(e);
     }
 
     fn apply_hit(&self, e: &mut Env, i: usize, j: usize, hitgroup: u8, dist: f32) {
@@ -1025,6 +1035,52 @@ impl BatchEnv {
                     e.seen_time[t][j] = now;
                     e.seen_pos[t][j] = e.players[j].mv.pos;
                 }
+            }
+        }
+    }
+
+    /// Sound cue from enemy `q` as heard by `me`: (bearing sector, footsteps range band,
+    /// gunfire range band). Footsteps need a running player on the ground inside the step
+    /// radius; gunfire needs a shot this step inside the shot radius.
+    fn sound_cue(&self, me: &Player, q: &Player) -> (usize, Option<usize>, Option<usize>) {
+        let to = q.mv.pos - me.mv.pos;
+        let d = to.len();
+        let b = wrap_deg(to.y.atan2(to.x).to_degrees() - me.yaw) + 180.0;
+        let sector = ((b / (360.0 / SOUND_SECTORS as f32)) as usize).min(SOUND_SECTORS - 1);
+        let qw = self.weapons[q.wtab].def;
+        let running = q.mv.on_ground && q.mv.vel.len2d() > 0.52 * qw.max_speed + 1.0 && !q.buttons[BTN_WALK];
+        let band = |r: f32| ((d / r * SOUND_RANGES as f32) as usize).min(SOUND_RANGES - 1);
+        let steps = (running && d <= self.sp.hear_step_radius).then(|| band(self.sp.hear_step_radius));
+        let shots = (q.shots_step > 0 && d <= self.sp.hear_shot_radius).then(|| band(self.sp.hear_shot_radius));
+        (sector, steps, shots)
+    }
+
+    /// Record where each living player last heard each enemy, from this step's cues. The
+    /// stored position is what the quantised cue says (sector centre, range band centre),
+    /// not the enemy's true position.
+    fn update_heard(&self, e: &mut Env) {
+        let now = e.tick as f32 * self.sp.tick_dt;
+        for k in 0..e.n {
+            if !e.players[k].alive {
+                continue;
+            }
+            for j in 0..e.n {
+                let (me, q) = (&e.players[k], &e.players[j]);
+                if j == k || !q.alive || q.team == me.team {
+                    continue;
+                }
+                let (sector, steps, shots) = self.sound_cue(me, q);
+                // Prefer the footstep cue: its range bands are finer.
+                let range = match (steps, shots) {
+                    (Some(b), _) => (b as f32 + 0.5) / SOUND_RANGES as f32 * self.sp.hear_step_radius,
+                    (None, Some(b)) => (b as f32 + 0.5) / SOUND_RANGES as f32 * self.sp.hear_shot_radius,
+                    (None, None) => continue,
+                };
+                let bearing = (sector as f32 + 0.5) * (360.0 / SOUND_SECTORS as f32) - 180.0 + me.yaw;
+                let (sb, cb) = bearing.to_radians().sin_cos();
+                let pos = me.mv.pos + v3(cb * range, sb * range, 0.0);
+                e.heard_time[k][j] = now;
+                e.heard_pos[k][j] = pos;
             }
         }
     }
@@ -1379,6 +1435,28 @@ impl BatchEnv {
                 }
                 r[14] = (age / 10.0).min(1.0);
             }
+            // Last-heard memory of each enemy (both modes): where the cue placed it, in the
+            // view frame, and how long ago.
+            let mut slot = 0;
+            for j in 0..e.n {
+                if j == k {
+                    continue;
+                }
+                let q = &e.players[j];
+                let r = &mut o[OBS_SELF + slot * OBS_OTHER..OBS_SELF + (slot + 1) * OBS_OTHER];
+                slot += 1;
+                if q.team == me.team || !q.alive {
+                    continue;
+                }
+                if e.heard_time[k][j] < 0.0 {
+                    r[19] = 1.0;
+                    continue;
+                }
+                let to = e.heard_pos[k][j] - me.mv.pos;
+                r[16] = (to.x * cy + to.y * sy) / 2048.0;
+                r[17] = (-to.x * sy + to.y * cy) / 2048.0;
+                r[18] = ((now - e.heard_time[k][j]) / 10.0).min(1.0);
+            }
 
             // Sound cues from enemies: footsteps (running on the ground) and gunfire.
             let base = OBS_SELF + (self.pmax - 1) * OBS_OTHER;
@@ -1387,20 +1465,11 @@ impl BatchEnv {
                 if j == k || !q.alive || q.team == me.team {
                     continue;
                 }
-                let to = q.mv.pos - me.mv.pos;
-                let d = to.len();
-                let sector = {
-                    let b = wrap_deg(to.y.atan2(to.x).to_degrees() - me.yaw) + 180.0;
-                    ((b / (360.0 / SOUND_SECTORS as f32)) as usize).min(SOUND_SECTORS - 1)
-                };
-                let qw = self.weapons[q.wtab].def;
-                let running = q.mv.on_ground && q.mv.vel.len2d() > 0.52 * qw.max_speed + 1.0 && !q.buttons[BTN_WALK];
-                if running && d <= self.sp.hear_step_radius {
-                    let band = ((d / self.sp.hear_step_radius * SOUND_RANGES as f32) as usize).min(SOUND_RANGES - 1);
+                let (sector, steps, shots) = self.sound_cue(me, q);
+                if let Some(band) = steps {
                     o[base + sector * SOUND_RANGES + band] = 1.0;
                 }
-                if q.shots_step > 0 && d <= self.sp.hear_shot_radius {
-                    let band = ((d / self.sp.hear_shot_radius * SOUND_RANGES as f32) as usize).min(SOUND_RANGES - 1);
+                if let Some(band) = shots {
                     o[base + SOUND_SECTORS * SOUND_RANGES + sector * SOUND_RANGES + band] = 1.0;
                 }
             }

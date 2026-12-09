@@ -26,7 +26,8 @@ SELF = ["alive", "health", "armor", "helmet", "is_ct", "pos_x", "pos_y", "pos_z"
         "sin_yaw", "cos_yaw", "pitch", "grounded", "duck", "clip", "reloading", "inaccuracy*", "vel_modifier*",
         "punch_pitch*", "punch_yaw*", "time", "weapon_speed"]  # fmt: skip
 OTHER = ["present", "is_enemy", "alive", "visible", "rel_fwd", "rel_left", "rel_up", "dist", "bearing_sin",
-         "bearing_cos", "pitch_to", "facing_sin", "facing_cos", "health", "seen_age", "never_seen"]  # fmt: skip
+         "bearing_cos", "pitch_to", "facing_sin", "facing_cos", "health", "seen_age", "never_seen",
+         "heard_fwd", "heard_left", "heard_age", "never_heard"]  # fmt: skip
 
 
 def feature_names(max_players: int) -> list[str]:
@@ -86,7 +87,7 @@ def live_check(paths: list[str]) -> dict[str, float]:
                 foe = next(p for p in snap.players if p.slot == slot)
                 if not foe.player_alive:
                     continue
-                block = obs[24 + (len(bridge._slots[0]) - 1 - len(foes) + k) * 16 :][:16]
+                block = obs[24 + (len(bridge._slots[0]) - 1 - len(foes) + k) * len(OTHER) :][: len(OTHER)]
                 total += 1
                 agree += bool(block[3] > 0.5) == (ego in foe.spotted_by_slots)
     if total == 0:

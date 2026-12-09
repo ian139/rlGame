@@ -274,3 +274,29 @@ def test_legal_observation_hides_unspotted_enemies_and_their_health() -> None:
     assert (ol[:, other][:, 13] == 0).all()
     with pytest.raises(ValueError, match="obs_mode"):
         FastSimVecEnv(FastSimConfig(num_envs=1, obs_mode="full"))
+
+
+def test_legal_observation_remembers_where_an_enemy_was_last_heard() -> None:
+    """A hidden enemy that fires is placed by the quantised sound cue and the memory ages."""
+    scen = ("dust2_b_tunnels_duel_ct",)  # start out of sight, about 1,250 u apart (inside gunfire range)
+    passive = {("bot", "reaction_time"): 1e9, ("bot", "move_mode"): 0, ("sim", "spawn_deploy"): 0}
+    env = FastSimVecEnv(FastSimConfig(num_envs=4, scenario_names=scen, obs_mode="legal", auto_reset=False, params=passive))
+    env.set_controlled_slots([0, 1])
+    obs, _ = env.reset(0)
+    heard = slice(24 + 16, 24 + 20)  # heard_fwd, heard_left, heard_age, never_heard of the one other player
+    assert (obs[:, heard] == [0, 0, 0, 1]).all()
+    act = {"delta_pitch": np.zeros((4, 2), np.float32), "delta_yaw": np.zeros((4, 2), np.float32), "buttons": np.zeros((4, 2, 12))}
+    act["buttons"][:, 1, 7] = 1.0  # the enemy fires one burst
+    obs, *_ = env.step(act)
+    assert (env.players[:, 0, PF["los_mask"]] == 0).all() and (env.players[:, 1, PF["shots_fired"]] > 0).all()
+    assert (obs[:, heard][:, 3] == 0).all() and (obs[:, heard][:, 2] == 0).all()
+    placed = obs[:, heard][:, :2] * 2048.0
+    me, foe = env.players[:, 0], env.players[:, 1]
+    true_dist = np.hypot(*(foe[:, PF["pos"] : PF["pos"] + 2] - me[:, PF["pos"] : PF["pos"] + 2]).T)
+    # The cue is quantised (45 degree sectors, 1,000 u gunfire bands): right band, not the exact spot.
+    assert (np.abs(np.hypot(placed[:, 0], placed[:, 1]) - true_dist) <= 500.0).all()
+    assert not np.allclose(np.hypot(placed[:, 0], placed[:, 1]), true_dist, atol=1.0)
+    act["buttons"][:] = 0
+    for _ in range(32):
+        obs, *_ = env.step(act)
+    assert np.allclose(obs[:, heard][:, 2], 2.0 / 10.0, atol=0.01)  # two seconds since it was heard
