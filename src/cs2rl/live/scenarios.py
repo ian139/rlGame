@@ -223,7 +223,108 @@ DUST2_DENSE_DUELS: tuple[CombatScenario, ...] = (
     ),
 )
 
-DUST2_TRAIN_SCENARIOS: tuple[CombatScenario, ...] = DUST2_COMBAT_SCENARIOS + DUST2_DENSE_DUELS
+DUST2_LONG_SCENARIOS: tuple[CombatScenario, ...] = (
+    CombatScenario(
+        name="dust2_long_a_retake_from_spawn_ct",
+        kind="retake",
+        map_name="de_dust2",
+        ego_team="CT",
+        max_steps=900,
+        round_time_min=1.25,
+        spawns=(
+            SpawnPoint("CT", (600.0, 2120.0, -86.0), yaw=35.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (-430.0, 1980.0, -118.0), yaw=15.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (1393.0, 1515.0, 2.0), yaw=105.0, weapon="weapon_m4a1"),
+            SpawnPoint("T", (1120.0, 2600.0, 102.0), yaw=-135.0, weapon="weapon_ak47", has_bomb=True),
+            SpawnPoint("T", (1180.0, 2900.0, 134.0), yaw=-110.0, weapon="weapon_ak47"),
+            SpawnPoint("T", (460.0, 2100.0, 102.0), yaw=-20.0, weapon="weapon_ak47"),
+        ),
+    ),
+    CombatScenario(
+        name="dust2_long_b_retake_from_spawn_ct",
+        kind="retake",
+        map_name="de_dust2",
+        ego_team="CT",
+        max_steps=900,
+        round_time_min=1.25,
+        spawns=(
+            SpawnPoint("CT", (-430.0, 1980.0, -118.0), yaw=165.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (-950.0, 2380.0, -38.0), yaw=165.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (-1896.0, 1375.0, 44.0), yaw=75.0, weapon="weapon_m4a1"),
+            SpawnPoint("T", (-1634.0, 2600.0, 12.0), yaw=-20.0, weapon="weapon_ak47", has_bomb=True),
+            SpawnPoint("T", (-1958.0, 2913.0, 40.0), yaw=-35.0, weapon="weapon_ak47"),
+            SpawnPoint("T", (-1559.0, 2054.0, 6.0), yaw=25.0, weapon="weapon_ak47"),
+        ),
+    ),
+    CombatScenario(
+        name="dust2_long_mid_control_t",
+        kind="skirmish",
+        map_name="de_dust2",
+        ego_team="T",
+        max_steps=900,
+        round_time_min=1.25,
+        spawns=(
+            SpawnPoint("T", (-450.0, 950.0, -28.0), yaw=89.0, weapon="weapon_ak47"),
+            SpawnPoint("T", (-360.0, 1320.0, -116.0), yaw=65.0, weapon="weapon_ak47"),
+            SpawnPoint("T", (325.0, 1630.0, 22.0), yaw=75.0, weapon="weapon_ak47"),
+            SpawnPoint("CT", (-430.0, 1980.0, -118.0), yaw=-88.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (-950.0, 2380.0, -38.0), yaw=-30.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (460.0, 2100.0, 102.0), yaw=-110.0, weapon="weapon_m4a1"),
+        ),
+    ),
+    CombatScenario(
+        name="dust2_long_mid_control_ct",
+        kind="skirmish",
+        map_name="de_dust2",
+        ego_team="CT",
+        max_steps=900,
+        round_time_min=1.25,
+        spawns=(
+            SpawnPoint("CT", (-430.0, 1980.0, -118.0), yaw=-88.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (-950.0, 2380.0, -38.0), yaw=-30.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (460.0, 2100.0, 102.0), yaw=-110.0, weapon="weapon_m4a1"),
+            SpawnPoint("T", (-450.0, 950.0, -28.0), yaw=89.0, weapon="weapon_ak47"),
+            SpawnPoint("T", (-360.0, 1320.0, -116.0), yaw=65.0, weapon="weapon_ak47"),
+            SpawnPoint("T", (325.0, 1630.0, 22.0), yaw=75.0, weapon="weapon_ak47"),
+        ),
+    ),
+    CombatScenario(
+        name="dust2_long_a_site_hold_ct",
+        kind="retake",
+        map_name="de_dust2",
+        ego_team="CT",
+        max_steps=900,
+        round_time_min=1.25,
+        spawns=(
+            SpawnPoint("CT", (1120.0, 2600.0, 102.0), yaw=-135.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (1180.0, 2900.0, 134.0), yaw=-110.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (460.0, 2100.0, 102.0), yaw=-110.0, weapon="weapon_m4a1"),
+            SpawnPoint("T", (1120.0, 560.0, 14.0), yaw=70.0, weapon="weapon_ak47", has_bomb=True),
+            SpawnPoint("T", (1460.0, 540.0, -80.0), yaw=92.0, weapon="weapon_ak47"),
+            SpawnPoint("T", (-450.0, 950.0, -28.0), yaw=75.0, weapon="weapon_ak47"),
+        ),
+    ),
+    CombatScenario(
+        name="dust2_long_b_site_hold_ct",
+        kind="retake",
+        map_name="de_dust2",
+        ego_team="CT",
+        max_steps=900,
+        round_time_min=1.25,
+        spawns=(
+            SpawnPoint("CT", (-1634.0, 2600.0, 12.0), yaw=-105.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (-1958.0, 2913.0, 40.0), yaw=-45.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (-950.0, 2380.0, -38.0), yaw=165.0, weapon="weapon_m4a1"),
+            SpawnPoint("T", (-1896.0, 1375.0, 44.0), yaw=78.0, weapon="weapon_ak47", has_bomb=True),
+            SpawnPoint("T", (-450.0, 950.0, -28.0), yaw=110.0, weapon="weapon_ak47"),
+            SpawnPoint("T", (-360.0, 1320.0, -116.0), yaw=120.0, weapon="weapon_ak47"),
+        ),
+    ),
+)
+
+DUST2_TRAIN_SCENARIOS: tuple[CombatScenario, ...] = (
+    DUST2_COMBAT_SCENARIOS + DUST2_DENSE_DUELS + DUST2_LONG_SCENARIOS
+)
 
 SCENARIO_BY_NAME: dict[str, CombatScenario] = {s.name: s for s in DUST2_TRAIN_SCENARIOS}
 
@@ -238,6 +339,9 @@ FAST_EVAL_SCENARIO_NAMES: tuple[str, ...] = (
     "dust2_a_long_skirmish_2v2_t",
     "dust2_mid_cat_skirmish_2v2_t",
 )
+
+# Fixed-seed full-round (30-60s, max_steps=900) evaluation slice covering retakes, mid control, and site holds.
+LONG_EVAL_SCENARIO_NAMES: tuple[str, ...] = tuple(s.name for s in DUST2_LONG_SCENARIOS)
 
 
 class ScenarioBank:

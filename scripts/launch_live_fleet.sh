@@ -185,8 +185,9 @@ stop_fleet() {
       rm -f "${pidfile}"
     fi
   done
-  # client.pid is the `unshare` wrapper; the cs2 client itself is found by this fleet's vcon port.
-  for ((i = 0; i < NUM_WORKERS; i++)); do
+  # client.pid is the `unshare` wrapper; sweep all possible worker indices so lowering NUM_WORKERS never orphans clients.
+  local max_sweep=$(( NUM_WORKERS > 32 ? NUM_WORKERS : 32 ))
+  for ((i = 0; i < max_sweep; i++)); do
     for pid in $(pgrep -u "${STEAM_USER_LINUX}" -f -- "-vconport $((BASE_VCON_PORT + i)) " || true); do
       kill -9 "${pid}" 2>/dev/null || true
     done
@@ -245,6 +246,12 @@ start_client_for_worker() {
   local vcon_port=$((BASE_VCON_PORT + idx))
   local cli_port=$((BASE_CLIENT_PORT + idx))
 
+  # Clear any stale source_engine lockfile inside priv_tmp before mounting /tmp.
+  rm -rf "${wdir}/priv_tmp"
+  mkdir -p "${wdir}" "${wdir}/priv_tmp/.X11-unix"
+  chmod 777 "${wdir}"
+  chmod 1777 "${wdir}/priv_tmp"
+
   # Detect NVIDIA GPUs and shard CS2 Vulkan clients evenly across them inside unshare -m.
   local gpu_devs=()
   for d in /dev/nvidia[0-9]*; do
@@ -259,8 +266,11 @@ start_client_for_worker() {
     else
       assigned_gpu=$((1 + (idx - GPU0_CLIENTS) % (num_gpus - 1)))
     fi
+    # On NVIDIA 575+ drivers, bind-mounting /dev/null over higher-indexed GPUs breaks
+    # Vulkan WSI present support on GPU 0. Hide only GPUs before assigned_gpu so
+    # assigned_gpu is enumerated first (and is the sole device with present support).
     for g_i in "${!gpu_devs[@]}"; do
-      if (( g_i != assigned_gpu )); then
+      if (( g_i < assigned_gpu )); then
         gpu_hide_cmds+="mount --bind /dev/null '${gpu_devs[$g_i]}'; "
       fi
     done
@@ -327,6 +337,20 @@ focus_xvfb_window() {
 start_fleet() {
   stop_fleet
   write_configs
+  # Ensure 64-bit steamclient.so is discoverable by dedicated servers (avoids SteamGameServer_Init segfault).
+  if [[ ! -e /root/.steam/sdk64/steamclient.so ]]; then
+    for cand in \
+      /root/.local/share/Steam/steamcmd/linux64/steamclient.so \
+      /opt/cs2/game/bin/linuxsteamrt64/steamclient.so \
+      "/home/${STEAM_USER_LINUX}/.local/share/Steam/linux64/steamclient.so"; do
+      if [[ -f "${cand}" ]]; then
+        mkdir -p /root/.steam/sdk64 /root/.steam/sdk32
+        ln -sf "${cand}" /root/.steam/sdk64/steamclient.so
+        echo "[fleet] Linked /root/.steam/sdk64/steamclient.so -> ${cand}"
+        break
+      fi
+    done
+  fi
   echo "730" > "${CS2_DIR}/game/bin/linuxsteamrt64/steam_appid.txt"
   chown "${STEAM_USER_LINUX}:users" "${CS2_DIR}/game/bin/linuxsteamrt64/steam_appid.txt" 2>/dev/null || true
 
@@ -372,7 +396,8 @@ start_fleet() {
       else
         (
           focus_xvfb_window "${disp}"
-          if (( _t % 6 == 3 )); then
+          # Give +connect on the client CLI ~40s to finish initial map load before retrying connect.
+          if (( _t >= 20 && _t % 15 == 5 )); then
             vcon_send "${vcon_port}" "connect 127.0.0.1:${srv_port}"
           fi
           vcon_send "${vcon_port}" "jointeam 3"
@@ -404,7 +429,10 @@ rejoin_fleet() {
       continue
     fi
     if ! pgrep -u "${STEAM_USER_LINUX}" -f -- "-vconport $((BASE_VCON_PORT + i)) " >/dev/null; then
-      echo "[fleet] w${i}: client process is gone, relaunching"
+      echo "[fleet] w${i}: client process is gone, clearing stale priv_tmp and relaunching"
+      rm -rf "${wdir}/priv_tmp"
+      mkdir -p "${wdir}/priv_tmp/.X11-unix"
+      chmod 1777 "${wdir}/priv_tmp"
       start_client_for_worker "${i}"
       sleep 4
     fi
@@ -418,7 +446,7 @@ rejoin_fleet() {
       else
         (
           focus_xvfb_window ":$((BASE_DISPLAY + i))"
-          if (( _t % 6 == 1 )); then
+          if (( _t >= 16 && _t % 15 == 1 )); then
             vcon_send "$((BASE_VCON_PORT + i))" "connect 127.0.0.1:$((BASE_SERVER_PORT + i))"
           fi
           vcon_send "$((BASE_VCON_PORT + i))" "jointeam 3"

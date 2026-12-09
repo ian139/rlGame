@@ -202,11 +202,23 @@ def main() -> None:
 
     trainer = LiveDAggerTrainer(env, dagger_cfg, device=device)
 
+    pid_file = Path(dagger_cfg.output_dir) / "train.pid"
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    def _cleanup_pid() -> None:
+        try:
+            if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink()
+        except OSError:
+            pass
+
     def _handle_sig(_signum: int, _frame: Any) -> None:
         logger.warning("Signal received; saving checkpoint and shutting down cleanly...")
         try:
             trainer.save_checkpoint("latest")
         finally:
+            _cleanup_pid()
             env.close()
         sys.exit(0)
 
@@ -216,6 +228,7 @@ def main() -> None:
     try:
         trainer.train()
     finally:
+        _cleanup_pid()
         env.close()
 
 
