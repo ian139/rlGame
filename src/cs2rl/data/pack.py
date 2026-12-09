@@ -11,6 +11,7 @@ at ~14-18 GB/POV-hr) with:
 from __future__ import annotations
 
 import io
+import json
 import logging
 import math
 import os
@@ -429,48 +430,59 @@ def write_video_shard(
     crf: int = 24,
     preset: str = "fast",
 ) -> list[dict[str, Any]]:
-    """Write a list of canonical window dicts into one H.264 + NPZ shard directory."""
+    """Atomically write a list of canonical window dicts into one H.264 + NPZ shard directory."""
     if not buffer:
         return []
-    shard_dir.mkdir(parents=True, exist_ok=True)
+    shard_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = shard_dir.with_name(f"{shard_dir.name}.tmp.{os.getpid()}")
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    sample_rgb = buffer[0].get("rgb")
-    v = int(buffer[0]["valid_frames"].shape[0]) if buffer[0]["valid_frames"].ndim >= 2 else 1
-    t, h, w = int(buffer[0]["valid_frames"].shape[-1]), 0, 0
-    if sample_rgb is not None:
-        v, t, _, h, w = sample_rgb.shape
-        stacked_rgb = np.stack([item["rgb"] for item in buffer], axis=0)  # (N, V, T, 3, H, W)
-        flat_rgb = stacked_rgb.reshape(-1, 3, h, w)
-        _encode_h264_mp4(flat_rgb, shard_dir / "rgb.mp4", fps=fps, crf=crf, preset=preset, gop_size=v * t)
+    try:
+        sample_rgb = buffer[0].get("rgb")
+        v = int(buffer[0]["valid_frames"].shape[0]) if buffer[0]["valid_frames"].ndim >= 2 else 1
+        t, h, w = int(buffer[0]["valid_frames"].shape[-1]), 0, 0
+        if sample_rgb is not None:
+            v, t, _, h, w = sample_rgb.shape
+            stacked_rgb = np.stack([item["rgb"] for item in buffer], axis=0)  # (N, V, T, 3, H, W)
+            flat_rgb = stacked_rgb.reshape(-1, 3, h, w)
+            _encode_h264_mp4(flat_rgb, tmp_dir / "rgb.mp4", fps=fps, crf=crf, preset=preset, gop_size=v * t)
 
-    labels = _stack_shard_labels(buffer)
-    tmp_npz = shard_dir / "labels.tmp.npz"
-    np.savez_compressed(tmp_npz, **labels)
-    os.replace(tmp_npz, shard_dir / "labels.npz")
+        labels = _stack_shard_labels(buffer)
+        np.savez_compressed(tmp_dir / "labels.npz", **labels)
 
-    manifest_rows: list[dict[str, Any]] = []
-    for i, item in enumerate(buffer):
-        map_val = item.get("map_name") if _is_present_meta(item.get("map_name")) else item.get("map")
-        manifest_rows.append(
-            {
-                "shard_dir": shard_dir.name,
-                "index_in_shard": i,
-                "num_views": int(v),
-                "num_steps": int(t),
-                "height": int(h),
-                "width": int(w),
-                "fps": int(fps),
-                "has_rgb": sample_rgb is not None,
-                "match_id": str(item["match_id"]),
-                "round_idx": int(item["round_idx"]),
-                "sample_key": _clean_manifest_str(item.get("sample_key"), ""),
-                "scenario": _clean_manifest_str(item.get("scenario"), "unknown"),
-                "split": _clean_manifest_str(item.get("split"), "unknown"),
-                "map_name": _clean_manifest_str(map_val, "unknown"),
-                "start_frame": _clean_manifest_int(item.get("start_frame"), 0),
-                "start_tick": _clean_manifest_int(item.get("start_tick"), 0),
-            }
-        )
+        manifest_rows: list[dict[str, Any]] = []
+        for i, item in enumerate(buffer):
+            map_val = item.get("map_name") if _is_present_meta(item.get("map_name")) else item.get("map")
+            manifest_rows.append(
+                {
+                    "shard_dir": shard_dir.name,
+                    "index_in_shard": i,
+                    "num_views": int(v),
+                    "num_steps": int(t),
+                    "height": int(h),
+                    "width": int(w),
+                    "fps": int(fps),
+                    "has_rgb": sample_rgb is not None,
+                    "match_id": str(item["match_id"]),
+                    "round_idx": int(item["round_idx"]),
+                    "sample_key": _clean_manifest_str(item.get("sample_key"), ""),
+                    "scenario": _clean_manifest_str(item.get("scenario"), "unknown"),
+                    "split": _clean_manifest_str(item.get("split"), "unknown"),
+                    "map_name": _clean_manifest_str(map_val, "unknown"),
+                    "start_frame": _clean_manifest_int(item.get("start_frame"), 0),
+                    "start_tick": _clean_manifest_int(item.get("start_tick"), 0),
+                }
+            )
+        (tmp_dir / "shard_meta.json").write_text(json.dumps(manifest_rows), encoding="utf-8")
+
+        if shard_dir.exists():
+            shutil.rmtree(shard_dir)
+        os.replace(tmp_dir, shard_dir)
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
     return manifest_rows
 
 
@@ -551,14 +563,93 @@ def pack_windows_to_shards(
     )
 
     manifest_rows: list[dict[str, Any]] = []
-    buffer: list[dict[str, Any]] = []
-    shard_idx = 0
-
-    def _flush() -> None:
-        nonlocal shard_idx
-        if not buffer:
-            return
+    # Process in shard-sized chunks so completed atomic shards can be resumed cleanly on rerun.
+    for shard_idx, chunk_start in enumerate(range(0, len(spec_meta_pairs), samples_per_shard)):
+        chunk = spec_meta_pairs[chunk_start : chunk_start + samples_per_shard]
         shard_dir = out / f"shard_{shard_idx:05d}"
+        meta_path = shard_dir / "shard_meta.json"
+        need_rgb = "rgb" in modalities
+        if (
+            meta_path.is_file()
+            and (shard_dir / "labels.npz").is_file()
+            and ((not need_rgb) or (shard_dir / "rgb.mp4").is_file())
+        ):
+            try:
+                existing_rows = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(existing_rows, list) and len(existing_rows) == len(chunk):
+                    manifest_rows.extend(existing_rows)
+                    continue
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        buffer: list[dict[str, Any]] = []
+        for spec, meta in chunk:
+            if multi_pov:
+                sample = reader.read_round_window(
+                    spec.match_id,
+                    spec.round_idx,
+                    start_tick=spec.start_tick,
+                    num_frames=spec.num_frames,
+                    modalities=modalities,
+                    max_views=max_views,
+                )
+            else:
+                if spec.sample_key is None:
+                    raise ValueError("Single-POV packing requires sample_key")
+                sample = reader.read_clip_window(
+                    spec.sample_key,
+                    start_frame=spec.start_frame,
+                    num_frames=spec.num_frames,
+                    modalities=modalities,
+                )
+
+            scenario_val = meta.get("scenario") if _is_present_meta(meta.get("scenario")) else sample.get("scenario")
+            split_val = meta.get("split") if _is_present_meta(meta.get("split")) else sample.get("split")
+            if _is_present_meta(meta.get("map_name")):
+                map_val = meta.get("map_name")
+            elif _is_present_meta(meta.get("map")):
+                map_val = meta.get("map")
+            elif _is_present_meta(sample.get("map_name")):
+                map_val = sample.get("map_name")
+            else:
+                map_val = sample.get("map")
+
+            sample["scenario"] = _clean_manifest_str(scenario_val, "unknown")
+            sample["split"] = _clean_manifest_str(split_val, default_split)
+            sample["map_name"] = _clean_manifest_str(map_val, "unknown")
+            sample["start_frame"] = int(spec.start_frame)
+            if spec.start_tick is not None:
+                sample["start_tick"] = int(spec.start_tick)
+            elif sample.get("ticks") is not None and np.asarray(sample["ticks"]).size > 0:
+                sample["start_tick"] = int(np.asarray(sample["ticks"]).reshape(-1)[0])
+            else:
+                sample["start_tick"] = 0
+
+            if can_read_hub_states:
+                if multi_pov:
+                    extracted = _read_round_vitals_and_weapon(
+                        reader,
+                        str(sample["match_id"]),
+                        int(sample["round_idx"]),
+                        start_tick=int(sample["start_tick"]),
+                        num_frames=spec.num_frames,
+                        max_views=max_views,
+                        valid_frames=np.asarray(sample["valid_frames"], dtype=np.bool_),
+                    )
+                    if extracted is not None:
+                        sample["vitals"], sample["active_weapon_class"], sample["vitals_valid"] = extracted
+                elif spec.sample_key is not None:
+                    sample["vitals"], sample["active_weapon_class"], sample["vitals_valid"] = _read_clip_vitals_and_weapon(
+                        reader,
+                        str(sample["match_id"]),
+                        spec.sample_key,
+                        start_frame=spec.start_frame,
+                        num_frames=spec.num_frames,
+                        valid_mask=np.asarray(sample["valid_frames"][0], dtype=np.bool_),
+                    )
+
+            buffer.append(sample)
+
         rows = write_video_shard(
             buffer,
             shard_dir,
@@ -567,83 +658,11 @@ def pack_windows_to_shards(
             preset=preset,
         )
         if mirror_root is not None:
-            for fname in ("rgb.mp4", "labels.npz"):
+            for fname in ("rgb.mp4", "labels.npz", "shard_meta.json"):
                 src_file = shard_dir / fname
                 if src_file.exists():
                     _atomic_copy_file(src_file, mirror_root / shard_dir.name / fname)
         manifest_rows.extend(rows)
-        buffer.clear()
-        shard_idx += 1
-
-    for spec, meta in spec_meta_pairs:
-        if multi_pov:
-            sample = reader.read_round_window(
-                spec.match_id,
-                spec.round_idx,
-                start_tick=spec.start_tick,
-                num_frames=spec.num_frames,
-                modalities=modalities,
-                max_views=max_views,
-            )
-        else:
-            if spec.sample_key is None:
-                raise ValueError("Single-POV packing requires sample_key")
-            sample = reader.read_clip_window(
-                spec.sample_key,
-                start_frame=spec.start_frame,
-                num_frames=spec.num_frames,
-                modalities=modalities,
-            )
-
-        scenario_val = meta.get("scenario") if _is_present_meta(meta.get("scenario")) else sample.get("scenario")
-        split_val = meta.get("split") if _is_present_meta(meta.get("split")) else sample.get("split")
-        if _is_present_meta(meta.get("map_name")):
-            map_val = meta.get("map_name")
-        elif _is_present_meta(meta.get("map")):
-            map_val = meta.get("map")
-        elif _is_present_meta(sample.get("map_name")):
-            map_val = sample.get("map_name")
-        else:
-            map_val = sample.get("map")
-
-        sample["scenario"] = _clean_manifest_str(scenario_val, "unknown")
-        sample["split"] = _clean_manifest_str(split_val, default_split)
-        sample["map_name"] = _clean_manifest_str(map_val, "unknown")
-        sample["start_frame"] = int(spec.start_frame)
-        if spec.start_tick is not None:
-            sample["start_tick"] = int(spec.start_tick)
-        elif sample.get("ticks") is not None and np.asarray(sample["ticks"]).size > 0:
-            sample["start_tick"] = int(np.asarray(sample["ticks"]).reshape(-1)[0])
-        else:
-            sample["start_tick"] = 0
-
-        if can_read_hub_states:
-            if multi_pov:
-                extracted = _read_round_vitals_and_weapon(
-                    reader,
-                    str(sample["match_id"]),
-                    int(sample["round_idx"]),
-                    start_tick=int(sample["start_tick"]),
-                    num_frames=spec.num_frames,
-                    max_views=max_views,
-                    valid_frames=np.asarray(sample["valid_frames"], dtype=np.bool_),
-                )
-                if extracted is not None:
-                    sample["vitals"], sample["active_weapon_class"], sample["vitals_valid"] = extracted
-            elif spec.sample_key is not None:
-                sample["vitals"], sample["active_weapon_class"], sample["vitals_valid"] = _read_clip_vitals_and_weapon(
-                    reader,
-                    str(sample["match_id"]),
-                    spec.sample_key,
-                    start_frame=spec.start_frame,
-                    num_frames=spec.num_frames,
-                    valid_mask=np.asarray(sample["valid_frames"][0], dtype=np.bool_),
-                )
-
-        buffer.append(sample)
-        if len(buffer) >= samples_per_shard:
-            _flush()
-    _flush()
 
     manifest_path = out / "manifest.parquet"
     manifest_df = pd.DataFrame(manifest_rows) if manifest_rows else _empty_manifest_df()

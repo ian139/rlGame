@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import tarfile
 import time
 import urllib.error
@@ -86,7 +87,8 @@ class CounterStrikeHub:
         self.fetch_mode = fetch_mode
         self.cache_dir = Path(cache_dir).resolve()
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.token = token or os.environ.get("HF_TOKEN")
+        raw_tok = token if token is not None else os.environ.get("HF_TOKEN")
+        self.token = raw_tok.strip() if isinstance(raw_tok, str) and raw_tok.strip() else None
         self.revision = revision
         self.shard_cache = BoundedShardCache(
             self.cache_dir / "shards",
@@ -120,20 +122,56 @@ class CounterStrikeHub:
         *,
         local_dir: Path | None = None,
         revision: str | None = None,
+        max_retries: int = 8,
     ) -> Path:
-        """Download one file from the HF dataset repo into the local cache."""
+        """Download one file from the HF dataset repo into the local cache with 429/5xx/EIO retry."""
         target_dir = local_dir or self.cache_dir
         eff_rev = revision if revision is not None else self.revision
-        path = Path(
-            hf_hub_download(
-                repo_id=self.repo_id,
-                filename=filename,
-                repo_type="dataset",
-                local_dir=str(target_dir),
-                token=self.token,
-                revision=eff_rev,
-            )
-        )
+        last_err: Exception | None = None
+        path: Path | None = None
+        for attempt in range(max_retries):
+            try:
+                path = Path(
+                    hf_hub_download(
+                        repo_id=self.repo_id,
+                        filename=filename,
+                        repo_type="dataset",
+                        local_dir=str(target_dir),
+                        token=self.token,
+                        revision=eff_rev,
+                    )
+                )
+                break
+            except Exception as exc:
+                last_err = exc
+                msg = str(exc)
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                is_retryable = (
+                    status in (429, 500, 502, 503, 504)
+                    or "429" in msg
+                    or "Too Many Requests" in msg
+                    or isinstance(exc, (OSError, TimeoutError))
+                )
+                if not is_retryable or attempt + 1 >= max_retries:
+                    raise
+                retry_after = None
+                resp = getattr(exc, "response", None)
+                if resp is not None and hasattr(resp, "headers"):
+                    ra = resp.headers.get("Retry-After")
+                    if ra is not None:
+                        try:
+                            retry_after = float(ra)
+                        except ValueError:
+                            retry_after = None
+                wait = (
+                    max(retry_after, 1.0)
+                    if retry_after is not None
+                    else min(120.0, 2.0 * (2**attempt))
+                )
+                time.sleep(wait + random.uniform(0.5, 3.0))
+        if path is None:
+            assert last_err is not None
+            raise last_err
         if filename.endswith(".tar"):
             self.shard_cache.touch(path)
             self.shard_cache.evict_if_needed(keep={path})
@@ -350,7 +388,7 @@ class CounterStrikeHub:
         offset: int,
         length: int,
         *,
-        max_retries: int = 4,
+        max_retries: int = 10,
         timeout: float = 60.0,
     ) -> bytes:
         url = hf_hub_url(
@@ -379,7 +417,21 @@ class CounterStrikeHub:
                 if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 401, 403, 404, 416):
                     raise
                 if attempt + 1 < max_retries:
-                    time.sleep(min(8.0, 0.5 * (2**attempt)))
+                    retry_after: float | None = None
+                    if isinstance(exc, urllib.error.HTTPError) and exc.headers is not None:
+                        ra = exc.headers.get("Retry-After")
+                        if ra is not None:
+                            try:
+                                retry_after = float(ra)
+                            except ValueError:
+                                retry_after = None
+                    if retry_after is not None:
+                        wait = max(retry_after, 1.0)
+                    elif isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+                        wait = min(180.0, 5.0 * (2**attempt))
+                    else:
+                        wait = min(90.0, 1.0 * (2**attempt))
+                    time.sleep(wait + random.uniform(0.5, 3.0))
         assert last_err is not None
         raise last_err
 
