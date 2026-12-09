@@ -36,6 +36,7 @@ The single list of goals for all agent threads. Read it at the start of every tu
   - At about $1.5/hour a fleet box buys roughly 10–13 hours a week, so fleet sessions are short, planned to the minute, highest-value items first, and nothing waits on a running box.
   - Free compute does the rest: Unity for pretraining (loader fix, fast cards with 24 h limits and requeue, 4-GPU training, 12–16 idle GPUs for seeds), the Mac for the sim. No rented CPU box for the sim and no rented GPU box for pretraining.
   - Every rental is logged here with $/hour, start, end and cost.
+  - Rental log, Sim thread: instance 64984342 (`rlgame-sim-cpu`, 96 threads of an EPYC 9684X + RTX 5090, $0.737/hour), created 2026-12-09 20:01 UTC on the coordinator's relayed approval, destroyed 20:04 UTC on the user's correction, confirmed gone with `vastai show instances`. About 3 minutes, of which under 1 running: about $0.04. Nothing was copied to it and nothing was run on it.
 
 ## Audit 2026-12-08: findings and revised order (coordinator)
 
