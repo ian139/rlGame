@@ -208,5 +208,6 @@ def test_opponent_pool_drives_enemies_and_teammates_by_kind() -> None:
     assert (moved[league] < 1.0).all() and not fired[league].any(), "league enemies do what the member says: nothing"
     scripted = enemy & np.isin(kind, [KINDS.index("scripted_v2"), KINDS.index("scripted_v1")])[:, None]
     # A scripted player walks until it has an enemy in view, then stands and shoots.
-    assert ((moved[scripted] > 50.0) | fired[scripted]).mean() > 0.9, "scripted enemies walk or shoot"
-    assert ((moved[:, 1] > 50.0) | fired[:, 1]).mean() > 0.9, "the scripted teammate walks or shoots"
+    acted = (moved > 50.0) | fired | (env.players[:, :, PF["alive"]] == 0)  # the dead stopped early
+    assert acted[scripted].mean() > 0.9, "scripted enemies walk or shoot"
+    assert acted[:, 1].mean() > 0.9, "the scripted teammate walks or shoots"
