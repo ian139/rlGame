@@ -79,3 +79,17 @@ def test_live_policy_refuses_a_checkpoint_from_a_different_observation(tmp_path)
     with pytest.raises(ValueError, match="no observation fingerprint"):
         SimTeacherPolicy(_checkpoint(tmp_path / "bare.pt", None, obs_dim), num_envs=1)
     assert SimTeacherPolicy(tmp_path / "bare.pt", num_envs=1, allow_unverified=True).fingerprint is None
+
+
+def test_nav_hint_schema_does_not_load_against_the_plain_one() -> None:
+    """Schema 4 puts a walking hint where schema 3 has inaccuracy and punch: the two must never mix."""
+    from cs2rl.sim.fingerprint import compute_fingerprint, describe, fingerprint_mismatch
+
+    plain, hint = compute_fingerprint(4), compute_fingerprint(4, nav_hint=2)
+    assert plain["schema"] == 3 and hint["schema"] == 4
+    assert "schema" in fingerprint_mismatch(plain, hint) and "schema" in fingerprint_mismatch(hint, plain)
+    assert fingerprint_mismatch(hint, compute_fingerprint(4, nav_hint=2)) is None
+    assert describe(plain) != describe(hint)
+    # The hint really is in the probe: own features 18, 20, 21 are zero without it.
+    assert np.abs(plain["probe"][..., [18, 20, 21]]).max() == 0.0
+    assert np.abs(hint["probe"][..., [18, 20, 21]]).max() > 0.5

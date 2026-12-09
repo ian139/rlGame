@@ -27,7 +27,13 @@ from cs2rl.sim.assets import CollisionMesh, load_collision_mesh
 from cs2rl.sim.env import OBS_MODES, PF
 
 # Bump when the observation's meaning changes in a way the probe below cannot see.
+# Schema 3: own features 18, 20, 21 are inaccuracy, punch pitch and punch yaw (zero in
+# live-compatible mode). Schema 4 (`nav_hint` on, live-compatible mode only): the same three
+# slots carry the walking hint toward the player's legal goal: sin and cos of the walk
+# point's bearing from the view, and the look point's bearing from the view / 180. A schema-3
+# checkpoint must never be run on a schema-4 observation or the other way round.
 OBS_SCHEMA = 3
+OBS_SCHEMA_NAV_HINT = 4
 TOLERANCE = 2e-3
 PROBE_STEPS = 10
 
@@ -62,7 +68,7 @@ def _probe_players(max_players: int, step: int) -> np.ndarray:
 
 
 def compute_fingerprint(
-    max_players: int, obs_mode: str = "legal", live_compat: bool = True, *, mesh: CollisionMesh | None = None
+    max_players: int, obs_mode: str = "legal", live_compat: bool = True, *, mesh: CollisionMesh | None = None, nav_hint: int = 0
 ) -> dict[str, Any]:
     """The current install's fingerprint for this observation configuration."""
     if obs_mode not in OBS_MODES:
@@ -71,9 +77,15 @@ def compute_fingerprint(
     spawns = np.zeros((1, max_players, 8), dtype=np.float32)
     spawns[0, 0] = (2, 0, 0, 0, 0, 0, 7, 100)
     spawns[0, 1] = (3, 64, 0, 0, 0, 0, 16, 100)
+    if nav_hint:  # the hint walks to the scenario's enemy spawn points, so give the probe real ones
+        spawns[0, 0, 1:4] = _T[0][:3]
+        spawns[0, 1, 1:4] = _CT[0][:3]
     core = _core.SimCore(mesh.triangles, mesh.flags, np.array([[2, 1, 2]], dtype=np.int32), spawns, 1, max_players, 0)
     core.set_param("sim", "obs_mode", float(OBS_MODES.index(obs_mode)))
     core.set_param("sim", "obs_live_compat", float(live_compat))
+    if nav_hint and not live_compat:
+        raise ValueError("the nav hint uses slots that only live-compatible mode leaves free")
+    core.set_param("sim", "obs_nav_hint", float(nav_hint))
     obs = np.zeros((1, max_players, int(core.obs_dim)), dtype=np.float32)
     probe = []
     for step in range(PROBE_STEPS):
@@ -84,7 +96,8 @@ def compute_fingerprint(
     if not np.isfinite(probe_arr).all() or float(np.abs(probe_arr).sum()) == 0.0:
         raise RuntimeError("observation probe is empty or not finite")
     return {
-        "schema": OBS_SCHEMA,
+        "schema": OBS_SCHEMA_NAV_HINT if nav_hint else OBS_SCHEMA,
+        "nav_hint": int(nav_hint),
         "layout": {
             "obs_self": int(_core.OBS_SELF), "obs_other": int(_core.OBS_OTHER), "obs_sound": int(_core.OBS_SOUND),
             "player_feats": int(_core.PLAYER_FEATS), "obs_dim": int(core.obs_dim),
@@ -99,8 +112,8 @@ def compute_fingerprint(
 
 def fingerprint_mismatch(saved: dict[str, Any], current: dict[str, Any]) -> str | None:
     """None when the two fingerprints agree, else a description of what differs."""
-    for key in ("schema", "layout", "max_players", "obs_mode", "live_compat", "mesh_triangles"):
-        if saved.get(key) != current.get(key):
+    for key in ("schema", "nav_hint", "layout", "max_players", "obs_mode", "live_compat", "mesh_triangles"):
+        if saved.get(key, 0 if key == "nav_hint" else None) != current.get(key, 0 if key == "nav_hint" else None):
             return f"{key}: checkpoint has {saved.get(key)!r}, this install has {current.get(key)!r}"
     a, b = np.asarray(saved["probe"]), np.asarray(current["probe"])
     if a.shape != b.shape:

@@ -2,7 +2,7 @@
 """Head-to-head evaluation of a sim agent against policy-driven opponents.
 
 The ego seat is played by `--ego` (a checkpoint from `train_sim_teacher.py`, decoded
-greedily, or `scripted_v2` / `scripted_v1`); every enemy is driven by `--opponent`
+greedily, or `scripted_v3` / `scripted_v2` / `scripted_v1`); every enemy is driven by `--opponent`
 (`scripted_v2`, `scripted_v1`, `fitted`, or a checkpoint) and the ego's teammates by scripted
 v2. Scenarios: eval set v2 and the full rounds. The scenarios are not mirror images, so the
 number to compare an agent with is the same seat played by scripted v2, not 50%.
@@ -35,7 +35,11 @@ _spec = importlib.util.spec_from_file_location("train_sim_teacher", Path(__file_
 _trainer = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_trainer)
 
-SCRIPTED = {"scripted_v2": ScriptedTeacherConfig(aim_height=61.0, version=2), "scripted_v1": ScriptedTeacherConfig(aim_height=61.0)}
+SCRIPTED = {
+    "scripted_v3": ScriptedTeacherConfig(aim_height=61.0, version=3),
+    "scripted_v2": ScriptedTeacherConfig(aim_height=61.0, version=2),
+    "scripted_v1": ScriptedTeacherConfig(aim_height=61.0),
+}
 
 
 def ego_actor(spec: str, env, device: torch.device):
@@ -53,12 +57,13 @@ def ego_actor(spec: str, env, device: torch.device):
     return act
 
 
-def run(ego: str, opponent: str, scenarios, n: int, steps: int, seed: int, device: torch.device) -> dict:
-    cfg = FastSimConfig(num_envs=n, scenarios=scenarios, obs_mode="legal", seed=seed, retakes_as_elimination=True, params={("sim", "obs_live_compat"): 1})
-    if opponent in ("scripted_v2", "scripted_v1", "fitted"):
-        env = OpponentPoolEnv(cfg, {opponent: 1.0}, seed=seed)
+def run(ego: str, opponent: str, scenarios, n: int, steps: int, seed: int, device: torch.device, nav_hint: int = 0, teammates: str = "scripted_v2") -> dict:
+    params = {("sim", "obs_live_compat"): 1, ("sim", "obs_nav_hint"): nav_hint}
+    cfg = FastSimConfig(num_envs=n, scenarios=scenarios, obs_mode="legal", seed=seed, retakes_as_elimination=True, params=params)
+    if opponent in (*SCRIPTED, "fitted"):
+        env = OpponentPoolEnv(cfg, {opponent: 1.0}, seed=seed, teammates=teammates)
     else:
-        env = OpponentPoolEnv(cfg, {"league": 1.0}, seed=seed)
+        env = OpponentPoolEnv(cfg, {"league": 1.0}, seed=seed, teammates=teammates)
         env.set_league([_trainer.greedy_actor(_trainer.load_teacher(opponent, device), device)])
     space = ActionSpace()
     act = ego_actor(ego, env, device)
@@ -66,7 +71,8 @@ def run(ego: str, opponent: str, scenarios, n: int, steps: int, seed: int, devic
     tally = np.zeros((len(scenarios), 3), dtype=np.int64)  # win, loss, timeout
     length = np.zeros(len(scenarios))
     age = np.zeros(n, dtype=np.int64)
-    rec: dict[str, list[np.ndarray]] = {k: [] for k in ("yaw_view", "yaw_noview", "move", "speed", "fire")}
+    rec: dict[str, list[np.ndarray]] = {k: [] for k in ("yaw_view", "yaw_noview", "move", "speed", "fire", "goal")}
+    goal = np.zeros(n, dtype=np.uint8)
     for _ in range(steps):
         sc = env.globals[:, GF["scenario"]].astype(int).copy()
         ego_team = env.globals[:, GF["ego_team"]].copy()
@@ -79,6 +85,8 @@ def run(ego: str, opponent: str, scenarios, n: int, steps: int, seed: int, devic
         rec["yaw_noview"].append(dy[alive & ~seen])
         rec["move"].append(a["buttons"][alive, :4].any(axis=1))
         rec["fire"].append(a["buttons"][alive, 7] > 0.5)
+        env.core.ego_goal_kinds(goal)
+        rec["goal"].append(goal[alive & ~seen].copy())
         rec["speed"].append(np.hypot(me[alive, PF["vel"]], me[alive, PF["vel"] + 1]))
         obs, _, term, trunc, _ = env.step(a)
         age += 1
@@ -105,6 +113,8 @@ def run(ego: str, opponent: str, scenarios, n: int, steps: int, seed: int, devic
         "yaw_in_view_p50_p90_p99": [float(np.percentile(r["yaw_view"], q)) for q in (50, 90, 99)],
         "yaw_no_view_p50_p90_p99": [float(np.percentile(r["yaw_noview"], q)) for q in (50, 90, 99)],
         "spin_share_no_view": float((r["yaw_noview"] > 40.0).mean()),
+        # Where the ego's legal goal comes from on steps with no enemy in view: remembered sighting or sound, scenario enemy spawn, fixed map point.
+        "legal_goal_source_no_view": {k: float((r["goal"] == i).mean()) for i, k in ((1, "memory"), (2, "enemy_spawn"), (3, "map_point"))},
     }  # fmt: skip
     if min(t.sum() for t in tally) == 0:
         raise RuntimeError("a scenario finished no episode; raise --steps")
@@ -115,6 +125,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ego", action="append", required=True, help="checkpoint, scripted_v2 or scripted_v1 (repeatable)")
     ap.add_argument("--opponent", action="append", default=[], help="scripted_v2 (default), scripted_v1, fitted or a checkpoint (repeatable)")
+    ap.add_argument("--nav-hint", type=int, default=0, help="observation schema 4 (for agents trained with it); 2 when a checkpoint is the opponent")
+    ap.add_argument("--teammates", default="scripted_v2")
     ap.add_argument("--envs", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=10_000)
@@ -126,7 +138,7 @@ def main() -> None:
     rows = []
     for opp in args.opponent or ["scripted_v2"]:
         for ego in args.ego:
-            r = run(ego, opp, scenarios, args.envs, args.steps, args.seed, device)
+            r = run(ego, opp, scenarios, args.envs, args.steps, args.seed, device, args.nav_hint, args.teammates)
             rows.append(r)
             y, z = r["yaw_in_view_p50_p90_p99"], r["yaw_no_view_p50_p90_p99"]
             print(
@@ -134,6 +146,8 @@ def main() -> None:
                 f"timeouts {100 * r['timeout_rate']:.1f}%\n  move key {r['move_key_share']:.2f}, median speed {r['speed_median']:.0f} u/s, fire key {r['fire_key_share']:.2f}; "
                 f"yaw in view {y[0]:.2f}/{y[1]:.2f}/{y[2]:.1f}, no enemy in view {z[0]:.2f}/{z[1]:.2f}/{z[2]:.1f}, near-maximum turns with no enemy in view {100 * r['spin_share_no_view']:.1f}%"
             )
+            g = r["legal_goal_source_no_view"]
+            print(f"  legal goal source with no enemy in view: memory {g['memory']:.2f}, enemy spawn {g['enemy_spawn']:.2f}, map point {g['map_point']:.2f}")
             print("  " + "  ".join(f"{k.replace('dust2_', '').replace('sim_', '')} {100 * v['win']:.0f}" for k, v in r["per_scenario"].items()), flush=True)
     if args.json:
         Path(args.json).write_text(json.dumps(rows, indent=1))

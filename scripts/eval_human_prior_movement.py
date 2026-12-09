@@ -139,9 +139,9 @@ def main() -> None:
 
     if not args.skip_references:
         go("idle", lambda obs, done: (np.zeros(n, np.float32), np.zeros(n, np.float32), np.zeros((n, len(TRAINABLE_BUTTONS)), dtype=bool)))
-        cfg = ScriptedTeacherConfig(aim_height=61.0, version=2)
+        def teacher(still: bool, version: int = 2):
+            cfg = ScriptedTeacherConfig(aim_height=61.0, version=version)
 
-        def teacher(still: bool):
             def act(obs: np.ndarray, done: np.ndarray):
                 lab = scripted_labels(env, space, cfg)
                 btn = lab["buttons"][:, TRAINABLE_BUTTONS] > 0.5
@@ -151,6 +151,7 @@ def main() -> None:
 
             return act
 
+        go("scripted_v3", teacher(False, 3))
         go("scripted_v2", teacher(False))
         go("scripted_v2_still", teacher(True))
     for name, path in (p.split("=", 1) for p in args.policy):

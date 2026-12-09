@@ -27,6 +27,12 @@ human play (most steps no turn, a tail of large ones), and what it aims at:
 
 What is left that a student cannot infer: with no enemy in view it walks toward the nearest
 enemy's true position, and its view follows that direction of travel.
+
+Version 3 is version 2 without that: it walks to its legal goal (the simulator's
+`legal_goal`): the most recent place its team saw, or it heard, a living enemy, unless it
+has already walked there and found nobody; else the scenario's enemy spawn points and then
+a fixed list of map points (A site, B site, mid, CT spawn, T spawn), moving on each time one
+is reached. Everything it does follows from what a player knows.
 - It aims at the first part of the enemy in its clear sight (head, chest, knees, then the
   body's edge) instead of always at `aim_height`, which can be behind cover.
 - Every turn is an exact action-space bin (walking rounds toward zero so it cannot
@@ -118,7 +124,7 @@ def scripted_action(env: FastSimVecEnv, cfg: ScriptedTeacherConfig | None = None
     if cfg.version >= 2:
         look = np.zeros((env.num_envs, 3), dtype=np.float32)
         aim = np.zeros((env.num_envs, env.max_players, 3), dtype=np.float32)
-        env.core.ego_routes(waypoint, look)
+        env.core.ego_routes(waypoint, look, legal=cfg.version >= 3)
         env.core.ego_aim_points(aim, cfg.aim_first)
     else:
         env.core.ego_waypoints(waypoint)
@@ -298,7 +304,7 @@ def scripted_action_for_slot(env: FastSimVecEnv, slot: int, cfg: ScriptedTeacher
         los |= ((old >> j) & 1) << k
     walk = np.zeros((n, 3), dtype=np.float32)
     look = np.zeros((n, 3), dtype=np.float32)
-    env.core.ego_routes(walk, look, slot=slot)
+    env.core.ego_routes(walk, look, slot=slot, legal=cfg.version >= 3)
     aim = None
     if cfg.version >= 2:
         aim = np.zeros((n, p, 3), dtype=np.float32)

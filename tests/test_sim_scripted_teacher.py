@@ -188,7 +188,7 @@ def test_opponent_pool_drives_enemies_and_teammates_by_kind() -> None:
 
     env.set_league([member])
     env.reset(4)
-    assert set(env.kind.tolist()) == set(range(len(KINDS))), "24 envs should draw all four kinds"
+    assert set(env.kind.tolist()) == {KINDS.index(k) for k in ("fitted", "scripted_v2", "scripted_v1", "league")}, "24 envs should draw all four kinds"
     kind = env.kind.copy()
     team = env.players[:, :, PF["team"]]
     enemy = team != team[:, :1]
@@ -207,7 +207,45 @@ def test_opponent_pool_drives_enemies_and_teammates_by_kind() -> None:
     assert calls and all(shape[1] == env.obs_dim for shape in calls)
     assert (moved[league] < 1.0).all() and not fired[league].any(), "league enemies do what the member says: nothing"
     scripted = enemy & np.isin(kind, [KINDS.index("scripted_v2"), KINDS.index("scripted_v1")])[:, None]
+    assert scripted.any() and league.any()
     # A scripted player walks until it has an enemy in view, then stands and shoots.
     acted = (moved > 50.0) | fired | (env.players[:, :, PF["alive"]] == 0)  # the dead stopped early
     assert acted[scripted].mean() > 0.9, "scripted enemies walk or shoot"
     assert acted[:, 1].mean() > 0.9, "the scripted teammate walks or shoots"
+
+
+def test_version3_walks_to_a_legal_goal_and_the_nav_hint_points_along_it() -> None:
+    """Version 3 never uses an unseen enemy's position: moving the enemy changes nothing until it is seen or heard."""
+    names = ("dust2_mid_doors_duel_ct",)  # the two start out of each other's sight
+    params = {("bot", "reaction_time"): 1e9, ("bot", "move_mode"): 0, ("sim", "obs_live_compat"): 1, ("sim", "obs_nav_hint"): 1, ("sim", "hear_step_radius"): 0.0}
+    v3 = ScriptedTeacherConfig(aim_height=61.0, version=3)
+    acts = {}
+    for label, shift in (("there", 0.0), ("moved", 150.0)):
+        env = FastSimVecEnv(FastSimConfig(num_envs=2, scenario_names=names, obs_mode="legal", seed=2, auto_reset=False, params=params))
+        obs, _ = env.reset(2)
+        assert (env.players[:, 0, PF["los_mask"]] == 0).all()
+        env.set_controlled_slots([0, 1])
+        seq, hints, kinds = [], [], np.zeros(2, np.uint8)
+        for _ in range(20):
+            if (env.players[:, 0, PF["los_mask"]] != 0).any():
+                break  # compared only while the enemy is out of sight
+            a = scripted_action(env, v3)
+            env.core.ego_goal_kinds(kinds)
+            assert (kinds == 2).all(), "nothing seen or heard yet: the goal is the enemy's spawn point"
+            seq.append(np.concatenate([a["delta_yaw"], a["delta_pitch"], a["buttons"].ravel()]))
+            hints.append(obs[:, [18, 20, 21]].copy())
+            # The enemy (slot 1) side-steps out of sight in one run and stands still in the other.
+            both = {k: np.zeros((2, 2) + v.shape[1:], np.float32) for k, v in a.items()}
+            for k in a:
+                both[k][:, 0] = a[k]
+            both["buttons"][:, 1, 2] = shift > 0
+            obs, *_ = env.step(both)
+        acts[label] = np.stack(seq)
+        hint = np.stack(hints)
+        # The hint is a unit bearing to the walk point; walking forward means it points ahead.
+        norm = np.hypot(hint[..., 0], hint[..., 1])
+        assert len(hint) >= 6 and np.allclose(norm[2:], 1.0, atol=1e-4) and (hint[3:, :, 1] > 0.7).all()
+    steps = min(len(acts["there"]), len(acts["moved"]))
+    assert steps >= 6
+    np.testing.assert_array_equal(acts["there"][:steps], acts["moved"][:steps])
+    assert acts["there"].any()

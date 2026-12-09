@@ -97,6 +97,18 @@ pub const SOUND_SECTORS: usize = 8;
 pub const SOUND_RANGES: usize = 3;
 pub const OBS_SOUND: usize = SOUND_SECTORS * SOUND_RANGES * 2;
 
+/// A goal counts as reached within this distance (u, horizontal).
+const GOAL_REACHED: f32 = 160.0;
+/// Dust2 places a player checks once the enemy's spawn points turned out empty (feet
+/// positions): A site, B site, mid, CT spawn, T spawn. The only map the sim has.
+const MAP_POINTS: [V3; 5] = [
+    V3 { x: 1112.0, y: 2480.0, z: 97.0 },
+    V3 { x: -1536.0, y: 2680.0, z: 1.0 },
+    V3 { x: -360.0, y: 1320.0, z: -116.0 },
+    V3 { x: 382.0, y: 2102.0, z: -109.0 },
+    V3 { x: -822.0, y: -796.0, z: 151.0 },
+];
+
 pub fn obs_dim(pmax: usize) -> usize {
     OBS_SELF + (pmax - 1) * OBS_OTHER + OBS_SOUND
 }
@@ -164,6 +176,11 @@ pub struct SimParams {
     /// punch, tagging slowdown). A teacher meant to label live states must be trained with
     /// this on, so its inputs are the same in the sim and on the fleet.
     pub obs_live_compat: bool,
+    /// Observation schema 4 (needs `obs_live_compat`): own features 18, 20 and 21, which
+    /// live-compatible mode leaves at zero, carry a walking hint toward the player's legal
+    /// goal (`legal_goal`): sin and cos of the walk point's bearing from the view, and the
+    /// look point's bearing from the view / 180. 1 = for slot 0 only, 2 = for every player.
+    pub obs_nav_hint: u32,
     /// Potential-based shaping for the ego: reward += coef * (gamma * phi' - phi) with
     /// phi = -(walking distance to the nearest living enemy, capped at `nav_shaping_cap`) and
     /// phi = 0 after termination. 0 disables it. It uses true enemy positions (privileged),
@@ -200,6 +217,7 @@ impl Default for SimParams {
             spawn_deploy: true,
             arm_radius_scale: 1.0,
             obs_live_compat: false,
+            obs_nav_hint: 0,
             nav_shaping_coef: 0.0,
             nav_shaping_gamma: 0.995,
             nav_shaping_cap: 4000.0,
@@ -369,6 +387,10 @@ pub struct Env {
     /// placed it (listener position + sector centre direction * range band centre).
     heard_time: [[f32; MAXP]; MAXP],
     heard_pos: [[V3; MAXP]; MAXP],
+    /// Legal goal state per player (`legal_goal`): sightings and sounds up to this time have
+    /// been walked to and found empty, and how many fallback points have been visited.
+    goal_cutoff: [f32; MAXP],
+    goal_stage: [u8; MAXP],
     rng_ctr: u64,
     /// Shaping potential of the current state (see `SimParams::nav_shaping_coef`).
     phi: f32,
@@ -509,6 +531,8 @@ impl BatchEnv {
                 seen_pos: [[V3::ZERO; MAXP]; 2],
                 heard_time: [[-1.0; MAXP]; MAXP],
                 heard_pos: [[V3::ZERO; MAXP]; MAXP],
+                goal_cutoff: [-1.0; MAXP],
+                goal_stage: [0; MAXP],
                 rng_ctr: 0,
                 phi: 0.0,
                 ext_max_steps: 0,
@@ -563,17 +587,22 @@ impl BatchEnv {
     }
 
     /// Walk point and look point (`Nav::route`) from the player in `slot` of each env toward
-    /// its nearest living enemy, `[B, 3]` each. With no path both are the enemy's position;
+    /// its nearest living enemy (or, with `legal`, toward its `legal_goal`), `[B, 3]` each.
+    /// With no path both are the goal's position;
     /// with no enemy (or an empty or dead slot), the player's own.
-    pub fn slot_routes(&self, slot: usize, lookahead: usize, look_nodes: usize, walk: &mut [f32], look: &mut [f32]) {
+    pub fn slot_routes(&self, slot: usize, legal: bool, lookahead: usize, look_nodes: usize, walk: &mut [f32], look: &mut [f32]) {
         let nav = self.nav();
         self.envs.par_iter().zip(walk.par_chunks_mut(3)).zip(look.par_chunks_mut(3)).for_each(|((e, w), l)| {
             let me = &e.players[slot.min(e.players.len() - 1)];
-            let goal = (0..e.n)
-                .map(|j| &e.players[j])
-                .filter(|q| slot < e.n && me.alive && q.alive && q.team != me.team)
-                .map(|q| q.mv.pos)
-                .min_by(|a, b| (*a - me.mv.pos).len().total_cmp(&(*b - me.mv.pos).len()));
+            let goal = if legal {
+                self.legal_goal(e, slot)
+            } else {
+                (0..e.n)
+                    .map(|j| &e.players[j])
+                    .filter(|q| slot < e.n && me.alive && q.alive && q.team != me.team)
+                    .map(|q| q.mv.pos)
+                    .min_by(|a, b| (*a - me.mv.pos).len().total_cmp(&(*b - me.mv.pos).len()))
+            };
             let (wp, lp) = match goal {
                 Some(g) => nav.route(&self.world, me.mv.pos, g, lookahead, look_nodes).unwrap_or((g, g)),
                 None => (me.mv.pos, me.mv.pos),
@@ -632,6 +661,8 @@ impl BatchEnv {
                         e.seen_time = [[-1.0; MAXP]; 2];
                         e.seen_pos = [[V3::ZERO; MAXP]; 2];
                         e.heard_time = [[-1.0; MAXP]; MAXP];
+                        e.goal_cutoff = [-1.0; MAXP];
+                        e.goal_stage = [0; MAXP];
                     }
                     e.step = m[0].max(0.0) as u32;
                     e.tick = e.step as u64 * this.sp.ticks_per_step as u64;
@@ -859,6 +890,8 @@ impl BatchEnv {
         e.seen_time = [[-1.0; MAXP]; 2];
         e.seen_pos = [[V3::ZERO; MAXP]; 2];
         e.heard_time = [[-1.0; MAXP]; MAXP];
+        e.goal_cutoff = [-1.0; MAXP];
+        e.goal_stage = [0; MAXP];
         for i in 0..MAXP {
             e.players[i] = blank_player();
         }
@@ -1124,6 +1157,7 @@ impl BatchEnv {
         e.step += 1;
         self.update_visibility(e);
         self.update_heard(e);
+        self.update_goals(e);
     }
 
     fn apply_hit(&self, e: &mut Env, i: usize, j: usize, hitgroup: u8, dist: f32) {
@@ -1290,6 +1324,75 @@ impl BatchEnv {
     /// Record where each living player last heard each enemy, from this step's cues. The
     /// stored position is what the quantised cue says (sector centre, range band centre),
     /// not the enemy's true position.
+    /// Where player `k` is heading, from what a player knows: the most recent position at
+    /// which its team saw, or it heard, a living enemy (unless that spot was already walked
+    /// to and found empty); else the scenario's enemy spawn points in slot order and then
+    /// `MAP_POINTS`, moving on each time one is reached. None for a dead or empty slot.
+    fn legal_goal(&self, e: &Env, k: usize) -> Option<V3> {
+        self.legal_goal_kind(e, k).map(|(pos, _)| pos)
+    }
+
+    /// `legal_goal` with where it came from: 1 a remembered sighting or sound, 2 an enemy
+    /// spawn point of the scenario, 3 one of `MAP_POINTS`.
+    fn legal_goal_kind(&self, e: &Env, k: usize) -> Option<(V3, u8)> {
+        if k >= e.n || !e.players[k].alive {
+            return None;
+        }
+        let me = &e.players[k];
+        let t = team_idx(me.team);
+        let mut best: Option<(f32, V3)> = None;
+        for j in 0..e.n {
+            if !e.players[j].alive || e.players[j].team == me.team {
+                continue;
+            }
+            for (time, pos) in [(e.seen_time[t][j], e.seen_pos[t][j]), (e.heard_time[k][j], e.heard_pos[k][j])] {
+                if time > e.goal_cutoff[k] && time >= 0.0 && best.map_or(true, |(bt, _)| time > bt) {
+                    best = Some((time, pos));
+                }
+            }
+        }
+        if let Some((_, pos)) = best {
+            return Some((pos, 1));
+        }
+        let sc = &self.scenarios[e.scenario];
+        let spawns: Vec<V3> = sc.spawns.iter().filter(|sp| sp.team != me.team).map(|sp| sp.pos).collect();
+        let stage = e.goal_stage[k] as usize % (spawns.len() + MAP_POINTS.len());
+        Some(if stage < spawns.len() { (spawns[stage], 2) } else { (MAP_POINTS[stage - spawns.len()], 3) })
+    }
+
+    /// Per env, where the ego's legal goal comes from (`legal_goal_kind`; 0 = no goal).
+    pub fn ego_goal_kinds(&self, out: &mut [u8]) {
+        for (e, o) in self.envs.iter().zip(out.iter_mut()) {
+            *o = self.legal_goal_kind(e, 0).map_or(0, |(_, kind)| kind);
+        }
+    }
+
+    /// Advance each player's goal state: a goal that has been reached and looked at is
+    /// spent (a remembered position is forgotten, a fallback point gives way to the next).
+    fn update_goals(&self, e: &mut Env) {
+        let now = e.tick as f32 * self.sp.tick_dt;
+        for k in 0..e.n {
+            let Some(goal) = self.legal_goal(e, k) else { continue };
+            let me = &e.players[k];
+            // Reached: close to it and with a clear line to the spot at standing eye height (or
+            // standing on it), so a goal round a corner is not ticked off through the wall.
+            let dist = (goal - me.mv.pos).len2d();
+            let up = v3(0.0, 0.0, 64.0);
+            if dist > GOAL_REACHED || (dist > 48.0 && self.world.occluded(self.eye(me), goal + up, BLOCK_VISION)) {
+                continue;
+            }
+            let t = team_idx(me.team);
+            let remembered = (0..e.n).any(|j| {
+                e.players[j].alive && e.players[j].team != me.team && (e.seen_time[t][j] > e.goal_cutoff[k] || e.heard_time[k][j] > e.goal_cutoff[k])
+            });
+            if remembered {
+                e.goal_cutoff[k] = now;
+            } else {
+                e.goal_stage[k] = e.goal_stage[k].wrapping_add(1);
+            }
+        }
+    }
+
     fn update_heard(&self, e: &mut Env) {
         let now = e.tick as f32 * self.sp.tick_dt;
         for k in 0..e.n {
@@ -1606,6 +1709,18 @@ impl BatchEnv {
             o[17] = me.ws.reloading as u8 as f32;
             if self.sp.obs_live_compat {
                 o[19] = 1.0;
+                if self.sp.obs_nav_hint >= 2 || (self.sp.obs_nav_hint == 1 && k == 0) {
+                    if let Some((walk, look)) = self.legal_goal(e, k).and_then(|g| self.nav().route(&self.world, me.mv.pos, g, 3, 48)) {
+                        let rel = |p: V3| ((p.y - me.mv.pos.y).atan2(p.x - me.mv.pos.x).to_degrees() - me.yaw).to_radians();
+                        if (walk - me.mv.pos).len2d() > 8.0 {
+                            o[18] = rel(walk).sin();
+                            o[20] = rel(walk).cos();
+                        }
+                        if (look - me.mv.pos).len2d() > 48.0 {
+                            o[21] = wrap_deg(rel(look).to_degrees()) / 180.0;
+                        }
+                    }
+                }
             } else {
                 o[18] = (me.inaccuracy * 20.0).min(1.0);
                 o[19] = me.mv.vel_modifier;
@@ -1848,7 +1963,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     ticks_per_step, tick_dt, mouse_count_deg, mouse_delay_ticks, key_delay_ticks, spawn_armor,
     spawn_helmet, ff_damage_scale, spot_fov_half_deg, spot_max_dist, terminate_on_ego_death,
     spawn_jitter_pos, spawn_jitter_yaw, obs_mode, hear_step_radius, hear_shot_radius,
-    assist_damage, auto_reset, spawn_deploy, arm_radius_scale, obs_live_compat,
+    assist_damage, auto_reset, spawn_deploy, arm_radius_scale, obs_live_compat, obs_nav_hint,
     nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty,
 ]);
 

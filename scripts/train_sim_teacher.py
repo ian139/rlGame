@@ -252,6 +252,7 @@ def main() -> None:
     ap.add_argument("--obs-mode", choices=["privileged", "legal"], default="privileged")
     ap.add_argument("--asym-critic", action="store_true", help="critic sees privileged state, actor the observation")
     ap.add_argument("--live-compat", action="store_true", help="blank features a live snapshot cannot supply")
+    ap.add_argument("--nav-hint", type=int, default=0, choices=[0, 1, 2], help="observation schema 4: walking hint toward the legal goal for the ego (1) or every player (2); needs --live-compat")
     ap.add_argument("--max-env-steps", type=float, default=float("inf"))
     ap.add_argument("--nav-shaping-coef", type=float, default=0.0, help="potential-based shaping on walking distance to the nearest enemy (per unit)")
     ap.add_argument("--timeout-penalty", type=float, default=0.0, help="reward added when the episode hits its step limit")
@@ -313,6 +314,8 @@ def main() -> None:
         eval_names = names
     short_names = tuple(n for n in names if n not in eval_names)
     params = {("sim", "obs_live_compat"): 1.0} if args.live_compat else {}
+    if args.nav_hint:
+        params[("sim", "obs_nav_hint")] = float(args.nav_hint)
     if args.timeout_penalty:
         params[("sim", "timeout_penalty")] = args.timeout_penalty
     if args.spawn_jitter_yaw:
@@ -352,7 +355,7 @@ def main() -> None:
 
     eval_steps = 1500 if args.kind in ("full", "fullevalv2") else 400
     # Stored in every checkpoint so a labelling install can prove it builds the same observation.
-    fingerprint = compute_fingerprint(env.max_players, args.obs_mode, args.live_compat)
+    fingerprint = compute_fingerprint(env.max_players, args.obs_mode, args.live_compat, nav_hint=args.nav_hint)
     baseline = evaluate(env, policy, device, eval_steps, 10_000, eval_names)
     print(f"untrained policy: {baseline}", flush=True)
     log = (out / "metrics.jsonl").open("w")
