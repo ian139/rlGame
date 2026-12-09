@@ -485,14 +485,17 @@ class TeacherEvalRunner:
 
 
 class SimTeacherEvalRunner:
-    """Legal sim-trained teacher runner (`--ckpt-a sim_teacher:<path>`) via `SimTeacherPolicy`."""
+    """Sim-bridge teacher runner (`sim_teacher:<path>` or `sim_scripted`) via `live_teacher`."""
 
-    def __init__(self, vec_env: Any, ckpt_path: str) -> None:
-        from cs2rl.sim.live_teacher import SimTeacherPolicy
+    def __init__(self, vec_env: Any, ckpt_path: str | None) -> None:
+        from cs2rl.sim.live_teacher import ScriptedSimTeacherPolicy, SimTeacherPolicy
 
         self.vec_env = vec_env
         self.num_envs = len(vec_env.envs)
-        self.policy = SimTeacherPolicy(ckpt_path, num_envs=self.num_envs)
+        if ckpt_path is None:
+            self.policy: Any = ScriptedSimTeacherPolicy(num_envs=self.num_envs, max_players=6)
+        else:
+            self.policy = SimTeacherPolicy(ckpt_path, num_envs=self.num_envs)
 
     def evaluate_fast_slice(
         self,
@@ -742,6 +745,8 @@ def main() -> None:
             return TeacherEvalRunner(vec_env, allow_occluded_oracle=False)
         if ckpt == "teacher:occluded":
             return TeacherEvalRunner(vec_env, allow_occluded_oracle=True)
+        if ckpt == "sim_scripted":
+            return SimTeacherEvalRunner(vec_env, None)
         if ckpt.startswith("sim_teacher:"):
             return SimTeacherEvalRunner(vec_env, ckpt.split(":", 1)[1])
         ppo_cfg = OnlinePPOConfig(

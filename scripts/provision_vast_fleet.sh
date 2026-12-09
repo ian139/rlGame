@@ -86,7 +86,8 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 cd /root/rlGame/rust/cs2sim_core
 VIRTUAL_ENV=/root/rlGame/.venv /root/rlGame/.venv/bin/maturin develop --release
 cd /root/rlGame
-PYTHONPATH=src .venv/bin/pytest tests/test_sim_nav.py -v
+PYTHONPATH=src .venv/bin/pytest tests/test_sim_bridge.py tests/test_sim_fingerprint.py tests/test_sim_nav.py -v
+PYTHONPATH=src .venv/bin/python -m cs2rl.sim.fingerprint --show --max-players 6
 '
 
 echo "=== [4/6] Stream Steam auth backup over SSH stdin (no tarball saved on remote) ==="

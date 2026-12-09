@@ -25,6 +25,7 @@ import torch.nn as nn
 
 from cs2rl.live.protocol import LiveServerSnapshot
 from cs2rl.sim.bridge import LiveObsBridge
+from cs2rl.sim.fingerprint import compute_fingerprint, describe, fingerprint_mismatch
 
 TRAINABLE_BUTTONS = (0, 1, 2, 3, 4, 5, 6, 7, 9)  # as scripts/train_sim_teacher.py
 SPAWN_MATCH_RADIUS = 48.0
@@ -56,8 +57,16 @@ def scenario_participants(snapshot: LiveServerSnapshot, scenario: Any, ego_slot:
 
 
 class SimTeacherPolicy:
-    def __init__(self, checkpoint: str | Path, num_envs: int, *, max_players: int | None = None, obs_mode: str = "legal") -> None:
-        ckpt = torch.load(checkpoint, map_location="cpu")
+    def __init__(
+        self,
+        checkpoint: str | Path,
+        num_envs: int,
+        *,
+        max_players: int | None = None,
+        obs_mode: str = "legal",
+        allow_unverified: bool = False,
+    ) -> None:
+        ckpt = torch.load(checkpoint, map_location="cpu", weights_only=False)
         obs_dim = int(ckpt["obs_dim"])
         # Observation = 24 own + 20 per other player + 48 sound features.
         inferred = (obs_dim - 24 - 48) // 20 + 1
@@ -69,6 +78,24 @@ class SimTeacherPolicy:
         self.net = _TeacherNet(obs_dim, state["trunk.0.weight"].shape[0])
         self.net.load_state_dict(state)
         self.net.eval()
+        # The observation this install builds must be the one the teacher was trained on.
+        saved = ckpt.get("obs_fingerprint")
+        if saved is None:
+            if not allow_unverified:
+                raise ValueError(
+                    f"{checkpoint} carries no observation fingerprint; stamp it on the install it was trained with "
+                    "(python -m cs2rl.sim.fingerprint --stamp <ckpt>) or pass allow_unverified=True"
+                )
+            self.fingerprint = None
+        else:
+            current = compute_fingerprint(self.max_players, obs_mode, True, mesh=None)
+            problem = fingerprint_mismatch(saved, current)
+            if problem is not None:
+                raise ValueError(
+                    f"{checkpoint} was trained with a different observation than this install builds ({problem}). "
+                    "Use the simulator code, Rust build and collision mesh it was trained with."
+                )
+            self.fingerprint = describe(current)
         self.num_envs = int(num_envs)
         self._scenario: list[Any] = [None] * self.num_envs
         self._step = [0] * self.num_envs
@@ -116,6 +143,84 @@ class SimTeacherPolicy:
             buttons = np.zeros(12, dtype=np.float32)
             buttons[list(TRAINABLE_BUTTONS)] = btn[k]
             out[w] = {"pitch_bin": int(pitch[k]), "yaw_bin": int(yaw[k]), "buttons": buttons, "weapon_class": 0}
+            self._step[w] += 1
+            self._new[w] = False
+        return out
+
+
+class ScriptedSimTeacherPolicy:
+    """The scripted sim teacher (`cs2rl.sim.scripted_teacher`) acting on live snapshots.
+
+    Same interface as `SimTeacherPolicy`. It is the control for a live trial: no learned
+    policy, only the bridge's state conversion, the simulator's line-of-sight rule, the walk
+    graph and the action encoding. Walks toward the nearest living enemy along the walk graph
+    when none is in its own line of sight (privileged, like the live scripted teacher), else
+    stops, turns toward the head and fires when on target.
+    """
+
+    def __init__(self, num_envs: int, *, max_players: int = 6, aim_height: float = 61.0) -> None:
+        from cs2rl.models.action_space import ActionSpace
+        from cs2rl.sim.nav import get_navigator
+        from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig
+
+        self.max_players = int(max_players)
+        self.num_envs = int(num_envs)
+        self.bridge = LiveObsBridge(num_envs, self.max_players, obs_mode="legal")
+        self.nav = get_navigator()
+        self.space = ActionSpace()
+        self.cfg = ScriptedTeacherConfig(aim_height=aim_height)
+        self._scenario: list[Any] = [None] * self.num_envs
+        self._step = [0] * self.num_envs
+        self._new = [True] * self.num_envs
+        self._masks = np.zeros((self.num_envs, self.max_players, 2), dtype=np.int32)
+
+    start_episode = SimTeacherPolicy.start_episode
+    act = SimTeacherPolicy.act
+
+    def act_batch(self, requests: dict[int, tuple[LiveServerSnapshot, int]]) -> dict[int, dict[str, Any]]:
+        from cs2rl.sim.env import PF
+        from cs2rl.sim.scripted_teacher import scripted_action_arrays
+
+        for w in requests:
+            if self._scenario[w] is None:
+                raise ValueError(f"env {w}: start_episode was not called")
+        active = sorted(requests)
+        parts = [
+            scenario_participants(requests[w][0], self._scenario[w], int(requests[w][1])) if self._new[w] else None
+            for w in active
+        ]
+        self.bridge.observe_subset(
+            active,
+            [requests[w][0] for w in active],
+            [int(requests[w][1]) for w in active],
+            [self._step[w] for w in active],
+            [int(self._scenario[w].max_steps) for w in active],
+            [self._new[w] for w in active],
+            parts,
+        )
+        self.bridge.core.visibility_masks(self._masks)
+        players = self.bridge._players[active]
+        los = self._masks[active, 0, 0].astype(np.int64)
+        waypoint = players[:, 0, PF["pos"] : PF["pos"] + 3].copy()
+        for k in range(len(active)):
+            me = players[k, 0]
+            foes = (players[k, :, PF["alive"]] > 0) & (players[k, :, PF["active"]] > 0) & (players[k, :, PF["team"]] != me[PF["team"]])
+            if not foes.any():
+                continue
+            pos = players[k, :, PF["pos"] : PF["pos"] + 3]
+            j = int(np.where(foes, np.linalg.norm(pos - pos[0], axis=1), np.inf).argmin())
+            goal = tuple(float(v) for v in pos[j])
+            w = self.nav.waypoint(tuple(float(v) for v in pos[0]), goal, 3)
+            waypoint[k] = w if w is not None else goal  # off the graph: straight at the enemy
+        act = scripted_action_arrays(players, los, waypoint, self.cfg)
+        out: dict[int, dict[str, Any]] = {}
+        for k, w in enumerate(active):
+            out[w] = {
+                "pitch_bin": int(self.space.quantize_pitch(act["delta_pitch"][k : k + 1])[0]),
+                "yaw_bin": int(self.space.quantize_yaw(act["delta_yaw"][k : k + 1])[0]),
+                "buttons": act["buttons"][k].astype(np.float32),
+                "weapon_class": 0,
+            }
             self._step[w] += 1
             self._new[w] = False
         return out
