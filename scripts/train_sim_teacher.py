@@ -247,6 +247,7 @@ def main() -> None:
     ap.add_argument("--arch", choices=["mlp", "set"], default="mlp", help="set = set encoder over the other players (2-10 players with one policy)")
     ap.add_argument("--opponents", default="", help="enemy mix by episode, e.g. scripted_v2:0.4,scripted_v1:0.2,league:0.3,fitted:0.1 (empty = the fitted bot only)")
     ap.add_argument("--teammates", choices=["fitted", "scripted_v2", "scripted_v1"], default="scripted_v2", help="with --opponents: who drives the ego's teammates")
+    ap.add_argument("--fight-weight", type=float, default=1.0, help="imitation loss weight of steps whose observation shows a visible enemy (walking steps weigh 1)")
     ap.add_argument("--league-every", type=int, default=50, help="PPO updates between league snapshots of the learner")
     ap.add_argument("--league-size", type=int, default=6, help="most recent snapshots kept as opponents")
     ap.add_argument("--obs-mode", choices=["privileged", "legal"], default="privileged")
@@ -503,9 +504,13 @@ def main() -> None:
                 m_own = own[mb].float()
                 n_own = m_own.sum().clamp_min(1.0)
                 vloss = 0.5 * ((val - f_ret[mb]).pow(2) * m_own).sum() / n_own
+                # Imitation weight: fights are a small share of steps and need the finest aim.
+                # Other-player blocks are 20 wide: [1] is_enemy, [3] visible.
+                blocks = f_obs[mb][:, 24:-48].reshape(len(mb), -1, 20)
+                w_im = 1.0 + (args.fight_weight - 1.0) * ((blocks[:, :, 1] > 0.5) & (blocks[:, :, 3] > 0.5)).any(dim=1).float()
                 if warm:
                     # Imitation: maximise the likelihood of the scripted teacher's action.
-                    loss = -logp.mean() + 0.5 * vloss
+                    loss = -(logp * w_im).sum() / w_im.sum() + 0.5 * vloss
                 else:
                     ratio = (logp - f_logp[mb]).exp()
                     pg = -(torch.min(ratio * f_adv[mb], ratio.clamp(0.8, 1.2) * f_adv[mb]) * m_own).sum() / n_own
@@ -513,7 +518,7 @@ def main() -> None:
                     if args.perturb_frac > 0:
                         # On steps a perturbed actor drove, imitate the scripted teacher at full weight.
                         m_pert = 1.0 - m_own
-                        loss = loss + (-(logp * m_pert).sum() / m_pert.sum().clamp_min(1.0))
+                        loss = loss + (-(logp * m_pert * w_im).sum() / (m_pert * w_im).sum().clamp_min(1.0))
                     if ref_policy is not None:
                         done_frac = (update - args.warmstart_updates - 1) / max(1, args.kl_anchor_updates)
                         coef = max(args.kl_anchor_floor, args.kl_anchor * max(0.0, 1.0 - done_frac))
