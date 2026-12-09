@@ -1,0 +1,106 @@
+# rlGame TODO: shared goal tracker
+
+The single list of goals for both agent threads. Read it at the start of every turn. Update it whenever an item changes state.
+
+- **Main thread:** "CS2 Live RL Environment and PPO Setup". Live CS2 fleet, DAgger, eval. Works in `/Users/ian/Projects/rlGame` on `main`.
+- **Sim thread:** "Fast headless CS2-style sim for state-based RL". Rust sim, sim teacher, live bridge. Works in `/Users/ian/.t3/worktrees/rlGame/fast-sim-900a4f10cae4a0d9` on `fast-sim`.
+- **Coordinator:** "RL Training Methods Audit". Audits results and sets priorities.
+
+## How to use this file
+
+- Always edit **this copy**: `/Users/ian/Projects/rlGame/TODO.md` on `main`. Never edit a copy in the fast-sim worktree.
+- Commit only this file: `git -C /Users/ian/Projects/rlGame add TODO.md && git -C /Users/ian/Projects/rlGame commit -m "TODO: ..."`. Never `git add -A`, since the main checkout holds uncommitted work.
+- Each thread edits only its own section. To ask the other thread for something, add a line under **Handoffs** and also message that thread.
+- Status markers: `[ ]` todo, `[~]` in progress, `[x]` done (add commit or run name), `[!]` blocked (say on what), `[-]` dropped (say why).
+- When you finish an item, write the result in one line: the number, the commit, or the run dir. Don't delete finished items.
+- Priorities and order are set by the coordinator or the user. Don't reorder without them; add a note instead.
+
+## North-star goal
+
+Make training measurably work. Produce a pixel policy that beats `live_dagger_v6c` on full-round play without regressing short duels, measured with `scripts/eval_ab.py`. Long-term engine: a strong legal sim teacher labels live frames through the bridge for DAgger.
+
+## Rules (both threads)
+
+1. One change per run. Keep a change only if `eval_ab` shows it beats the current best by > 2 SE on its target metric, with no other gate metric regressing beyond 1 SE.
+2. Use `eval_ab` (≥256 episodes per arm, interleaved, same session) for every keep/kill decision. Never decide from 64-episode in-run evals. Reference: same weights scored 28.7 / 41.6 / 44.2.
+3. Never edit the eval, gate thresholds, decoder or tests to make numbers pass.
+4. Live PPO stays parked: it showed no measurable gain. Revisit only after a DAgger checkpoint wins under rule 1.
+5. Live gate conditions: `human_players: 1` on every worker; discard drop-cut episodes and report the count.
+6. Fleet workers belong to the main thread. The sim thread asks before using any worker and says when it's done.
+7. Commit after each kept change, once its targeted tests pass.
+8. No secrets in commits, logs or messages. Steam auth backup: see the `vast-cs2-box` memory.
+
+## Main thread: priority order
+
+1. [x] Eval lockdown: `scripts/eval_ab.py` + `tests/test_eval_ab.py` (`85e4eaa`, `0133ecb`).
+2. [x] A/A noise check, v6c vs v6c. d0 dmg diff −1.82 ± 4.19; d1 +1.33 ± 3.78; all within 2 SE.
+3. [x] Frozen-actor PPO control (`runs/online_ppo_v8_ctrl_frozen`). Eval did not fall without actor updates, so v8's "decline" was noise.
+4. [~] Re-rank every checkpoint vs v6c with `eval_ab` (256 d0 + 256 d1 each): stage2b_awr, live_dagger_v2, v5, v6, v6b, online_ppo_v8/latest. Output one table: diff ± SE, verdict better / same / worse.
+5. [ ] Confirm `eval_ab` actually applies bot difficulty: read `bot_difficulty` back from the servers during a d1 block. In the A/A run, d0 and d1 looked the same (~34 dmg). If d1 isn't applied, mark the re-rank's d1 column invalid and fix it before step 9.
+6. [~] Student-capacity check, offline (`scripts/check_dagger_capacity.py`, untracked). Hold out 10% of v6c's DAgger episodes and compare teacher-label agreement for aim, fire and move, held-out vs train. Low held-out agreement means the pixel model is the bottleneck.
+7. [ ] Visibility label bug, verify on frames. The game's `spotted_by_slots` is never set before about step 6 of an episode and is slow after re-peeks. `project_visible_enemies(require_spotted=True)` feeds live_env.py:361/456 (heatmap targets, fire_p_vis/novis, blind-fire penalty), dagger.py:1528 (teacher) and ppo.py:1645.
+   - Dump frames for steps 0–8 of ~20 episodes plus re-peek moments.
+   - Count enemies clearly on screen while the flag is off, and show 3–4 example frames.
+8. [ ] If step 7 confirms it, replace the spotted gate with geometric line of sight: the sim rule from `fast-sim` head `5e1095d` (centre line plus sideways head/chest/knee offsets), or at least spotted OR sim-LOS. Apply it to vis targets, teacher and reward/metrics together, as one change judged with `eval_ab`. Must land before v7 data collection.
+9. [ ] Full-round teacher.
+   - [x] The walk-graph path finder is wired into the no-LOS teacher (`2239c7c`).
+   - [ ] Add the no-LOS teacher test: fail if any fallback moves straight toward an occluded enemy. No test for this was committed with `2239c7c`; only `tests/test_sim_nav.py`.
+   - [ ] Confirm the Rust extension is built and the collision mesh is present on the Vast box, and that `tests/test_sim_nav.py` passes there.
+10. [ ] Long scenarios.
+    - 30–60 s retakes from spawn, mid control, site holds with the enemy arriving late. `max_steps` ≈ 900; `max_episode_steps` is 384 today.
+    - No truncation of long episodes in the DAgger buffer (cf. `ppo.py:856`, `max_episode_tail=128`).
+    - Mix about 50/50 with the existing short duels.
+11. [ ] DAgger v7 from the best checkpoint per the re-rank (default v6c) on the long + short mix. Judge with `eval_ab` against that checkpoint, long-round and short-duel scenarios reported separately. Keep it if long improves > 2 SE and short d0 doesn't regress beyond 1 SE.
+12. [ ] DAgger v8, long-range visual memory. Queued until v7 is judged.
+    - Strided cached DINOv2 tokens at −2/−4/−8/−16 s with time-offset embeddings and a learned "empty" token at episode start.
+    - Zero-init residual (test: identical logits at init) and train/act parity test. Visual tokens only, no past actions.
+    - Judge vs v7 as in step 11. Also report inference ms/step and the memory-gate norm.
+
+## Main thread: backlog and open questions (not scheduled)
+
+- [ ] Commit or discard the uncommitted changes in the main checkout (configs, ppo.py, policy.py, action_space.py, roadmap). Untracked: `body.gz`, `h.txt`, `scripts/preflight_fleet.py`.
+- [ ] Root cause of the client stall at `/reset` (NETWORK_DISCONNECT_OVERFLOW from TerminateRound). Mitigated by core pinning and auto-rejoin; not fixed.
+- [ ] Step-rate headroom: lower `fps_max` for clients, consider putting clients on one GPU, reserve trainer cores.
+- [ ] The roadmap's "Verify before relying on" list (`docs/gamesense_roadmap.md`): recoil cvars, server-side player_footstep, smoke/flash spotted state, multi-client sv_lan join, DreamedCS2Env review.
+- [ ] Roadmap stages 2–5 (game-sense features, utility, 2v2 retakes) after v7/v8.
+- [ ] PPO, only if rule 4 is met. Suspects: critic quality (vf_loss ~0.35, negative-leaning advantages) and actor steps that are too small to matter (approx_kl ~0.001).
+
+## Sim thread: priority order
+
+1. [x] Path finder callable from Python: `cs2rl.sim.nav.get_navigator().waypoint(start, goal, lookahead=3)` (`0d24388`). 308 live positions snap; height median error 0.03 u.
+2. [x] Live observation bridge: `cs2rl.sim.bridge.LiveObsBridge` (`36187fb`). Round trip has zero feature mismatch; `participants` is required on each episode's first snapshot (`5e1095d`).
+3. [x] Visibility rule sees partly exposed enemies via sideways offsets (`5e1095d`). Game-visible / sim-not cases went from 97 to 16. Agreement is 94.7% excluding the first 8 steps; the rest is the game flag's lag.
+4. [~] Legal-observation teacher on full rounds (`obs_live_compat` on, 7 scenarios, dead A retake dropped). One change per run, compared on the fixed ~12k-episode eval with SE. Reference: old v2 gets 22.6% ± 0.4% wins and 23.2% timeouts.
+   - [~] Baseline redo on the corrected visibility rule.
+   - [~] Asymmetric critic: legal actor, privileged critic.
+   - [ ] Legal memory features: last-seen position and time per enemy, last-heard position and time.
+   - [ ] Curriculum from short duels to full rounds, plus potential-based shaping (Φ = −nav path distance to the nearest enemy).
+   - [ ] Recurrent policy (GRU), only if the above plateau.
+   - **Done when:** legal full-round win rate is clearly above the teammates-only baseline and timeouts are under 10%. Report after that, or after 3 runs with no gain.
+5. [ ] Policy-label agreement on recorded live episodes through the bridge, using the first teacher trained with `obs_live_compat`.
+6. [ ] Live labelling trial. Ask the main thread for workers first. The teacher labels live frames through the bridge, and the result is checked with `eval_ab` before any DAgger training uses those labels.
+7. [ ] Self-play: the teacher against copies of itself via the controlled-opponent slot.
+
+## Sim thread: open fidelity issues
+
+- [ ] Long-range spray gap: at 515 and 780 u, live uncontrolled sprays kill 50–75% of the time vs 96–100% in the sim. Cause unknown; recoil scale and arm hitbox ruled out.
+- [ ] Look at the 16 remaining game-visible / sim-not cases individually.
+- [ ] Frame check of the sim-visible / game-not cases. Main step 7 covers this; share the result.
+- [ ] Visibility and combat data exist only for A long (open ground, ~780 u). No live data for close corners, other areas, or full-round combat.
+- [ ] Held-out human-data damage check: 97.3% vs the 99% bound.
+- [ ] Footstep cue can differ when a real player shift-walks; the snapshot lacks held keys.
+- [ ] The T spawn → B route (~4,700 u) hasn't been compared with the real route; path behaviour with a moving goal is untested.
+- [ ] Rerun the throughput benchmark after the recent changes. Last: ~550k env-steps/s for the env alone, ~240k with the policy.
+
+## Handoffs (cross-thread requests)
+
+- Main → Sim: none open.
+- Sim → Main: the visibility gate bug (main steps 7–8). Share the frame-check result back with the sim thread.
+
+## Decisions log (why things are the way they are)
+
+- 2026-12-07: host timescale and step rate are set so each step covers ~62.5 ms of game time. At 1.5×, ~186 ms per step gave 19.7 dmg/ep vs 56.2 at 0.5×. The current runs use 0.9× at ~14.6 Hz, about 61 ms.
+- 2026-12-07: friendly fire stays on. Teamkilling is handled with a penalty plus `team_damage`/`teamkills` eval stats, not with `mp_friendlyfire 0`.
+- 2026-12-08: live PPO parked. v8 showed no measurable gain, and the apparent decline was 64-episode eval noise (frozen control).
+- 2026-12-08: longer data comes through DAgger on full rounds, not longer PPO runs. Memory (v8) is a separate single change after v7.
+- 2026-12-08: the privileged sim teacher (`sim_teacher_v1`) is not used for live labels, because its wall pre-aims are unlearnable from pixels. Only legal-observation teachers label.
