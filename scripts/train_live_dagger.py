@@ -18,7 +18,12 @@ os.environ.setdefault("MKL_NUM_THREADS", "2")
 import torch  # noqa: E402
 import yaml  # noqa: E402
 
-from cs2rl.live.dagger import LiveDAggerConfig, LiveDAggerTrainer
+from cs2rl.live.dagger import (
+    TEACHER_PRESETS,
+    LiveDAggerConfig,
+    LiveDAggerTrainer,
+    teacher_config_overrides,
+)
 from cs2rl.live.live_env import LiveCS2Env, LiveCS2EnvConfig
 from cs2rl.live.vec_live_env import VectorizedLiveCS2Env, default_worker_specs
 from cs2rl.live.x11_bridge import X11BridgeConfig, X11ClientBridge
@@ -50,6 +55,13 @@ def main() -> None:
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--resume", default=None, help="Path to DAgger checkpoint to resume from")
     parser.add_argument("--policy-ckpt", default=None, help="Base VisualActionPolicy checkpoint")
+    parser.add_argument(
+        "--teacher",
+        choices=sorted(TEACHER_PRESETS),
+        default=None,
+        help="Teacher preset; replaces every teacher_* key in the config with defaults plus the "
+        "preset, so labels come from the same teacher eval_ab measures for that arm",
+    )
     parser.add_argument("--display", default=None)
     parser.add_argument("--xauthority", default=os.environ.get("XAUTHORITY"))
     parser.add_argument("--server-url", default=None)
@@ -102,6 +114,8 @@ def main() -> None:
     env_sec = dict(raw.get("env") or {})
     bridge_sec = dict(raw.get("bridge") or {})
     dagger_sec = dict(raw.get("dagger") or {})
+    if args.teacher is not None:
+        dagger_sec = teacher_config_overrides(dagger_sec, args.teacher)
 
     num_workers = int(
         args.num_workers if args.num_workers is not None else fleet_sec.get("num_workers", 1)

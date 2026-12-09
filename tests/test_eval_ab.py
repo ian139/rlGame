@@ -168,3 +168,28 @@ def test_paired_se_exact_formula() -> None:
     assert res["paired_overall"]["damage"]["se"] == pytest.approx(expected_se, abs=1e-9)
     assert res["paired_overall"]["damage"]["z"] == pytest.approx(5.0 / expected_se, abs=1e-9)
     assert res["paired_overall"]["damage"]["verdict"] == "better"
+
+
+def test_teacher_arms_use_shared_presets_and_training_matches() -> None:
+    """eval_ab teacher arms and DAgger training build the same teacher from TEACHER_PRESETS."""
+    from cs2rl.live.dagger import TEACHER_PRESETS, LiveDAggerConfig, teacher_config_overrides
+
+    class _Vec:
+        envs = [object(), object()]
+
+    arms = {"v1": "teacher", "v2": "teacher:v2", "v2-fire73": "teacher:v2:fire73"}
+    assert set(arms) == set(TEACHER_PRESETS)
+    for preset in arms:
+        runner = eval_ab.TeacherEvalRunner(_Vec(), preset=preset)
+        # Training from a yaml with its own teacher_* tuning must end up with the same teacher.
+        yaml_section = {"lr": 1e-4, "teacher_aim_kp": 0.9, "teacher_burst_on_steps": 5}
+        train_cfg = LiveDAggerConfig(**teacher_config_overrides(yaml_section, preset))
+        teacher_fields = [f for f in LiveDAggerConfig.__dataclass_fields__ if f.startswith("teacher_")]
+        for f in teacher_fields:
+            assert getattr(runner.cfg, f) == getattr(train_cfg, f), (preset, f)
+        assert train_cfg.lr == 1e-4
+    assert eval_ab.TeacherEvalRunner(_Vec(), preset="v2-fire73").cfg.teacher_v2_fire_max_speed == 73.0
+    assert eval_ab.TeacherEvalRunner(_Vec(), preset="v2").cfg.teacher_v2_fire_max_speed == 30.0
+    assert eval_ab.TeacherEvalRunner(_Vec(), preset="v1").cfg.teacher_v2_turn_rules is False
+    with pytest.raises(ValueError):
+        teacher_config_overrides({}, "v3")

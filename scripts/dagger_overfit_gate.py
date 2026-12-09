@@ -31,7 +31,13 @@ import torch
 import torch.nn.functional as F
 import yaml
 
-from cs2rl.live.dagger import DiskChunkStore, LiveDAggerConfig, LiveDAggerTrainer
+from cs2rl.live.dagger import (
+    TEACHER_PRESETS,
+    DiskChunkStore,
+    LiveDAggerConfig,
+    LiveDAggerTrainer,
+    teacher_config_overrides,
+)
 from cs2rl.live.live_env import LiveCS2EnvConfig
 from cs2rl.live.vec_live_env import VectorizedLiveCS2Env, default_worker_specs
 from cs2rl.live.x11_bridge import X11BridgeConfig
@@ -203,9 +209,9 @@ def score_chunks(trainer: LiveDAggerTrainer, chunks: list[dict[str, np.ndarray]]
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--config", default="configs/live_dagger.yaml")
+    ap.add_argument("--config", default="configs/live_dagger_fixed_loop.yaml")
     ap.add_argument("--ckpt", default="runs/live_dagger_v2/best.pt")
-    ap.add_argument("--teacher", choices=["v1", "v2"], required=True)
+    ap.add_argument("--teacher", choices=sorted(TEACHER_PRESETS), required=True)
     ap.add_argument("--frames", type=int, default=5000)
     ap.add_argument("--num-workers", type=int, default=10)
     ap.add_argument("--bot-difficulty", type=int, default=0)
@@ -225,7 +231,8 @@ def main() -> None:
         env_sec["scenario_names"] = tuple(env_sec["scenario_names"])
     env_cfg = LiveCS2EnvConfig(**env_sec)
     bridge_cfg = X11BridgeConfig(**{k: v for k, v in raw["bridge"].items() if hasattr(X11BridgeConfig, k)})
-    d_sec = dict(raw["dagger"])
+    # Same teacher as the matching eval_ab arm: defaults plus the named preset, nothing from yaml.
+    d_sec = teacher_config_overrides(raw["dagger"], args.teacher)
     d_sec.update(
         policy_checkpoint=args.ckpt,
         output_dir=str(Path(args.output_json).parent / "gate_trainer"),
@@ -236,8 +243,6 @@ def main() -> None:
         backbone_unfreeze_blocks=0,
         beta_start=1.0,  # teacher drives: labels describe the teacher's own trajectory
         beta_min=1.0,
-        teacher_v2_turn_rules=(args.teacher == "v2"),
-        teacher_use_peek_waypoints=(args.teacher == "v2"),
         replay_persist=False,  # the gate persists chunks itself, once, and never mixes replay in
         replay_max_chunks=0,
         replay_mix_ratio=0.0,

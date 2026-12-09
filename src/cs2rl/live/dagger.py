@@ -179,6 +179,33 @@ class LiveDAggerConfig:
             raise ValueError(f"vis_sample_weight must be >= 0, got {self.vis_sample_weight}")
 
 
+# Named scripted-teacher variants. `eval_ab` arms, the overfit gate and DAgger training all build
+# their teacher from `LiveDAggerConfig` defaults plus one of these, so the teacher that is measured
+# is the teacher that labels. Keys are `LiveDAggerConfig` fields.
+TEACHER_PRESETS: dict[str, dict[str, Any]] = {
+    # Live scripted teacher v1 (the `teacher` arm).
+    "v1": {"teacher_use_peek_waypoints": False, "teacher_v2_turn_rules": False},
+    # Sim scripted v2 turn and view rules ported to the live teacher (`teacher:v2`).
+    "v2": {"teacher_use_peek_waypoints": True, "teacher_v2_turn_rules": True},
+    # v2 rules, firing once horizontal speed is under 73 u/s (34% of rifle top speed, below which
+    # the game adds no movement inaccuracy), as in sim scripted v4 (`teacher:v2:fire73`).
+    "v2-fire73": {
+        "teacher_use_peek_waypoints": True,
+        "teacher_v2_turn_rules": True,
+        "teacher_v2_fire_max_speed": 73.0,
+    },
+}
+
+
+def teacher_config_overrides(section: Mapping[str, Any], preset: str) -> dict[str, Any]:
+    """Return `section` with every `teacher_*` key replaced by defaults plus `TEACHER_PRESETS[preset]`."""
+    if preset not in TEACHER_PRESETS:
+        raise ValueError(f"Unknown teacher preset {preset!r}; choose from {sorted(TEACHER_PRESETS)}")
+    out = {k: v for k, v in section.items() if not str(k).startswith("teacher_")}
+    out.update(TEACHER_PRESETS[preset])
+    return out
+
+
 def _materialize_policy_config(
     policy: VisualActionPolicy,
     base_cfg: Mapping[str, Any] | None = None,
