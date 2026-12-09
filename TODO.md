@@ -82,8 +82,14 @@ Revised order:
     - [x] Fix `step=0` pre-teleport frame (`reset_settle_sec=0.12` on real X11 bridges) + log `capture_wall_ts`, `server_wall_ts`, `capture_to_snapshot_ms`, `tick_delta` in `live_env.py` `info`.
     - [x] Fixed-set aim overfit test (`test_dagger_fixed_set_aim_overfit_beats_marginal_entropy`: drives post-update hard-target aim NLL `< 0.5 * marginal_entropy` with `4/4` exact bin accuracy).
     - [x] Replace `dust2_b_retake_3v3_ct_v2` with `dust2_b_retake_3v3_ct_v2_1` (`EVAL_SET_V2_1_SCENARIO_NAMES`, `--eval-set v2.1`) and wire `SimTeacherEvalRunner` (`--ckpt-a sim_teacher:<path>`) into `scripts/eval_ab.py`.
+    - [x] Full sim tree (`src/cs2rl/sim`, `rust/cs2sim_core`, `tests/test_sim_*.py`) synced atomically from pinned `fast-sim` commit `72a0e8b` (rebuilt `cs2rl_sim_core`, 12/12 `test_sim_nav` + `test_sim_bridge` + `test_eval_ab` passing). Do not hand-edit `src/cs2rl/sim` or `rust/` on `main`; request changes from Sim thread.
     - [x] One-command provisioning script (`scripts/provision_vast_fleet.sh`, `205945a`; time on next fresh box).
     - [x] Walk-graph path finder wired into no-LOS teacher (`2239c7c`) + no-LOS occluded-fallback test (`28e0be8`) + 30–60 s long scenarios (`DUST2_LONG_SCENARIOS`, `28e0be8`, held for full-round eval).
+12. [ ] Next fleet session (reference baseline: **`live_dagger_v2`, HUD-off, Eval Set v2.1**; wait for Data thread's first checkpoints):
+    - [ ] Time `scripts/provision_vast_fleet.sh` on fresh box and record setup duration here.
+    - [ ] First fleet minutes: measure and report `capture_to_snapshot_ms` and `tick_delta` distributions before any training.
+    - [ ] Zero-shot `eval_ab` of Data thread's checkpoints vs `v2` (HUD-off, Eval Set v2.1), plus `sim_teacher` vs scripted `teacher`.
+    - [ ] Real 5,000-frame live overfit gate: collect ~5,000 labeled frames into `DiskChunkStore`, train `v2`-init policy (backbone frozen) on that fixed set for a few hundred updates, report train & 10% held-out aim NLL vs marginal entropy, exact-bin and direction accuracy. Stop and diagnose if train NLL does not drop well below marginal before scaling up to the full fixed-loop DAgger run from `v2`.
 
 ## Main thread: backlog and open questions (not scheduled)
 
