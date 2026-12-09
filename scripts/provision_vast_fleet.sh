@@ -91,8 +91,7 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 cd /root/rlGame/rust/cs2sim_core
 VIRTUAL_ENV=/root/rlGame/.venv /root/rlGame/.venv/bin/maturin develop --release
 cd /root/rlGame
-PYTHONPATH=src .venv/bin/pytest --collect-only -q tests/test_live_cs2.py tests/test_eval_ab.py tests/test_sim_bridge.py tests/test_sim_fingerprint.py tests/test_sim_nav.py
-PYTHONPATH=src .venv/bin/pytest tests/test_sim_bridge.py tests/test_sim_fingerprint.py tests/test_sim_nav.py -v
+PYTHONPATH=src .venv/bin/pytest tests/test_live_cs2.py tests/test_eval_ab.py tests/test_sim_bridge.py tests/test_sim_fingerprint.py tests/test_sim_nav.py -q
 PYTHONPATH=src .venv/bin/python -m cs2rl.sim.fingerprint --show --max-players 6
 '
 

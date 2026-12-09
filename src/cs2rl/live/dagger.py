@@ -1287,7 +1287,7 @@ class LiveDAggerTrainer:
             pdir = (
                 Path(self.cfg.replay_persist_dir)
                 if self.cfg.replay_persist_dir
-                else (self.output_dir / "replay_chunks")
+                else (Path(self.cfg.output_dir) / "replay_chunks")
             )
             self._disk_replay = DiskChunkStore(pdir, extra_load_dirs=self.cfg.replay_load_dirs)
         self._replay_enabled = (int(self.cfg.replay_max_chunks) > 0) or (
