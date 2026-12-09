@@ -85,10 +85,24 @@ def offline(policies: dict[str, tuple[torch.nn.Module, bool]], data: str, device
 
     own = seen & d["enemy_in_cone"][targets]  # the ego itself has an enemy inside its view cone
 
+    # Onsets: the human starts something the previous step did not show. A predictor that only
+    # continues what the ego was already doing scores zero here.
+    prev_fire = d["buttons"][pc][:, TRAINABLE_BUTTONS[ev.FIRE]] & has_prev
+    fire_onset = seen & true["buttons"][:, ev.FIRE] & ~prev_fire & has_prev
+    prev_turn = np.where(has_prev, np.abs(d["d_yaw"][pc]), np.inf)
+    turn_onset = seen & (np.abs(true["d_yaw"]) > 1.0) & (prev_turn < 0.2)
+
     def row(d_pitch, d_yaw, fire) -> dict:
         return {
+            "onset": {
+                "fire_rate_at_human_fire_onset": float(fire[fire_onset].mean()), "n_fire_onset": int(fire_onset.sum()),
+                "turn_over_half_deg_rate_at_human_turn_onset": float((np.abs(d_yaw[turn_onset]) > 0.5).mean()),
+                "same_direction_rate_at_human_turn_onset": float((np.sign(d_yaw[turn_onset]) == np.sign(true["d_yaw"][turn_onset])).mean()),
+                "n_turn_onset": int(turn_onset.sum()),
+            },
             "aim": ev.aim_stats(err_yaw[seen], err_pitch[seen], d_yaw[seen], d_pitch[seen]),
             "aim_enemy_in_own_view": ev.aim_stats(err_yaw[own], err_pitch[own], d_yaw[own], d_pitch[own]),
+            "aim_enemy_in_own_view_over_5deg": ev.aim_stats(err_yaw[own], err_pitch[own], d_yaw[own], d_pitch[own], min_angle=5.0),
             "fire": ev.fire_stats(angle, seen, fire),
             "abs_yaw_turn_deg_enemy_visible": ev.quantiles(np.abs(d_yaw[seen]), (50, 90, 99)),
         }

@@ -137,7 +137,8 @@ def load_policy(path: str, device: torch.device) -> tuple[torch.nn.Module, bool]
     ckpt = torch.load(path, map_location=device)
     cfg = ckpt["config"]
     if "history_offsets" in cfg:
-        policy = HumanPriorHistoryPolicy(cfg["hidden"], cfg["embed"], cfg["dim"], cfg["layers"], cfg["heads"], offsets=tuple(cfg["history_offsets"]))
+        policy = HumanPriorHistoryPolicy(cfg["hidden"], cfg["embed"], cfg["dim"], cfg["layers"], cfg["heads"], offsets=tuple(cfg["history_offsets"]),
+                                         relative=not cfg.get("no_relative", False))  # fmt: skip
     else:
         policy = HumanPriorPolicy(hidden=cfg["hidden"], embed=cfg["embed"])
     policy.load_state_dict(ckpt["state_dict"])
@@ -274,6 +275,7 @@ def run_closed_loop(actor: Actor, env, episodes_per_env: int = 4) -> dict:
         "mean_speed_units_per_s": float(r["speed"][keep].mean()),
         "share_steps_fire_key": float(r["fire"][keep].mean()),
         "aim": aim_stats(r["ey"][vis], r["ep"][vis], r["dy"][vis], r["dp"][vis]),
+        "aim_over_5deg": aim_stats(r["ey"][vis], r["ep"][vis], r["dy"][vis], r["dp"][vis], min_angle=5.0),
         "fire": fire_stats(angle[keep], seen[keep], r["fire"][keep]),
         "abs_yaw_turn_deg_enemy_visible": quantiles(np.abs(r["dy"][vis]), (50, 90, 99)),
         "abs_yaw_turn_deg_no_enemy_visible": quantiles(np.abs(r["dy"][keep & ~seen]), (50, 90, 99)),

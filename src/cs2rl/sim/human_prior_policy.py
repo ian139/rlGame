@@ -146,9 +146,10 @@ class HumanPriorHistoryPolicy(nn.Module):
     """
 
     def __init__(self, hidden: int = 512, embed: int = 192, dim: int = 256, layers: int = 2, heads: int = 4, dropout: float = 0.0,
-                 offsets: tuple[int, ...] = HISTORY_OFFSETS) -> None:  # fmt: skip
+                 offsets: tuple[int, ...] = HISTORY_OFFSETS, relative: bool = True) -> None:  # fmt: skip
         super().__init__()
         self.offsets = tuple(int(o) for o in offsets)
+        self.relative = relative  # False zeroes `_relative_features` (ablation)
         self.self_enc = _mlp(OBS_SELF, embed, embed)
         self.other_enc = _mlp(OBS_OTHER + OBS_SELF, embed, embed)
         self.step = nn.Sequential(nn.Linear(3 * embed + OBS_SOUND + N_REL, dim), nn.GELU(), nn.Linear(dim, dim))
@@ -175,6 +176,8 @@ class HumanPriorHistoryPolicy(nn.Module):
         present = present.bool()
         obs = torch.where(present[:, :, None], obs, torch.zeros_like(obs))
         rel = torch.where(present[:, :, None], _relative_features(obs[:, :, :OBS_SELF]), torch.zeros(1, device=obs.device))
+        if not self.relative:
+            rel = torch.zeros_like(rel)
         flat = obs.reshape(b * t, width)
         me = flat[:, :OBS_SELF]
         mean, peak = _pool_others(self.other_enc, me, flat[:, OBS_SELF : OBS_SELF + n * OBS_OTHER].reshape(-1, n, OBS_OTHER))

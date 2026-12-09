@@ -60,6 +60,7 @@ def main() -> None:
     ap.add_argument("--layers", type=int, default=2)
     ap.add_argument("--heads", type=int, default=4)
     ap.add_argument("--dropout", type=float, default=0.1)
+    ap.add_argument("--no-relative", action="store_true", help="ablation: no view/position change features, raw past observations only")
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--val-matches", type=int, default=3, help="train matches held back for checkpoint choice")
     ap.add_argument("--val-samples", type=int, default=300_000)
@@ -91,7 +92,7 @@ def main() -> None:
           f"validate on {val_ids}: {len(val['targets']):,} targets", flush=True)  # fmt: skip
     del fit_np, val_np
 
-    policy = HumanPriorHistoryPolicy(args.hidden, args.embed, args.dim, args.layers, args.heads, args.dropout).to(device)
+    policy = HumanPriorHistoryPolicy(args.hidden, args.embed, args.dim, args.layers, args.heads, args.dropout, relative=not args.no_relative).to(device)
     config = {**vars(args), "history_offsets": list(HISTORY_OFFSETS), "fit_matches": fit_ids, "val_matches_ids": val_ids, "fit_targets": n,
               "history_slots_present": present_share, "params": sum(p.numel() for p in policy.parameters())}  # fmt: skip
     (out / "config.json").write_text(json.dumps(config, indent=1))
