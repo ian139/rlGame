@@ -34,7 +34,13 @@ from cs2rl.models.action_space import ActionSpace
 from cs2rl.sim.assets import BLOCK_VISION
 from cs2rl.sim.env import PF, FastSimConfig, FastSimVecEnv
 from cs2rl.sim.scenarios import EVAL_V2_SCENARIOS
-from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, scripted_labels
+from cs2rl.sim.scripted_teacher import (
+    HybridSwitch,
+    ScriptedTeacherConfig,
+    enemies_in_view,
+    hybrid_labels,
+    scripted_labels,
+)
 
 _spec = importlib.util.spec_from_file_location("train_sim_teacher", Path(__file__).with_name("train_sim_teacher.py"))
 _trainer = importlib.util.module_from_spec(_spec)
@@ -72,7 +78,7 @@ def teammate_probe_scenarios() -> tuple[CombatScenario, ...]:
     return tuple(out)
 
 
-def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = False, teacher_version: int = 1) -> dict[str, float]:
+def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = False, teacher_version: int = 1, hybrid: bool = False) -> dict[str, float]:
     params = {("sim", "obs_live_compat"): 1}
     if probe:  # everyone but the ego stands still, so the teammate stays in front
         params.update({("bot", "reaction_time"): 1e9, ("bot", "move_mode"): 0})
@@ -86,6 +92,7 @@ def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = F
     pad = 0 if policy is None else policy.trunk[0].in_features - env.obs_dim
     obs, _ = env.reset(seed)
     p = env.max_players
+    switch = HybridSwitch(n) if hybrid else None
     c = dict(novis=0, fire_novis=0, far=0, far_lands=0, mate=0, fire_mate=0, big=0, reduces=0, vis=0, fire_on=0, on=0)
     for _ in range(steps):
         o = obs
@@ -100,9 +107,12 @@ def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = F
         else:
             with torch.no_grad():
                 pitch, yaw, btn, _, _ = policy.act(torch.from_numpy(o), greedy=True)
-            dy = space.dequantize_yaw(yaw.numpy())
-            dp = space.dequantize_pitch(pitch.numpy())
-            fire = btn[:, _trainer.TRAINABLE_BUTTONS.index(7)].numpy() > 0.5
+            act = _trainer.to_env_action(pitch, yaw, btn)
+            if switch is not None:  # the hybrid labeller: scripted version 2 outside fights
+                act = hybrid_labels(env, space, act, switch)
+            dy = space.dequantize_yaw(act["yaw_bin"])
+            dp = space.dequantize_pitch(act["pitch_bin"])
+            fire = act["buttons"][:, 7] > 0.5
         players = env.players
         me = players[:, 0]
         ego_alive = me[:, PF["alive"]] > 0
@@ -110,11 +120,11 @@ def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = F
         enemy = alive & (players[:, :, PF["team"]] != me[:, None, PF["team"]])
         mate = alive & ~enemy
         mate[:, 0] = False
-        # "Visible" here means the ego's own line of sight (what can be on its screen), not an
-        # enemy a teammate spots: the legal observation also flags those, but turning to an enemy
-        # behind a wall is not what a label for a pixel student should do.
+        # "Visible" here means on the ego's own screen: a clear line of sight and inside the
+        # rendered field of view (`enemies_in_view`; the cone since 2026-12-09). Not an enemy a
+        # teammate spots, and not one behind the ego: the legal observation flags the first, but
+        # turning to either is not what a label for a pixel student should do.
         los = me[:, PF["los_mask"]].astype(np.int64)
-        seen = ((los[:, None] >> np.arange(p)[None, :]) & 1) > 0
         eye = me[:, PF["pos"] : PF["pos"] + 3] + np.stack([np.zeros(n), np.zeros(n), 64.0 - 18.0 * me[:, PF["duck"]]], 1)
 
         def angles(height: float):
@@ -135,7 +145,7 @@ def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = F
             better = b0 < before
             before = np.where(better, b0, before)
             after = np.where(better, a0, after)
-        shown = seen & enemy
+        shown = enemies_in_view(players, los)
         before = np.where(shown, before, np.inf)
         after = np.where(shown, after, np.inf)
         # With several enemies in view the teacher may pick any of them: the label is judged
@@ -213,6 +223,7 @@ def main() -> int:
     ap.add_argument("--ckpt", default=None)
     ap.add_argument("--scripted", action="store_true", help="judge the scripted sim teacher instead of a checkpoint (calibrates the check)")
     ap.add_argument("--teacher-version", type=int, default=1, help="scripted teacher version: the one judged with --scripted, and the perturbed driver")
+    ap.add_argument("--hybrid", action="store_true", help="judge the hybrid labeller: --ckpt in fights, scripted version 2 otherwise")
     ap.add_argument("--envs", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=300)
     ap.add_argument("--json", default=None)
@@ -232,7 +243,7 @@ def main() -> int:
     }
     report, failed = {}, 0
     for name, scenarios in groups.items():
-        r = measure(policy, scenarios, args.envs, args.steps, seed=11, teacher_version=args.teacher_version)
+        r = measure(policy, scenarios, args.envs, args.steps, seed=11, teacher_version=args.teacher_version, hybrid=args.hybrid)
         report[name] = r
         if "skipped" in r:
             print(f"{name}: skipped (checkpoint handles fewer players)")
@@ -245,7 +256,7 @@ def main() -> int:
             failed += not ok
             print(f"  {'PASS' if ok else 'FAIL'} {key:<30} {r[key]:.4f} {'<=' if kind == 'max' else '>='} {bound}")
     # The teammate threshold, tested on purpose: a teammate in front, no enemy in sight.
-    r = measure(policy, teammate_probe_scenarios(), 512, 40, seed=13, probe=True, teacher_version=args.teacher_version)
+    r = measure(policy, teammate_probe_scenarios(), 512, 40, seed=13, probe=True, teacher_version=args.teacher_version, hybrid=args.hybrid)
     report["teammate probe"] = r
     ok = r["fire_teammate_only_steps"] == 0
     failed += not ok

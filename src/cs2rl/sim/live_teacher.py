@@ -158,8 +158,7 @@ class ScriptedSimTeacherPolicy:
     stops, turns toward the head and fires when on target.
 
     `version=1` is the control pinned for the first live trial. `version=2` is the teacher
-    with human-shaped view movement (see `cs2rl.sim.scripted_teacher`); a live snapshot has
-    no aim punch, so its recoil allowance does nothing here.
+    with human-shaped view movement (see `cs2rl.sim.scripted_teacher`).
     """
 
     def __init__(self, num_envs: int, *, max_players: int = 6, aim_height: float = 61.0, version: int = 1) -> None:
@@ -239,3 +238,40 @@ class ScriptedSimTeacherPolicy:
             self._step[w] += 1
             self._new[w] = False
         return out
+
+
+class HybridSimTeacherPolicy:
+    """The hybrid labeller on live snapshots: the learned teacher in fights, scripted version 2 otherwise.
+
+    Same interface as `SimTeacherPolicy`. The switch is `cs2rl.sim.scripted_teacher.HybridSwitch`:
+    learned while an enemy is in the ego's field of view and for a second after, scripted
+    (walking the path with a human-shaped view) the rest of the time.
+    """
+
+    def __init__(self, checkpoint: str | Path, num_envs: int, *, hold_steps: int = 16, allow_unverified: bool = False) -> None:
+        from cs2rl.sim.scripted_teacher import HybridSwitch
+
+        self.learned = SimTeacherPolicy(checkpoint, num_envs, allow_unverified=allow_unverified)
+        self.scripted = ScriptedSimTeacherPolicy(num_envs, max_players=self.learned.max_players, version=2)
+        self.switch = HybridSwitch(num_envs, hold_steps)
+        self.fingerprint = self.learned.fingerprint
+        self.max_players = self.learned.max_players
+        self.num_envs = int(num_envs)
+
+    def start_episode(self, env_idx: int, scenario: Any) -> None:
+        self.learned.start_episode(env_idx, scenario)
+        self.scripted.start_episode(env_idx, scenario)
+
+    act = SimTeacherPolicy.act
+
+    def act_batch(self, requests: dict[int, tuple[LiveServerSnapshot, int]]) -> dict[int, dict[str, Any]]:
+        from cs2rl.sim.scripted_teacher import enemies_in_view
+
+        active = sorted(requests)
+        new = np.array([self.scripted._new[w] for w in active])
+        learned = self.learned.act_batch(requests)
+        scripted = self.scripted.act_batch(requests)
+        # The scripted policy's bridge now holds these envs' players and line-of-sight masks.
+        in_view = enemies_in_view(self.scripted.bridge._players[active], self.scripted._masks[active, 0, 0], self.scripted.cfg).any(axis=1)
+        use = self.switch.update(in_view, new, np.array(active))
+        return {w: (learned[w] if use[k] else scripted[w]) for k, w in enumerate(active)}

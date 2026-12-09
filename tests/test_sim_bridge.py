@@ -110,10 +110,7 @@ def test_envs_stepped_at_different_times_keep_separate_memory() -> None:
 
 @pytest.mark.parametrize("version", [1, 2])
 def test_scripted_sim_teacher_gives_the_same_action_from_live_snapshots(version: int) -> None:
-    """The control for a live trial: snapshot -> bridge -> scripted teacher equals the in-sim scripted teacher.
-
-    Version 2 is compared with its recoil allowance off: a live snapshot carries no aim punch.
-    """
+    """The control for a live trial: snapshot -> bridge -> scripted teacher equals the in-sim scripted teacher."""
     from cs2rl.live.scenarios import SCENARIO_BY_NAME
     from cs2rl.models.action_space import ActionSpace
     from cs2rl.sim.live_teacher import ScriptedSimTeacherPolicy
@@ -124,7 +121,7 @@ def test_scripted_sim_teacher_gives_the_same_action_from_live_snapshots(version:
     env = FastSimVecEnv(FastSimConfig(num_envs=n, scenario_names=(name,), obs_mode="legal", seed=2))
     env.reset(2)
     live = ScriptedSimTeacherPolicy(n, max_players=4, version=version)
-    space, cfg = ActionSpace(), ScriptedTeacherConfig(aim_height=61.0, version=version, recoil_comp=0.0)
+    space, cfg = ActionSpace(), ScriptedTeacherConfig(aim_height=61.0, version=version)
     for w in range(n):
         live.start_episode(w, SCENARIO_BY_NAME[name])
     same_fire = same_aim = same_keys = total = aimed = fired = walked = 0
@@ -147,3 +144,47 @@ def test_scripted_sim_teacher_gives_the_same_action_from_live_snapshots(version:
     assert same_fire == total
     assert same_aim == aimed
     assert same_keys == total
+
+
+def test_hybrid_sim_teacher_gives_the_same_action_from_live_snapshots(tmp_path) -> None:
+    """Snapshot -> bridge -> hybrid labeller equals the in-sim hybrid, on both sides of its switch."""
+    import torch
+
+    from cs2rl.live.scenarios import SCENARIO_BY_NAME
+    from cs2rl.models.action_space import ActionSpace
+    from cs2rl.sim.live_teacher import TRAINABLE_BUTTONS, HybridSimTeacherPolicy, _TeacherNet
+    from cs2rl.sim.scripted_teacher import HybridSwitch, hybrid_labels
+
+    name = "dust2_a_long_skirmish_2v2_t"
+    n = 6
+    env = FastSimVecEnv(FastSimConfig(num_envs=n, scenario_names=(name,), obs_mode="legal", seed=2, params={("sim", "obs_live_compat"): 1}))
+    obs, _ = env.reset(2)
+    torch.manual_seed(0)
+    net = _TeacherNet(env.obs_dim, 32)  # untrained: any fixed function of the observation will do
+    torch.save({"obs_dim": env.obs_dim, "policy": net.state_dict()}, tmp_path / "teacher.pt")
+    live = HybridSimTeacherPolicy(tmp_path / "teacher.pt", n, allow_unverified=True)
+    space, switch = ActionSpace(), HybridSwitch(n)
+    for w in range(n):
+        live.start_episode(w, SCENARIO_BY_NAME[name])
+    same = total = learned_steps = 0
+    for _ in range(120):
+        with torch.no_grad():
+            h = net.trunk(torch.from_numpy(obs))
+            buttons = np.zeros((n, 12), dtype=np.float32)
+            buttons[:, list(TRAINABLE_BUTTONS)] = (net.buttons(h) > 0).numpy()
+            learned = {"pitch_bin": net.pitch(h).argmax(-1).numpy(), "yaw_bin": net.yaw(h).argmax(-1).numpy(), "buttons": buttons}
+        want = hybrid_labels(env, space, learned, switch)
+        got = live.act_batch({w: (env.to_live_snapshot(w), 0) for w in range(n)})
+        for w in range(n):
+            total += 1
+            same += (
+                got[w]["yaw_bin"] == want["yaw_bin"][w]
+                and got[w]["pitch_bin"] == want["pitch_bin"][w]
+                and bool((got[w]["buttons"] == want["buttons"][w]).all())
+            )
+        learned_steps += int(want["learned"].sum())
+        obs, _, term, trunc, _ = env.step({k: want[k] for k in ("pitch_bin", "yaw_bin", "buttons")})
+        for w in np.flatnonzero(term | trunc):
+            live.start_episode(int(w), SCENARIO_BY_NAME[name])
+    assert total == 720 and 100 < learned_steps < 620, learned_steps
+    assert same == total

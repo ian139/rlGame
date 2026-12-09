@@ -11,13 +11,14 @@ from cs2rl.models.action_space import ActionSpace  # noqa: E402
 from cs2rl.sim.assets import BLOCK_VISION, resolve_collision_path  # noqa: E402
 from cs2rl.sim.env import GF, PF, FastSimConfig, FastSimVecEnv  # noqa: E402
 from cs2rl.sim.scenarios import FULL_ROUND_SCENARIOS  # noqa: E402
-from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, scripted_action  # noqa: E402
+from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, enemies_in_view, scripted_action  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not resolve_collision_path().is_file(), reason="Dust2 collision mesh is not on this machine"
 )
 
 V2 = ScriptedTeacherConfig(aim_height=61.0, version=2)
+INNER = ScriptedTeacherConfig(version=2, fov_half_yaw=V2.fov_half_yaw - 3.0, fov_half_pitch=V2.fov_half_pitch - 3.0)
 
 
 def _speed(me: np.ndarray) -> np.ndarray:
@@ -38,11 +39,13 @@ def test_version2_turns_are_action_bins_and_fire_waits_for_a_still_aimed_view() 
         np.testing.assert_array_equal(space.dequantize_yaw(space.quantize_yaw(act["delta_yaw"])), act["delta_yaw"])
         np.testing.assert_array_equal(space.dequantize_pitch(space.quantize_pitch(act["delta_pitch"])), act["delta_pitch"])
         fire = act["buttons"][:, 7] > 0
-        seen = me[:, PF["los_mask"]] != 0
-        assert not (fire & ~seen).any(), "fired with no enemy in line of sight"
+        seen = enemies_in_view(env.players, me[:, PF["los_mask"]]).any(axis=1)
+        assert not (fire & ~seen).any(), "fired with no enemy in view"
         assert (_speed(me)[fire] <= V2.fire_max_speed).all(), "fired while moving"
         assert (np.hypot(act["delta_yaw"], act["delta_pitch"])[fire] <= V2.fire_max_turn_deg + 1e-3).all(), "fired on a flick"
-        assert not (seen & act["buttons"][:, :4].any(axis=1)).any(), "walked with an enemy in sight"
+        # Well inside the view (the rule tests the aim point, this the chest, so leave a margin).
+        inner = enemies_in_view(env.players, me[:, PF["los_mask"]], INNER).any(axis=1)
+        assert not (inner & act["buttons"][:, :4].any(axis=1)).any(), "walked with an enemy in view"
         fired += int(fire.sum())
         flicks += int((np.abs(act["delta_yaw"]) > 20.0).sum())
         strafed += int(act["buttons"][:, 2:4].any(axis=1).sum())
@@ -111,3 +114,40 @@ def test_route_look_point_is_in_sight_and_aim_points_are_visible_body_points() -
             checked_aim += int(has.sum())
         env.step(scripted_action(env, V2))
     assert checked_look > 100 and checked_aim > 100, (checked_look, checked_aim)
+
+
+def test_version2_ignores_an_enemy_outside_its_field_of_view() -> None:
+    """An enemy with a clear line to it but behind the ego is not a target: no stop, no flick, no shot."""
+    from cs2rl.live.scenarios import CombatScenario, SpawnPoint
+    ego, foe = (1420.0, 1280.0, -4.0), (1120.0, 560.0, 14.0)  # A long, open ground
+    toward = float(np.degrees(np.arctan2(foe[1] - ego[1], foe[0] - ego[0])))
+    params = {("bot", "reaction_time"): 1e9, ("bot", "move_mode"): 0}
+    seen = {}
+    for name, yaw in (("facing", toward + 20.0), ("behind", toward + 150.0)):
+        sc = CombatScenario(name, "duel", "de_dust2", "CT", (SpawnPoint("CT", ego, yaw=yaw, weapon="weapon_m4a1"), SpawnPoint("T", foe, yaw=0.0, weapon="weapon_ak47")), max_steps=64)  # fmt: skip
+        env = FastSimVecEnv(FastSimConfig(num_envs=2, scenarios=(sc,), obs_mode="legal", seed=1, params=params))
+        env.reset(1)
+        assert (env.players[:, 0, PF["los_mask"]] != 0).all(), "the probe needs a clear line between the two"
+        seen[name] = enemies_in_view(env.players, env.players[:, 0, PF["los_mask"]]).any(axis=1).copy()
+        act = scripted_action(env, V2)
+        v1 = scripted_action(env, ScriptedTeacherConfig(aim_height=61.0))
+        if name == "facing":
+            assert (np.abs(act["delta_yaw"] + 20.0 * 0.85) < 1.5).all() and not act["buttons"][:, :4].any()
+        else:
+            assert act["buttons"][:, :4].any(axis=1).all() and not act["buttons"][:, 7].any()
+            assert (np.abs(v1["delta_yaw"]) == 12.0).all()  # version 1 turns to it
+    assert seen["facing"].all() and not seen["behind"].any()
+
+
+def test_hybrid_switch_gives_fights_to_the_learned_teacher_for_a_second_after() -> None:
+    from cs2rl.sim.scripted_teacher import HybridSwitch
+
+    sw = HybridSwitch(2, hold_steps=16)
+    no, new = np.zeros(2, bool), np.zeros(2, bool)
+    assert not sw.update(no, np.ones(2, bool)).any()
+    assert sw.update(np.array([True, False]), new).tolist() == [True, False]
+    for _ in range(16):
+        assert sw.update(no, new).tolist() == [True, False]
+    assert not sw.update(no, new).any()
+    assert sw.update(np.array([True]), np.array([False]), np.array([1])).tolist() == [True]
+    assert sw.update(no, np.array([False, True])).tolist() == [False, False]  # a new episode forgets the fight

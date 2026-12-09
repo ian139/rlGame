@@ -21,6 +21,7 @@ import gzip
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -34,20 +35,28 @@ _trainer = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_trainer)
 
 
-def label_episode(policy, bridge: LiveObsBridge, space: ActionSpace, d: dict) -> list[dict]:
+def label_episode(policy, bridge: LiveObsBridge, space: ActionSpace, d: dict, hybrid=None) -> list[dict]:
     ego = int(d["meta"]["ego_slot"])
     snaps = [d["meta"]["reset_snapshot"], *(s["snapshot"] for s in d["steps"])]
     spawn_xy = np.array([sp["pos"][:2] for sp in d["meta"]["spawns"]])
     part = [p["slot"] for p in snaps[0]["players"] if p["player_alive"] and np.min(np.hypot(*(spawn_xy - [p["pos_x"], p["pos_y"]]).T)) < 48.0]
     rows = []
+    if hybrid is not None:  # the hybrid labeller keeps its own bridges and its switch
+        spawns = [SimpleNamespace(pos=tuple(sp["pos"])) for sp in d["meta"]["spawns"]]
+        hybrid.start_episode(0, SimpleNamespace(name=d["meta"]["scenario"], spawns=spawns, max_steps=max(len(snaps), 2)))
     for i, raw in enumerate(snaps[:-1]):  # the action recorded at step i follows snapshot i
         snap = LiveServerSnapshot.from_response({"state": raw, "events": raw["events"]})
         me = next((p for p in snap.players if p.slot == ego), None)
         if me is None or not me.player_alive:
             break
         obs = bridge.observe([snap], [ego], [i], [max(len(snaps), 2)], [i == 0], [part])
-        with torch.no_grad():
-            pitch, yaw, btn, _, _ = policy.act(torch.from_numpy(obs), greedy=True)
+        if hybrid is not None:
+            act = hybrid.act(0, snap, ego)
+            pitch, yaw = torch.tensor([act["pitch_bin"]]), torch.tensor([act["yaw_bin"]])
+            btn = torch.from_numpy(act["buttons"][list(_trainer.TRAINABLE_BUTTONS)])[None]
+        else:
+            with torch.no_grad():
+                pitch, yaw, btn, _, _ = policy.act(torch.from_numpy(obs), greedy=True)
         foe = next((p for p in snap.players if p.slot in part and p.team_num != me.team_num and p.player_alive), None)
         row = {
             "label_dyaw": float(space.dequantize_yaw(yaw.numpy())[0]),
@@ -73,6 +82,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--live", nargs="+", required=True)
+    ap.add_argument("--hybrid", action="store_true", help="label with the hybrid: --ckpt in fights, scripted version 2 otherwise")
     ap.add_argument("--json", default=None)
     args = ap.parse_args()
     paths = sorted(f for g in args.live for f in glob.glob(g))
@@ -87,12 +97,17 @@ def main() -> None:
     policy.load_state_dict({k: v for k, v in ckpt["policy"].items() if not k.startswith("critic_net")}, strict=False)
     policy.eval()
     space = ActionSpace()
+    hybrid = None
+    if args.hybrid:
+        from cs2rl.sim.live_teacher import HybridSimTeacherPolicy
+
+        hybrid = HybridSimTeacherPolicy(args.ckpt, 1)
     rows, active_rows = [], []
     for k, path in enumerate(paths):
         with gzip.open(path, "rt") as f:
             d = json.load(f)
-        ep = label_episode(policy, bridge, space, d)
-        if k == 0 and ep != label_episode(policy, bridge, space, d):
+        ep = label_episode(policy, bridge, space, d, hybrid)
+        if k == 0 and ep != label_episode(policy, bridge, space, d, hybrid):
             raise SystemExit("labels are not deterministic for the same episode")
         rows += ep
         if "active" in d["meta"]["label"]:

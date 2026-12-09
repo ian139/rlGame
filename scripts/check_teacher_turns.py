@@ -5,7 +5,7 @@ Plays the eight live eval scenarios (eval set v2) in the simulator, with the scr
 teacher or a learned checkpoint decoded greedily, and reports:
 
 - the size of the yaw and pitch turn per 16 Hz step, split by whether an enemy is in the
-  ego's own line of sight, as percentiles and as the share of steps with no turn at all;
+  ego's view (clear line of sight and inside the field of view), as percentiles and as the share of steps with no turn at all;
 - the time from an enemy coming into sight to the first shot;
 - the win rate, so a change in view movement can be read against what it costs.
 
@@ -30,7 +30,13 @@ import torch
 from cs2rl.models.action_space import ActionSpace
 from cs2rl.sim.env import GF, PF, FastSimConfig, FastSimVecEnv
 from cs2rl.sim.scenarios import EVAL_V2_SCENARIOS, FULL_ROUND_SCENARIOS
-from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, scripted_labels
+from cs2rl.sim.scripted_teacher import (
+    HybridSwitch,
+    ScriptedTeacherConfig,
+    enemies_in_view,
+    hybrid_labels,
+    scripted_labels,
+)
 
 _spec = importlib.util.spec_from_file_location("train_sim_teacher", Path(__file__).with_name("train_sim_teacher.py"))
 _trainer = importlib.util.module_from_spec(_spec)
@@ -40,7 +46,7 @@ HUMAN = Path("data/human_prior/human_turn_size_16hz.json")
 QS = (50, 75, 90, 95, 99)
 
 
-def run(policy, cfg: ScriptedTeacherConfig, scenarios, n: int, steps: int, seed: int) -> dict:
+def run(policy, cfg: ScriptedTeacherConfig, scenarios, n: int, steps: int, seed: int, hybrid: bool = False) -> dict:
     env = FastSimVecEnv(
         FastSimConfig(
             num_envs=n, scenarios=scenarios, obs_mode="legal", seed=seed, retakes_as_elimination=True,
@@ -49,7 +55,8 @@ def run(policy, cfg: ScriptedTeacherConfig, scenarios, n: int, steps: int, seed:
     )
     space = ActionSpace()
     obs, _ = env.reset(seed)
-    p = env.max_players
+    switch = HybridSwitch(n) if hybrid else None
+    learned_steps = all_steps = 0
     pad = 0 if policy is None else policy.trunk[0].in_features - env.obs_dim
     stats = _trainer.EpisodeStats(n)
     turns = {(seen, axis): [] for seen in (True, False) for axis in ("yaw", "pitch")}
@@ -67,13 +74,15 @@ def run(policy, cfg: ScriptedTeacherConfig, scenarios, n: int, steps: int, seed:
                     o = np.concatenate([obs[:, :-48], np.zeros((n, pad), np.float32), obs[:, -48:]], axis=1)
                 tp, ty, btn, _, _ = policy.act(torch.from_numpy(o), greedy=True)
             action = _trainer.to_env_action(tp, ty, btn)
+            if switch is not None:
+                action = hybrid_labels(env, space, action, switch)
+                learned_steps += int(action.pop("learned").sum())
+                all_steps += n
             pitch, yaw = action["pitch_bin"], action["yaw_bin"]
         players = env.players
         me = players[:, 0]
         alive = me[:, PF["alive"]] > 0
-        enemy = (players[:, :, PF["alive"]] > 0) & (players[:, :, PF["active"]] > 0) & (players[:, :, PF["team"]] != me[:, None, PF["team"]])
-        los = me[:, PF["los_mask"]].astype(np.int64)
-        seen = (enemy & (((los[:, None] >> np.arange(p)[None, :]) & 1) > 0)).any(axis=1)
+        seen = enemies_in_view(players, me[:, PF["los_mask"]]).any(axis=1)  # clear line and inside the field of view
         dy, dp = np.abs(space.dequantize_yaw(yaw)), np.abs(space.dequantize_pitch(pitch))
         for flag in (True, False):
             m = alive & (seen == flag)
@@ -89,6 +98,8 @@ def run(policy, cfg: ScriptedTeacherConfig, scenarios, n: int, steps: int, seed:
         stats.update(env, ego_team, reward, term, trunc)
         since_seen[(term | trunc).astype(bool)] = -1
     out: dict = {"win": stats.summary()}
+    if hybrid:
+        out["learned_step_share"] = learned_steps / max(all_steps, 1)
     for (flag, axis), chunks in turns.items():
         x = np.concatenate(chunks)
         if len(x) == 0:  # e.g. a duel whose players see each other from the first step
@@ -108,6 +119,7 @@ def main() -> None:
     ap.add_argument("--ckpt", default=None)
     ap.add_argument("--scripted", type=int, default=None, metavar="VERSION", help="the scripted sim teacher, version 1 or 2")
     ap.add_argument("--full-rounds", action="store_true", help="full-round scenarios (long walks) instead of eval set v2")
+    ap.add_argument("--hybrid", action="store_true", help="the hybrid labeller: --ckpt in fights, scripted version 2 otherwise")
     ap.add_argument("--envs", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=1500)
     ap.add_argument("--json", default=None)
@@ -121,9 +133,11 @@ def main() -> None:
         policy.load_state_dict({k: v for k, v in ckpt["policy"].items() if not k.startswith("critic_net")}, strict=False)
         policy.eval()
     scenarios = FULL_ROUND_SCENARIOS if args.full_rounds else EVAL_V2_SCENARIOS
-    out = run(policy, ScriptedTeacherConfig(aim_height=61.0, version=args.scripted or 1), scenarios, args.envs, args.steps, seed=10_000)
+    out = run(policy, ScriptedTeacherConfig(aim_height=61.0, version=args.scripted or 1), scenarios, args.envs, args.steps, seed=10_000, hybrid=args.hybrid)
     human = json.loads(HUMAN.read_text()) if HUMAN.is_file() else None
     w = out["win"]
+    if args.hybrid:
+        print(f"learned teacher acts on {out['learned_step_share']:.2f} of steps")
     print(f"win rate {w['win_rate']:.3f} (+-{w['win_rate_se']:.3f}), timeouts {w['timeout_rate']:.3f}, {w['episodes']:,} episodes")
     for key in ("enemy_in_line_of_sight", "no_enemy_in_line_of_sight"):
         print(f"\n{key}: {out[key]['n']:,} steps")

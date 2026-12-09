@@ -15,14 +15,15 @@ human play (most steps no turn, a tail of large ones), and what it aims at:
   the enemy's position once the whole path is in sight) and moves only when it is more than
   `walk_deadband_deg` off, by a share of the error that grows to all of it at
   `walk_full_deg`, capped at `walk_turn_cap`. The feet
-  go to the walk point with whichever of the eight key directions is nearest (the next
-  nearest while it is barely moving, which frees it from door frames), so walking no longer
-  needs the view to follow each path node.
+  go to the walk point with whichever of the eight key directions is nearest, so walking no
+  longer needs the view to follow each path node. While it is barely moving it takes the
+  next key direction over, which frees it from door frames.
 - Aiming: the turn is `aim_gain` of the error up to `flick_yaw_step` / `flick_pitch_step`, so
   a large error is closed in one or two large steps and small ones by small corrections.
 - It fires only once it has all but stopped (`fire_max_speed`) and not on the step of a
-  turn larger than `fire_max_turn_deg`, and it allows for the aim punch (`recoil_comp`).
-  The punch is in the sim state but not in a live snapshot, where it reads as zero.
+  turn larger than `fire_max_turn_deg`.
+- An enemy is in sight only inside the rendered field of view (`enemies_in_view`), not
+  anywhere it has a clear line to. An enemy behind it is walked toward like a hidden one.
 - It aims at the first part of the enemy in its clear sight (head, chest, knees, then the
   body's edge) instead of always at `aim_height`, which can be behind cover.
 - Every turn is an exact action-space bin (walking rounds toward zero so it cannot
@@ -36,7 +37,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from cs2rl.models.action_space import ActionSpace
-from cs2rl.sim.env import PF, FastSimVecEnv
+from cs2rl.sim.env import GF, PF, FastSimVecEnv
 
 FORWARD, BACK, LEFT, RIGHT, FIRE = 0, 1, 2, 3, 7
 _SPACE = ActionSpace()
@@ -70,13 +71,40 @@ class ScriptedTeacherConfig:
     aim_first: int = 0  # body point to aim at when it shows: 0 head, 1 chest, 2 knees
     fire_max_speed: float = 30.0  # units/s; hold fire while moving faster (version 2)
     fire_max_turn_deg: float = 8.0  # no shot on the step of a larger turn: flick, then fire (version 2)
-    recoil_comp: float = 1.0  # share of the aim punch the aim allows for (version 2)
+    # Half the rendered field of view (live: 106.26 x 73.74 degrees). Version 2 treats an enemy
+    # as in sight only inside it.
+    fov_half_yaw: float = 53.13
+    fov_half_pitch: float = 36.87
     walk_deadband_deg: float = 4.0
     walk_full_deg: float = 25.0
     walk_turn_cap: float = 45.0
     walk_obstructed_speed: float = 100.0  # units/s
+    walk_pitch_cap: float = 15.0  # degrees up or down the view rests at while walking
     flick_yaw_step: float = 45.0
     flick_pitch_step: float = 30.0
+
+
+def _inside_view(to: np.ndarray, me: np.ndarray, cfg: ScriptedTeacherConfig) -> np.ndarray:
+    """`[B, P]`: is the point at offset `to[b, j]` from the ego's eye inside its field of view."""
+    yaw = (np.degrees(np.arctan2(to[:, :, 1], to[:, :, 0])) - me[:, None, PF["yaw"]] + 180.0) % 360.0 - 180.0
+    pitch = -np.degrees(np.arctan2(to[:, :, 2], np.hypot(to[:, :, 0], to[:, :, 1]))) - me[:, None, PF["pitch"]]
+    return (np.abs(yaw) <= cfg.fov_half_yaw) & (np.abs(pitch) <= cfg.fov_half_pitch)
+
+
+def enemies_in_view(players: np.ndarray, los_bits: np.ndarray, cfg: ScriptedTeacherConfig | None = None) -> np.ndarray:
+    """`[B, P]`: living enemies the ego has a clear line to and that are inside its field of view.
+
+    The chest stands for the body here. This is "an enemy in sight" for the checks and for
+    the hybrid labeller's switch.
+    """
+    cfg = cfg or ScriptedTeacherConfig(version=2)
+    b, p = players.shape[0], players.shape[1]
+    me = players[:, 0]
+    enemy = (players[:, :, PF["alive"]] > 0) & (players[:, :, PF["active"]] > 0) & (players[:, :, PF["team"]] != me[:, None, PF["team"]])
+    eye = me[:, PF["pos"] : PF["pos"] + 3] + np.stack([np.zeros(b), np.zeros(b), 64.0 - 18.0 * me[:, PF["duck"]]], axis=1)
+    chest = players[:, :, PF["pos"] : PF["pos"] + 3] + [0.0, 0.0, 46.0]
+    clear = ((np.asarray(los_bits, dtype=np.int64)[:, None] >> np.arange(p)[None, :]) & 1) > 0
+    return enemy & clear & _inside_view(chest - eye[:, None, :], me, cfg) & (me[:, None, PF["alive"]] > 0)
 
 
 def scripted_action(env: FastSimVecEnv, cfg: ScriptedTeacherConfig | None = None) -> dict[str, np.ndarray]:
@@ -125,6 +153,8 @@ def scripted_action_arrays(
     if v2:  # shoot the part that shows: the head can be behind cover while a shoulder is not
         target = np.where(np.isfinite(aim), aim, target)
     to = target - eye[:, None, :]
+    if v2:
+        visible &= _inside_view(to, me, cfg)
     dist = np.linalg.norm(to, axis=2)
     dist_vis = np.where(visible, dist, np.inf)
     j = dist_vis.argmin(axis=1)
@@ -133,9 +163,6 @@ def scripted_action_arrays(
     err_yaw = (np.degrees(np.arctan2(t[:, 1], t[:, 0])) - me[:, PF["yaw"]] + 180.0) % 360.0 - 180.0
     err_pitch = -np.degrees(np.arctan2(t[:, 2], np.hypot(t[:, 0], t[:, 1]))) - me[:, PF["pitch"]]
     if v2:
-        # Bullets leave along the view plus the aim punch, so that sum is what has to be on target.
-        err_yaw = err_yaw - cfg.recoil_comp * me[:, PF["punch_yaw"]]
-        err_pitch = err_pitch - cfg.recoil_comp * me[:, PF["punch_pitch"]]
         aim_dy = _snap(np.clip(cfg.aim_gain * err_yaw, -cfg.flick_yaw_step, cfg.flick_yaw_step), _YAW_STEPS, toward_zero=False)
         aim_dp = _snap(np.clip(cfg.aim_gain * err_pitch, -cfg.flick_pitch_step, cfg.flick_pitch_step), _PITCH_STEPS, toward_zero=False)
     else:
@@ -172,7 +199,9 @@ def scripted_action_arrays(
         far = flat > 48.0  # nearer than this the bearing swings with every step
         look_yaw = (np.degrees(np.arctan2(v[:, 1], v[:, 0])) - me[:, PF["yaw"]] + 180.0) % 360.0 - 180.0
         # Both ends at standing eye height, so level ground asks for a level view.
-        look_pitch = -np.degrees(np.arctan2(v[:, 2] + 18.0 * me[:, PF["duck"]], np.maximum(flat, 1.0))) - me[:, PF["pitch"]]
+        # Capped: staring down a drop or up a stair would put level enemies outside the view.
+        look_pitch = -np.degrees(np.arctan2(v[:, 2] + 18.0 * me[:, PF["duck"]], np.maximum(flat, 1.0)))
+        look_pitch = np.clip(look_pitch, -cfg.walk_pitch_cap, cfg.walk_pitch_cap) - me[:, PF["pitch"]]
 
         def rest(err: np.ndarray, steps: np.ndarray) -> np.ndarray:
             # Share of the error closed this step: none inside the deadband, all of it from
@@ -213,4 +242,42 @@ def scripted_labels(env: FastSimVecEnv, space: ActionSpace, cfg: ScriptedTeacher
         "yaw_bin": space.quantize_yaw(act["delta_yaw"]),
         "buttons": act["buttons"],
         **act,
+    }
+
+
+class HybridSwitch:
+    """Which labeller acts, per env: the learned teacher in a fight, the scripted one otherwise.
+
+    A fight is any step with an enemy in view (`enemies_in_view`) and the `hold_steps` steps
+    after the last such step (16 = one second), so the learned teacher also handles an enemy
+    that ducks behind cover. Everything else, which is walking, goes to the scripted teacher:
+    a learned teacher has no path in its observation and can take to spinning on the spot.
+    """
+
+    def __init__(self, num_envs: int, hold_steps: int = 16) -> None:
+        self.hold_steps = int(hold_steps)
+        self._since = np.full(num_envs, self.hold_steps + 1, dtype=np.int64)
+
+    def update(self, in_view: np.ndarray, new_episode: np.ndarray, idx: np.ndarray | None = None) -> np.ndarray:
+        """Advance envs `idx` (default all) one step; returns True where the learned teacher acts."""
+        idx = np.arange(len(self._since)) if idx is None else np.asarray(idx)
+        since = np.where(new_episode, self.hold_steps + 1, self._since[idx] + 1)
+        since = np.where(in_view, 0, np.minimum(since, self.hold_steps + 1))
+        self._since[idx] = since
+        return since <= self.hold_steps
+
+
+def hybrid_labels(
+    env: FastSimVecEnv, space: ActionSpace, learned: dict[str, np.ndarray], switch: HybridSwitch, cfg: ScriptedTeacherConfig | None = None
+) -> dict[str, np.ndarray]:
+    """The hybrid labeller's action in the sim: `learned` (`pitch_bin`, `yaw_bin`, 12 `buttons`) where `switch` says so, scripted version 2 elsewhere."""
+    cfg = cfg or ScriptedTeacherConfig(aim_height=61.0, version=2)
+    ref = scripted_labels(env, space, cfg)
+    in_view = enemies_in_view(env.players, env.players[:, 0, PF["los_mask"]], cfg).any(axis=1)
+    use = switch.update(in_view, env.globals[:, GF["step"]] == 0)
+    return {
+        "pitch_bin": np.where(use, learned["pitch_bin"], ref["pitch_bin"]),
+        "yaw_bin": np.where(use, learned["yaw_bin"], ref["yaw_bin"]),
+        "buttons": np.where(use[:, None], learned["buttons"], ref["buttons"]).astype(np.float32),
+        "learned": use,
     }
