@@ -534,6 +534,34 @@ impl BatchEnv {
         })
     }
 
+    /// For each env: the point the ego should walk toward to reach its nearest living enemy
+    /// along the walk graph (`lookahead` edges ahead), written as `[B, 3]`. Falls back to the
+    /// enemy's position when either is off the graph, and to the ego's own position when no
+    /// enemy is alive. Uses true enemy positions: for scripted teachers and shaping only.
+    pub fn ego_waypoints(&self, lookahead: usize, out: &mut [f32]) {
+        let nav = self.nav();
+        self.envs.par_iter().zip(out.par_chunks_mut(3)).for_each(|(e, o)| {
+            let ego = &e.players[0];
+            let mut goal: Option<V3> = None;
+            let mut best = f32::MAX;
+            for j in 1..e.n {
+                let q = &e.players[j];
+                if q.alive && q.team != ego.team {
+                    let d = (q.mv.pos - ego.mv.pos).len();
+                    if d < best {
+                        best = d;
+                        goal = Some(q.mv.pos);
+                    }
+                }
+            }
+            let w = match goal {
+                Some(g) => nav.waypoint(ego.mv.pos, g, lookahead).unwrap_or(g),
+                None => ego.mv.pos,
+            };
+            o.copy_from_slice(&w.to_array());
+        });
+    }
+
     /// Rebuild the hitbox set from the extracted pose and the current `arm_radius_scale`.
     pub fn refresh_hitboxes(&mut self) {
         let mut hb = combat::default_hitboxes();

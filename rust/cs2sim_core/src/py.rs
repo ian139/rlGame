@@ -252,6 +252,16 @@ impl SimCore {
         Ok(())
     }
 
+    /// Walk-graph waypoint from each env's ego toward its nearest living enemy, `[B, 3]`.
+    #[pyo3(signature = (out, lookahead=3))]
+    fn ego_waypoints(&self, py: Python<'_>, mut out: RwF<'_>, lookahead: usize) -> PyResult<()> {
+        let o = out.as_slice_mut()?;
+        want("out", o.len(), self.env.num_envs() * 3)?;
+        let env = &self.env;
+        py.detach(|| env.ego_waypoints(lookahead, o));
+        Ok(())
+    }
+
     /// Open-loop movement replay of recorded inputs; see `env::replay_movement`.
     #[allow(clippy::too_many_arguments)]
     fn replay_movement(

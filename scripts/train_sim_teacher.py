@@ -23,7 +23,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from cs2rl.models.action_space import ActionSpace
 from cs2rl.sim.env import GF, PF, FastSimConfig, FastSimVecEnv, default_sim_scenarios
+from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, scripted_labels
 
 TRAINABLE_BUTTONS = (0, 1, 2, 3, 4, 5, 6, 7, 9)  # forward back left right jump duck walk fire reload
 EV_ROUND_END = 3
@@ -193,6 +195,10 @@ def main() -> None:
     ap.add_argument("--max-env-steps", type=float, default=float("inf"))
     ap.add_argument("--nav-shaping-coef", type=float, default=0.0, help="potential-based shaping on walking distance to the nearest enemy (per unit)")
     ap.add_argument("--timeout-penalty", type=float, default=0.0, help="reward added when the episode hits its step limit")
+    ap.add_argument("--warmstart-updates", type=int, default=0, help="first N updates imitate the scripted teacher (DAgger in the sim) instead of PPO")
+    ap.add_argument("--kl-anchor", type=float, default=0.0, help="after the warm start: coefficient on KL(warm-start policy || policy), decaying linearly to 0")
+    ap.add_argument("--kl-anchor-updates", type=int, default=300, help="updates over which the KL anchor decays to 0")
+    ap.add_argument("--teacher-aim-height", type=float, default=61.0, help="scripted teacher aim point above the enemy's feet (61 = head)")
     ap.add_argument("--curriculum", action="store_true", help="kind=full only: short duels first, then mixed, then full rounds (needs --max-env-steps)")
     ap.add_argument("--eval-only", type=str, default=None, help="checkpoint to evaluate instead of training")
     ap.add_argument("--lr", type=float, default=3e-4)
@@ -251,6 +257,11 @@ def main() -> None:
     log = (out / "metrics.jsonl").open("w")
     log.write(json.dumps({"update": 0, "env_steps": 0, **baseline}) + "\n")
 
+    space = ActionSpace()
+    teacher_cfg = ScriptedTeacherConfig(aim_height=args.teacher_aim_height)
+    ref_policy = None  # frozen copy of the warm-started policy, for the KL anchor
+    btn_idx = list(TRAINABLE_BUTTONS)
+
     def train_scenarios(progress: float) -> tuple[str, ...]:
         if not args.curriculum:
             return names
@@ -282,15 +293,46 @@ def main() -> None:
             phase = train_scenarios(env_steps / args.max_env_steps)
             env.set_scenarios(phase)
             print(f"curriculum: now training on {len(phase)} scenarios at {env_steps:,} env steps", flush=True)
+        warm = update <= args.warmstart_updates
+        if not warm and args.warmstart_updates and args.kl_anchor and ref_policy is None:
+            import copy
+
+            ref_policy = copy.deepcopy(policy).eval()
+            for prm in ref_policy.parameters():
+                prm.requires_grad_(False)
+            torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update}, out / "warmstart.pt")
+            ws_eval = {
+                "sampled": evaluate(env, policy, device, eval_steps, 10_000, eval_names),
+                "greedy": evaluate(env, policy, device, eval_steps, 10_000, eval_names, greedy=True),
+            }
+            print(f"warm-started policy after {update - 1} updates: {ws_eval}", flush=True)
+            log.write(json.dumps({"update": update - 1, "env_steps": env_steps, "warmstart_eval": ws_eval}) + "\n")
+            env.set_scenarios(phase)
+            obs_np, _ = env.reset(args.seed + update)
+            stats = EpisodeStats(b)
+        # Share of envs the scripted teacher drives this rollout (DAgger mixing), 1 -> 0 over the warm start.
+        beta = max(0.0, 1.0 - (update - 1) / max(1, args.warmstart_updates)) if warm else 0.0
         for i in range(t):
             obs = torch.from_numpy(obs_np).to(device)
             ego_team = env.globals[:, GF["ego_team"]].copy()
             cs = torch.from_numpy(critic_state(env)).to(device) if critic_dim else None
             with torch.no_grad():
                 pitch, yaw, btn, logp, val = policy.act(obs, cs)
+            if warm:
+                lab = scripted_labels(env, space, teacher_cfg)
+                t_pitch = torch.from_numpy(lab["pitch_bin"]).to(device)
+                t_yaw = torch.from_numpy(lab["yaw_bin"]).to(device)
+                t_btn = torch.from_numpy(lab["buttons"][:, btn_idx]).to(device)
+                lead = torch.rand(b, device=device) < beta
+                # Execute the teacher's action where it leads, the student's elsewhere; always
+                # store the teacher's action as the label.
+                step_action = to_env_action(torch.where(lead, t_pitch, pitch), torch.where(lead, t_yaw, yaw), torch.where(lead[:, None], t_btn, btn))
+                pitch, yaw, btn = t_pitch, t_yaw, t_btn
+            else:
+                step_action = to_env_action(pitch, yaw, btn)
             if critic_dim:
                 cs_buf[i] = cs
-            obs_np, reward, term, trunc, _ = env.step(to_env_action(pitch, yaw, btn))
+            obs_np, reward, term, trunc, _ = env.step(step_action)
             stats.update(env, ego_team, reward, term, trunc)
             obs_buf[i], pitch_buf[i], yaw_buf[i], btn_buf[i], logp_buf[i], val_buf[i] = obs, pitch, yaw, btn, logp, val
             rew_buf[i] = torch.from_numpy(reward.copy()).to(device)
@@ -323,10 +365,27 @@ def main() -> None:
             perm = torch.randperm(t * b, device=device)
             for mb in perm.chunk(args.minibatches):
                 logp, ent, val = policy.evaluate(f_obs[mb], f_pitch[mb], f_yaw[mb], f_btn[mb], None if f_cs is None else f_cs[mb])
-                ratio = (logp - f_logp[mb]).exp()
-                pg = -torch.min(ratio * f_adv[mb], ratio.clamp(0.8, 1.2) * f_adv[mb]).mean()
                 vloss = 0.5 * (val - f_ret[mb]).pow(2).mean()
-                loss = pg + 0.5 * vloss - args.ent_coef * ent.mean()
+                if warm:
+                    # Imitation: maximise the likelihood of the scripted teacher's action.
+                    loss = -logp.mean() + 0.5 * vloss
+                else:
+                    ratio = (logp - f_logp[mb]).exp()
+                    pg = -torch.min(ratio * f_adv[mb], ratio.clamp(0.8, 1.2) * f_adv[mb]).mean()
+                    loss = pg + 0.5 * vloss - args.ent_coef * ent.mean()
+                    if ref_policy is not None:
+                        done_frac = (update - args.warmstart_updates - 1) / max(1, args.kl_anchor_updates)
+                        coef = args.kl_anchor * max(0.0, 1.0 - done_frac)
+                        if coef > 0:
+                            with torch.no_grad():
+                                rp, ry, rb, _ = ref_policy.dists(f_obs[mb], None if f_cs is None else f_cs[mb])
+                            cp, cy, cb, _ = policy.dists(f_obs[mb], None if f_cs is None else f_cs[mb])
+                            kl = (
+                                torch.distributions.kl_divergence(rp, cp)
+                                + torch.distributions.kl_divergence(ry, cy)
+                                + torch.distributions.kl_divergence(rb, cb).sum(-1)
+                            ).mean()
+                            loss = loss + coef * kl
                 opt.zero_grad()
                 loss.backward()
                 nn.utils.clip_grad_norm_(policy.parameters(), 0.5)
@@ -335,7 +394,8 @@ def main() -> None:
         row = {
             "update": update, "env_steps": env_steps, "minutes": (time.time() - start) / 60,
             "steps_per_sec": env_steps / (time.time() - start), "kl": float(np.mean(kls)),
-            "value_loss": float(vloss), "train_scenarios": len(phase), **stats.summary(),
+            "value_loss": float(vloss), "train_scenarios": len(phase), "phase": "imitate" if warm else "ppo",
+            "teacher_share": beta, **stats.summary(),
         }  # fmt: skip
         log.write(json.dumps(row) + "\n")
         log.flush()
