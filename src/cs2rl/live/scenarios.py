@@ -373,6 +373,21 @@ DUST2_EVAL_V2_REPLACEMENTS: tuple[CombatScenario, ...] = (
             SpawnPoint("T", (-1720.0, 1980.0, 6.0), yaw=40.0, weapon="weapon_ak47"),
         ),
     ),
+    CombatScenario(
+        name="dust2_b_retake_3v3_ct_v2_1",
+        kind="retake",
+        map_name="de_dust2",
+        ego_team="CT",
+        max_steps=384,
+        spawns=(
+            SpawnPoint("CT", (-1720.0, 1980.0, 6.0), yaw=82.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (-1260.0, 2280.0, 14.0), yaw=150.0, weapon="weapon_m4a1"),
+            SpawnPoint("CT", (-950.0, 2380.0, -38.0), yaw=165.0, weapon="weapon_m4a1"),
+            SpawnPoint("T", (-1634.0, 2600.0, 12.0), yaw=-98.0, weapon="weapon_ak47", has_bomb=True),
+            SpawnPoint("T", (-1958.0, 2913.0, 40.0), yaw=-60.0, weapon="weapon_ak47"),
+            SpawnPoint("T", (-1460.0, 2760.0, 12.0), yaw=-125.0, weapon="weapon_ak47"),
+        ),
+    ),
 )
 
 DUST2_TRAIN_SCENARIOS: tuple[CombatScenario, ...] = (
@@ -403,6 +418,18 @@ EVAL_SET_V2_SCENARIO_NAMES: tuple[str, ...] = (
     "dust2_b_tunnels_duel_ct_v2",
     "dust2_a_retake_3v3_ct",
     "dust2_b_retake_3v3_ct_v2",
+    "dust2_a_long_skirmish_2v2_t",
+    "dust2_mid_cat_skirmish_2v2_t",
+)
+
+# Eval Set v2.1: replaces dead dust2_b_retake_3v3_ct_v2 (0-2.3 dmg even for teacher) with v2.1.
+EVAL_SET_V2_1_SCENARIO_NAMES: tuple[str, ...] = (
+    "dust2_a_long_duel_ct_v2",
+    "dust2_a_short_duel_ct",
+    "dust2_mid_xbox_duel_ct_v2",
+    "dust2_b_tunnels_duel_ct_v2",
+    "dust2_a_retake_3v3_ct",
+    "dust2_b_retake_3v3_ct_v2_1",
     "dust2_a_long_skirmish_2v2_t",
     "dust2_mid_cat_skirmish_2v2_t",
 )

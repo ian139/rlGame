@@ -1,0 +1,121 @@
+"""A sim-trained teacher acting on live game snapshots (for live evaluation and labelling).
+
+`SimTeacherPolicy` wraps a checkpoint from `scripts/train_sim_teacher.py` and the
+`LiveObsBridge`. Per live env it takes the current `LiveServerSnapshot` and returns the
+action dict the live env executes (`pitch_bin`, `yaw_bin`, 12 `buttons`, `weapon_class`),
+decoded greedily.
+
+    policy = SimTeacherPolicy("runs/.../latest.pt", num_envs=len(vec_env.envs))
+    policy.start_episode(w, scenario)            # after each env reset
+    action = policy.act(w, snapshot, ego_slot)   # every step, before apply_action_only
+
+The scenario's players are found on the episode's first snapshot as the living players
+standing on the scenario's spawn points: the fleet's reset snapshot still holds the surplus
+bots, which must not take observation slots.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from cs2rl.live.protocol import LiveServerSnapshot
+from cs2rl.sim.bridge import LiveObsBridge
+
+TRAINABLE_BUTTONS = (0, 1, 2, 3, 4, 5, 6, 7, 9)  # as scripts/train_sim_teacher.py
+SPAWN_MATCH_RADIUS = 48.0
+
+
+class _TeacherNet(nn.Module):
+    """Actor part of `train_sim_teacher.TeacherPolicy` (same parameter names)."""
+
+    def __init__(self, obs_dim: int, hidden: int) -> None:
+        super().__init__()
+        self.trunk = nn.Sequential(
+            nn.Linear(obs_dim, hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh()
+        )
+        self.pitch = nn.Linear(hidden, 65)
+        self.yaw = nn.Linear(hidden, 65)
+        self.buttons = nn.Linear(hidden, len(TRAINABLE_BUTTONS))
+
+
+def scenario_participants(snapshot: LiveServerSnapshot, scenario: Any, ego_slot: int) -> list[int]:
+    """Live slots of the players standing on the scenario's spawn points (plus the ego)."""
+    spawns = np.array([sp.pos[:2] for sp in scenario.spawns], dtype=np.float64)
+    out = [int(ego_slot)]
+    for p in snapshot.players:
+        if p.slot == ego_slot or not p.player_alive or p.team_num not in (2, 3):
+            continue
+        if np.min(np.hypot(spawns[:, 0] - p.pos_x, spawns[:, 1] - p.pos_y)) <= SPAWN_MATCH_RADIUS:
+            out.append(int(p.slot))
+    return out
+
+
+class SimTeacherPolicy:
+    def __init__(self, checkpoint: str | Path, num_envs: int, *, max_players: int | None = None, obs_mode: str = "legal") -> None:
+        ckpt = torch.load(checkpoint, map_location="cpu")
+        obs_dim = int(ckpt["obs_dim"])
+        # Observation = 24 own + 20 per other player + 48 sound features.
+        inferred = (obs_dim - 24 - 48) // 20 + 1
+        self.max_players = int(max_players or inferred)
+        self.bridge = LiveObsBridge(num_envs, self.max_players, obs_mode=obs_mode)
+        if self.bridge.obs_dim != obs_dim:
+            raise ValueError(f"checkpoint expects obs_dim {obs_dim}; a {self.max_players}-player bridge gives {self.bridge.obs_dim}")
+        state = {k: v for k, v in ckpt["policy"].items() if k.split(".")[0] in ("trunk", "pitch", "yaw", "buttons")}
+        self.net = _TeacherNet(obs_dim, state["trunk.0.weight"].shape[0])
+        self.net.load_state_dict(state)
+        self.net.eval()
+        self.num_envs = int(num_envs)
+        self._scenario: list[Any] = [None] * self.num_envs
+        self._step = [0] * self.num_envs
+        self._new = [True] * self.num_envs
+
+    def start_episode(self, env_idx: int, scenario: Any) -> None:
+        """Call after env `env_idx` was reset onto `scenario` (a `CombatScenario`)."""
+        if len(scenario.spawns) > self.max_players:
+            raise ValueError(f"{scenario.name} has {len(scenario.spawns)} players; this teacher handles {self.max_players}")
+        self._scenario[env_idx] = scenario
+        self._step[env_idx] = 0
+        self._new[env_idx] = True
+
+    def act(self, env_idx: int, snapshot: LiveServerSnapshot, ego_slot: int) -> dict[str, Any]:
+        """Greedy action for one env's snapshot, in the live env's action format."""
+        return self.act_batch({env_idx: (snapshot, ego_slot)})[env_idx]
+
+    def act_batch(self, requests: dict[int, tuple[LiveServerSnapshot, int]]) -> dict[int, dict[str, Any]]:
+        """Greedy actions for several envs at once: `{env_idx: (snapshot, ego_slot)}`."""
+        for w in requests:
+            if self._scenario[w] is None:
+                raise ValueError(f"env {w}: start_episode was not called")
+        active = sorted(requests)
+        new = [self._new[w] for w in active]
+        parts = [
+            scenario_participants(requests[w][0], self._scenario[w], int(requests[w][1])) if self._new[w] else None
+            for w in active
+        ]
+        obs = self.bridge.observe_subset(
+            active,
+            [requests[w][0] for w in active],
+            [int(requests[w][1]) for w in active],
+            [self._step[w] for w in active],
+            [int(self._scenario[w].max_steps) for w in active],
+            new,
+            parts,
+        )
+        with torch.no_grad():
+            h = self.net.trunk(torch.from_numpy(obs))
+            pitch = self.net.pitch(h).argmax(-1).numpy()
+            yaw = self.net.yaw(h).argmax(-1).numpy()
+            btn = (self.net.buttons(h) > 0).numpy()
+        out: dict[int, dict[str, Any]] = {}
+        for k, w in enumerate(active):
+            buttons = np.zeros(12, dtype=np.float32)
+            buttons[list(TRAINABLE_BUTTONS)] = btn[k]
+            out[w] = {"pitch_bin": int(pitch[k]), "yaw_bin": int(yaw[k]), "buttons": buttons, "weapon_class": 0}
+            self._step[w] += 1
+            self._new[w] = False
+        return out

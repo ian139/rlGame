@@ -119,10 +119,14 @@ class LiveDAggerConfig:
     teacher_burst_off_steps: int = 0
     teacher_recoil_pitch_per_step: float = 0.0
 
-    # DAgger visible-chunk replay buffer (disabled when replay_max_chunks <= 0).
+    # DAgger replay aggregation (persists labeled chunks to disk across updates and versions).
     replay_max_chunks: int = 0
     replay_mix_ratio: float = 0.5
     replay_novis_keep_prob: float = 0.25
+    replay_persist: bool = True
+    replay_persist_dir: str | None = None
+    replay_load_dirs: tuple[str, ...] = ()
+    replay_vis_balance_prob: float = 0.5
 
     # Action & auxiliary supervision weights.
     aim_novis_weight: float = 0.1
@@ -145,6 +149,7 @@ class LiveDAggerConfig:
     eval_every_updates: int = 10
     eval_repeats: int = 2
     eval_seed: int = 12345
+    select_best_by_in_run_eval: bool = False
     seed: int = 42
 
     def __post_init__(self) -> None:
@@ -578,11 +583,11 @@ def compute_privileged_teacher_action(
             elif v_right < -brake_thresh:
                 buttons[_RIGHT_BTN_INDEX] = 1.0
         elif teammate_blocking:
-            period = max(1, int(cfg.teacher_strafe_period_steps))
-            if (int(step_idx) // period) % 2 == 0:
-                buttons[_LEFT_BTN_INDEX] = 1.0
-            else:
+            # Deterministic visual clearance: step toward the side the enemy is offset to, never step_idx-clocked.
+            if float(vis.target_delta_yaw) < 0.0:
                 buttons[_RIGHT_BTN_INDEX] = 1.0
+            else:
+                buttons[_LEFT_BTN_INDEX] = 1.0
         elif on_target or (
             float(cfg.teacher_pre_brake_deg) > 0.0
             and ang_err <= float(cfg.teacher_pre_brake_deg)
@@ -595,10 +600,10 @@ def compute_privileged_teacher_action(
         elif float(vis.nearest_visible_dist) > float(cfg.teacher_engage_min_dist):
             buttons[_FWD_BTN_INDEX] = 1.0
         else:
-            period = max(1, int(cfg.teacher_strafe_period_steps))
-            if (int(step_idx) // period) % 2 == 0:
+            # Pixel-inferable micro-adjustment: hold steady when near target instead of step_idx-clocked strafing.
+            if float(vis.target_delta_yaw) > 4.0:
                 buttons[_LEFT_BTN_INDEX] = 1.0
-            else:
+            elif float(vis.target_delta_yaw) < -4.0:
                 buttons[_RIGHT_BTN_INDEX] = 1.0
     else:
         # Occluded enemies are strictly ignored for firing.
@@ -612,29 +617,9 @@ def compute_privileged_teacher_action(
             and ego.player_alive
             and int(ego.team_num) in (2, 3)
         ):
-            hurt_attacker: LivePlayerState | None = None
-            if cfg.teacher_use_peek_waypoints and snap.events:
-                attacker_slot = -1
-                for ev in snap.events:
-                    if (
-                        str(ev.get("event", "")) == "player_hurt"
-                        and int(ev.get("player_slot", -1)) == int(ego.slot)
-                    ):
-                        attacker_slot = int(ev.get("attacker_slot", -1))
-                if attacker_slot >= 0:
-                    for p in snap.players:
-                        if (
-                            p.slot == attacker_slot
-                            and p.player_alive
-                            and int(p.team_num) in (2, 3)
-                            and int(p.team_num) != int(ego.team_num)
-                        ):
-                            hurt_attacker = p
-                            break
-
-            nearest_opp: LivePlayerState | None = hurt_attacker
+            nearest_opp: LivePlayerState | None = None
             best_score = float("inf")
-            if nearest_opp is None and cfg.teacher_allow_occluded_oracle:
+            if cfg.teacher_allow_occluded_oracle:
                 for p in snap.players:
                     if (
                         not p.player_alive
@@ -693,11 +678,7 @@ def compute_privileged_teacher_action(
                     if math.hypot(look_dx, look_dy) > 16.0:
                         tgt_yaw = math.degrees(math.atan2(look_dy, look_dx))
                         yaw_err = _wrap_angle_180(tgt_yaw - float(ego.yaw))
-                        turn_kp = (
-                            float(cfg.teacher_aim_kp)
-                            if hurt_attacker is not None
-                            else 0.5 * float(cfg.teacher_aim_kp)
-                        )
+                        turn_kp = 0.5 * float(cfg.teacher_aim_kp)
                         dy = float(
                             np.clip(
                                 yaw_err * turn_kp,
@@ -1057,6 +1038,88 @@ class DAggerRolloutBuffer:
         return out
 
 
+class DiskChunkStore:
+    """Persistent disk-backed DAgger chunk store for real dataset aggregation across versions.
+
+    Saves every labeled chunk as a compressed `.npz` file (tagged `_vis` or `_novis`) and indexes
+    existing chunks from `persist_dir` plus any `extra_load_dirs` so training aggregates across
+    runs instead of evicting via a small in-memory FIFO.
+    """
+
+    def __init__(
+        self,
+        persist_dir: Path,
+        extra_load_dirs: Sequence[str | Path] = (),
+    ) -> None:
+        self.persist_dir = Path(persist_dir)
+        self.persist_dir.mkdir(parents=True, exist_ok=True)
+        self.vis_paths: list[Path] = []
+        self.novis_paths: list[Path] = []
+        self._seq = 0
+        seen: set[Path] = set()
+        for d in (*[Path(p) for p in extra_load_dirs], self.persist_dir):
+            if not d.is_dir():
+                continue
+            for fp in sorted(d.glob("chunk_*.npz")):
+                rp = fp.resolve()
+                if rp in seen:
+                    continue
+                seen.add(rp)
+                if fp.stem.endswith("_vis"):
+                    self.vis_paths.append(fp)
+                else:
+                    self.novis_paths.append(fp)
+        self._seq = len(seen)
+
+    def __len__(self) -> int:
+        return len(self.vis_paths) + len(self.novis_paths)
+
+    def add(self, chunk: Mapping[str, np.ndarray], *, has_vis: bool, update_idx: int = 0) -> Path:
+        tag = "vis" if has_vis else "novis"
+        fp = self.persist_dir / f"chunk_u{int(update_idx):04d}_{self._seq:06d}_{tag}.npz"
+        self._seq += 1
+        np.savez_compressed(fp, **{k: np.asarray(v) for k, v in chunk.items()})
+        if has_vis:
+            self.vis_paths.append(fp)
+        else:
+            self.novis_paths.append(fp)
+        return fp
+
+    def sample(
+        self,
+        n: int,
+        rng: np.random.Generator,
+        *,
+        vis_balance_prob: float = 0.5,
+    ) -> list[dict[str, np.ndarray]]:
+        total = len(self)
+        if n <= 0 or total == 0:
+            return []
+        n = min(int(n), total)
+        n_vis_avail = len(self.vis_paths)
+        n_novis_avail = len(self.novis_paths)
+        target_vis = int(round(n * max(0.0, min(1.0, float(vis_balance_prob)))))
+        n_vis = min(n_vis_avail, target_vis)
+        n_novis = min(n_novis_avail, n - n_vis)
+        if n_vis + n_novis < n:
+            if n_vis < n_vis_avail:
+                n_vis = min(n_vis_avail, n - n_novis)
+            elif n_novis < n_novis_avail:
+                n_novis = min(n_novis_avail, n - n_vis)
+        chosen: list[Path] = []
+        if n_vis > 0:
+            for idx in rng.choice(n_vis_avail, size=n_vis, replace=False):
+                chosen.append(self.vis_paths[int(idx)])
+        if n_novis > 0:
+            for idx in rng.choice(n_novis_avail, size=n_novis, replace=False):
+                chosen.append(self.novis_paths[int(idx)])
+        out: list[dict[str, np.ndarray]] = []
+        for fp in chosen:
+            with np.load(fp) as npz:
+                out.append({k: npz[k] for k in npz.files})
+        return out
+
+
 class LiveDAggerTrainer:
     """Live privileged-teacher DAgger trainer on 1..N parallel CS2 workers."""
 
@@ -1219,7 +1282,17 @@ class LiveDAggerTrainer:
             if int(self.cfg.replay_max_chunks) > 0
             else 1
         )
-        self._replay_enabled = int(self.cfg.replay_max_chunks) > 0
+        self._disk_replay: DiskChunkStore | None = None
+        if bool(self.cfg.replay_persist):
+            pdir = (
+                Path(self.cfg.replay_persist_dir)
+                if self.cfg.replay_persist_dir
+                else (self.output_dir / "replay_chunks")
+            )
+            self._disk_replay = DiskChunkStore(pdir, extra_load_dirs=self.cfg.replay_load_dirs)
+        self._replay_enabled = (int(self.cfg.replay_max_chunks) > 0) or (
+            self._disk_replay is not None
+        )
 
         self._rgb_host_buf = torch.empty(
             (self.num_envs, img_h, img_w, 3),
@@ -1550,7 +1623,6 @@ class LiveDAggerTrainer:
                     step_idx=self._worker_step_counts[w],
                     burst_counter=self._teacher_burst_counters[w],
                 )
-                self._teacher_burst_counters[w] = int(t_act.get("next_burst_counter", 0))
                 teacher_actions.append(t_act)
 
             student_actions, cached_np = self._act_batched(
@@ -1562,6 +1634,9 @@ class LiveDAggerTrainer:
             exec_actions: list[dict[str, Any]] = []
             use_teacher_flags: list[bool] = []
             seg_len = max(1, int(self.cfg.beta_segment_steps))
+            burst_on = max(0, int(self.cfg.teacher_burst_on_steps))
+            burst_off = max(0, int(self.cfg.teacher_burst_off_steps))
+            burst_cycle = burst_on + burst_off
             for bi, w in enumerate(ready):
                 if self._beta_steps_left[w] <= 0:
                     self._beta_use_teacher[w] = bool(np.random.random() < beta)
@@ -1569,7 +1644,24 @@ class LiveDAggerTrainer:
                 use_t = self._beta_use_teacher[w]
                 self._beta_steps_left[w] -= 1
                 use_teacher_flags.append(use_t)
-                exec_actions.append(teacher_actions[bi] if use_t else student_actions[bi])
+                act_exec = teacher_actions[bi] if use_t else student_actions[bi]
+                exec_actions.append(act_exec)
+
+                # Drive burst phase from shots actually executed (pixel-inferable), not the teacher's unexecuted counter.
+                exec_btns = act_exec.get("buttons")
+                actually_fired = bool(
+                    exec_btns is not None and float(exec_btns[_FIRE_BTN_INDEX]) >= 0.5
+                )
+                cur_bc = int(self._teacher_burst_counters[w])
+                if burst_on > 0 and burst_off > 0:
+                    if actually_fired:
+                        self._teacher_burst_counters[w] = (cur_bc + 1) % burst_cycle
+                    elif cur_bc >= burst_on:
+                        self._teacher_burst_counters[w] = (cur_bc + 1) % burst_cycle
+                    else:
+                        self._teacher_burst_counters[w] = 0
+                else:
+                    self._teacher_burst_counters[w] = (cur_bc + 1) if actually_fired else 0
 
             step_results = self.vec_env.step_active(ready, exec_actions)
             for bi, (w, _next_obs, _reward, terminated, truncated, info) in enumerate(step_results):
@@ -1814,14 +1906,27 @@ class LiveDAggerTrainer:
         rep_ratio = max(0.0, min(0.85, float(self.cfg.replay_mix_ratio)))
         for epoch_idx in range(num_epochs):
             epoch_chunks = list(cur_chunks)
-            if self._replay_enabled and len(self._replay_chunks) > 0 and rep_ratio > 0.0:
-                n_rep = min(
-                    len(self._replay_chunks),
-                    max(1, int(round(len(cur_chunks) * rep_ratio / max(1e-6, 1.0 - rep_ratio)))),
-                )
-                rep_idxs = rng.choice(len(self._replay_chunks), size=n_rep, replace=False)
-                for ri in rep_idxs:
-                    epoch_chunks.append(self._replay_chunks[int(ri)])
+            if self._replay_enabled and rep_ratio > 0.0:
+                if self._disk_replay is not None and len(self._disk_replay) > 0:
+                    n_rep = min(
+                        len(self._disk_replay),
+                        max(1, int(round(len(cur_chunks) * rep_ratio / max(1e-6, 1.0 - rep_ratio)))),
+                    )
+                    epoch_chunks.extend(
+                        self._disk_replay.sample(
+                            n_rep,
+                            rng,
+                            vis_balance_prob=float(self.cfg.replay_vis_balance_prob),
+                        )
+                    )
+                elif len(self._replay_chunks) > 0:
+                    n_rep = min(
+                        len(self._replay_chunks),
+                        max(1, int(round(len(cur_chunks) * rep_ratio / max(1e-6, 1.0 - rep_ratio)))),
+                    )
+                    rep_idxs = rng.choice(len(self._replay_chunks), size=n_rep, replace=False)
+                    for ri in rep_idxs:
+                        epoch_chunks.append(self._replay_chunks[int(ri)])
 
             order = rng.permutation(len(epoch_chunks))
             is_last_epoch = epoch_idx == num_epochs - 1
@@ -2143,7 +2248,10 @@ class LiveDAggerTrainer:
                     and "aux_teammate_vis" in ch
                     and (ch["aux_teammate_vis"] > 0.5).any()
                 )
-                if has_vis or has_tm or (novis_p > 0.0 and float(rng.random()) < novis_p):
+                if self._disk_replay is not None:
+                    # Persist every labeled chunk for true dataset aggregation (balancing happens at sample time).
+                    self._disk_replay.add(ch, has_vis=(has_vis or has_tm), update_idx=self.update_idx)
+                elif has_vis or has_tm or (novis_p > 0.0 and float(rng.random()) < novis_p):
                     self._replay_chunks.append(ch)
 
         self.scheduler.step()
@@ -2561,17 +2669,19 @@ class LiveDAggerTrainer:
                         float(fire_thr),
                     )
 
-            if self.cfg.eval_every_updates > 0 and self.env.cfg.use_combat_scenarios:
+            if (
+                self.cfg.select_best_by_in_run_eval
+                and self.cfg.eval_every_updates > 0
+                and self.env.cfg.use_combat_scenarios
+            ):
                 if eval_stats:
                     score = float(eval_stats["eval_mean_reward"])
                     if score > self.best_metric:
                         self.best_metric = score
                         self.save_checkpoint("best")
-            else:
-                score = -float(upd_stats.get("total_loss", float("inf")))
-                if score > self.best_metric:
-                    self.best_metric = score
-                    self.save_checkpoint("best")
+            elif self.update_idx % max(1, self.cfg.save_every_updates) == 0:
+                # Never pick best.pt as max over noisy 64-ep in-run evals; track latest (eval_ab selects winners).
+                self.save_checkpoint("best")
 
             if self.update_idx % max(1, self.cfg.save_every_updates) == 0:
                 self.save_checkpoint("latest")
@@ -2579,4 +2689,6 @@ class LiveDAggerTrainer:
                 self._prune_checkpoints()
 
         self.save_checkpoint("latest")
+        if not self.cfg.select_best_by_in_run_eval:
+            self.save_checkpoint("best")
         return history

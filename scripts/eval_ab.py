@@ -484,10 +484,172 @@ class TeacherEvalRunner:
         }
 
 
+class SimTeacherEvalRunner:
+    """Legal sim-trained teacher runner (`--ckpt-a sim_teacher:<path>`) via `SimTeacherPolicy`."""
+
+    def __init__(self, vec_env: Any, ckpt_path: str) -> None:
+        from cs2rl.sim.live_teacher import SimTeacherPolicy
+
+        self.vec_env = vec_env
+        self.num_envs = len(vec_env.envs)
+        self.policy = SimTeacherPolicy(ckpt_path, num_envs=self.num_envs)
+
+    def evaluate_fast_slice(
+        self,
+        scenarios: Sequence[Any],
+        *,
+        repeats: int = 4,
+        host_timescale: float = 0.9,
+        bot_difficulty: int | None = None,
+        seed: int = 12345,
+    ) -> dict[str, Any]:
+        from cs2rl.live.live_env import episode_win_score
+
+        rng = np.random.default_rng(int(seed))
+        queue = [sc for _ in range(int(repeats)) for sc in scenarios]
+        rng.shuffle(queue)
+        q_idx = 0
+
+        pending_resets: dict[int, tuple[Any, Any]] = {}
+        active_sc: dict[int, Any] = {}
+        info_map: dict[int, dict[str, Any]] = {}
+
+        for w in range(self.num_envs):
+            if q_idx >= len(queue):
+                break
+            sc = queue[q_idx]
+            q_idx += 1
+            opts: dict[str, Any] = {"scenario": sc, "host_timescale": float(host_timescale)}
+            if bot_difficulty is not None:
+                opts["bot_difficulty"] = int(bot_difficulty)
+            pending_resets[w] = (
+                sc,
+                self.vec_env._reset_pool.submit(self.vec_env.envs[w].reset, options=opts),
+            )
+
+        episodes: list[dict[str, Any]] = []
+        dropped_episodes = 0
+        total_steps = 0
+        vis_steps = 0
+        novis_steps = 0
+        fire_vis = 0
+        fire_novis = 0
+        t0 = time.perf_counter()
+
+        while active_sc or pending_resets:
+            wait_for_any = not active_sc
+            for w in list(pending_resets.keys()):
+                sc_w, fut = pending_resets[w]
+                if not wait_for_any and not fut.done():
+                    continue
+                pending_resets.pop(w)
+                _, info_w = fut.result()
+                active_sc[w] = sc_w
+                info_map[w] = info_w
+                self.policy.start_episode(w, sc_w)
+
+            if not active_sc:
+                continue
+
+            active_workers = sorted(active_sc.keys())
+            act_map = self.policy.act_batch(
+                {w: (info_map[w]["snapshot"], info_map[w]["ego_slot"]) for w in active_workers}
+            )
+            actions = [act_map[w] for w in active_workers]
+            for w, act in zip(active_workers, actions, strict=True):
+                vis = info_map[w].get("live_vis_targets")
+                fired = bool(act["buttons"][7] >= 0.5)
+                if vis is not None and bool(vis.enemy_los):
+                    vis_steps += 1
+                    if fired:
+                        fire_vis += 1
+                else:
+                    novis_steps += 1
+                    if fired:
+                        fire_novis += 1
+
+            t_step0 = time.perf_counter()
+            for w, act in zip(active_workers, actions, strict=True):
+                self.vec_env.envs[w].apply_action_only(act)
+            step_dt = float(self.vec_env.envs[active_workers[0]]._step_dt)
+            rem = step_dt - (time.perf_counter() - t_step0)
+            if rem > 0.0:
+                time.sleep(rem)
+
+            futs = [
+                (w, self.vec_env._step_pool.submit(self.vec_env.envs[w].observe_after_action, t_step0))
+                for w in active_workers
+            ]
+            for w, fut in futs:
+                _obs, _rew, term, trunc, info = fut.result()
+                total_steps += 1
+                if term or trunc:
+                    sc_done = active_sc.pop(w)
+                    info_map.pop(w, None)
+                    if bool(info.get("client_dropped", False)):
+                        dropped_episodes += 1
+                    else:
+                        episodes.append(
+                            {
+                                "scenario": sc_done.name,
+                                "kind": sc_done.kind,
+                                "ego_team": sc_done.ego_team,
+                                "steps": int(info.get("episode_step", 0)),
+                                "reward": float(info.get("episode_reward", 0.0)),
+                                "damage": float(info.get("episode_damage", 0.0)),
+                                "damage_taken": float(info.get("episode_damage_taken", 0.0)),
+                                "kills": int(info.get("episode_kills", 0)),
+                                "team_damage": float(info.get("episode_team_damage", 0.0)),
+                                "teamkills": int(info.get("episode_teamkills", 0)),
+                                "deaths": int(info.get("episode_deaths", 0)),
+                                "won": info.get("ego_won_round"),
+                                "win_score": episode_win_score(
+                                    info.get("ego_won_round"), int(info.get("episode_deaths", 0))
+                                ),
+                            }
+                        )
+                    if q_idx < len(queue):
+                        next_sc = queue[q_idx]
+                        q_idx += 1
+                        opts = {"scenario": next_sc, "host_timescale": float(host_timescale)}
+                        if bot_difficulty is not None:
+                            opts["bot_difficulty"] = int(bot_difficulty)
+                        pending_resets[w] = (
+                            next_sc,
+                            self.vec_env._reset_pool.submit(
+                                self.vec_env.envs[w].reset, options=opts
+                            ),
+                        )
+                else:
+                    info_map[w] = info
+
+        elapsed = max(1e-6, time.perf_counter() - t0)
+        return {
+            "host_timescale": float(host_timescale),
+            "num_episodes": len(episodes),
+            "dropped_episodes": dropped_episodes,
+            "total_steps": total_steps,
+            "elapsed_sec": elapsed,
+            "fire_p_vis": (fire_vis / vis_steps) if vis_steps else float("nan"),
+            "fire_p_novis": (fire_novis / novis_steps) if novis_steps else float("nan"),
+            "hm_loc_err_patches": float("nan"),
+            "fire_p_teammate_only": float("nan"),
+            "episodes": episodes,
+        }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Interleaved A/B live CS2 policy evaluation")
-    ap.add_argument("--ckpt-a", required=True, help="Checkpoint A path, or 'teacher' / 'teacher:occluded'")
-    ap.add_argument("--ckpt-b", required=True, help="Checkpoint B path, or 'teacher' / 'teacher:occluded'")
+    ap.add_argument(
+        "--ckpt-a",
+        required=True,
+        help="Checkpoint A path, 'teacher', 'teacher:occluded', or 'sim_teacher:<path>'",
+    )
+    ap.add_argument(
+        "--ckpt-b",
+        required=True,
+        help="Checkpoint B path, 'teacher', 'teacher:occluded', or 'sim_teacher:<path>'",
+    )
     ap.add_argument("--label-a", default="A")
     ap.add_argument("--label-b", default="B")
     ap.add_argument("--num-workers", type=int, default=10)
@@ -500,9 +662,9 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument(
         "--eval-set",
-        choices=["v1", "v2", "long"],
+        choices=["v1", "v2", "v2.1", "long"],
         default="v1",
-        help="Versioned eval scenario set (v1=FAST_EVAL, v2=EVAL_SET_V2, long=LONG_EVAL)",
+        help="Versioned eval scenario set (v1=FAST_EVAL, v2=EVAL_SET_V2, v2.1=EVAL_SET_V2_1, long=LONG_EVAL)",
     )
     ap.add_argument("--long", action="store_true", help="Alias for --eval-set long")
     ap.add_argument("--scenarios", nargs="*", default=None)
@@ -514,6 +676,7 @@ def main() -> None:
     from cs2rl.live.live_env import LiveCS2EnvConfig
     from cs2rl.live.ppo import OnlinePPOConfig, OnlinePPOTrainer
     from cs2rl.live.scenarios import (
+        EVAL_SET_V2_1_SCENARIO_NAMES,
         EVAL_SET_V2_SCENARIO_NAMES,
         FAST_EVAL_SCENARIO_NAMES,
         LONG_EVAL_SCENARIO_NAMES,
@@ -526,6 +689,8 @@ def main() -> None:
     if args.scenarios:
         sc_names = list(args.scenarios)
         eval_set = "custom"
+    elif eval_set == "v2.1":
+        sc_names = list(EVAL_SET_V2_1_SCENARIO_NAMES)
     elif eval_set == "v2":
         sc_names = list(EVAL_SET_V2_SCENARIO_NAMES)
     elif eval_set == "long":
@@ -577,6 +742,8 @@ def main() -> None:
             return TeacherEvalRunner(vec_env, allow_occluded_oracle=False)
         if ckpt == "teacher:occluded":
             return TeacherEvalRunner(vec_env, allow_occluded_oracle=True)
+        if ckpt.startswith("sim_teacher:"):
+            return SimTeacherEvalRunner(vec_env, ckpt.split(":", 1)[1])
         ppo_cfg = OnlinePPOConfig(
             policy_checkpoint=ckpt,
             output_dir="runs/eval_ab_tmp",

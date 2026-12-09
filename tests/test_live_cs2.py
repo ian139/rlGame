@@ -3895,3 +3895,281 @@ def test_project_visible_enemies_geometric_los_fallback() -> None:
     assert vis_occ.enemy_los is False
     assert vis_occ.visible_enemy_count == 0
 
+
+def test_dagger_pixel_inferable_teacher_labels() -> None:
+    """Teacher labels must not clock strafing on step_idx or snap to an occluded player_hurt attacker."""
+    from cs2rl.live.dagger import LiveDAggerConfig, compute_privileged_teacher_action
+
+    action_space = ActionSpace()
+    cfg = LiveDAggerConfig(
+        teacher_allow_occluded_oracle=False,
+        teacher_use_peek_waypoints=True,
+        teacher_strafe_period_steps=4,
+    )
+    ego = LivePlayerState(
+        slot=0,
+        team_num=3,
+        player_alive=True,
+        pos_x=0.0,
+        pos_y=0.0,
+        pos_z=0.0,
+        yaw=0.0,
+        pitch=0.0,
+    )
+    # 1. Visible enemy within engage_min_dist: strafe must be independent of step_idx.
+    vis = LiveVisibilityTargets(
+        heatmap=np.zeros((18, 32), dtype=np.float32),
+        enemy_los=True,
+        crosshair_on_enemy=False,
+        target_delta_pitch=0.0,
+        target_delta_yaw=6.0,
+        target_dx_norm=0.2,
+        target_dy_norm=0.0,
+        nearest_visible_dist=300.0,
+        visible_enemy_count=1,
+    )
+    snap_vis = LiveServerSnapshot(tick=1, map_name="de_dust2", players=[ego])
+    a0 = compute_privileged_teacher_action(snap_vis, vis, action_space, cfg, ego_slot=0, step_idx=0)
+    a1 = compute_privileged_teacher_action(snap_vis, vis, action_space, cfg, ego_slot=0, step_idx=5)
+    assert np.array_equal(a0["buttons"], a1["buttons"])
+
+    # 2. Occluded attacker who just hurt ego: must NOT trigger a one-frame turn toward attacker's true pos.
+    attacker = LivePlayerState(
+        slot=2,
+        team_num=2,
+        player_alive=True,
+        pos_x=-200.0,
+        pos_y=-200.0,
+        pos_z=0.0,
+        yaw=45.0,
+        pitch=0.0,
+    )
+    vis_none = LiveVisibilityTargets(
+        heatmap=np.zeros((18, 32), dtype=np.float32),
+        enemy_los=False,
+        crosshair_on_enemy=False,
+        target_delta_pitch=0.0,
+        target_delta_yaw=0.0,
+        target_dx_norm=0.0,
+        target_dy_norm=0.0,
+        nearest_visible_dist=9999.0,
+        visible_enemy_count=0,
+    )
+    snap_hurt = LiveServerSnapshot(
+        tick=2,
+        map_name="de_dust2",
+        players=[ego, attacker],
+        events=[{"event": "player_hurt", "player_slot": 0, "attacker_slot": 2, "dmg_health": 25}],
+    )
+    a_hurt = compute_privileged_teacher_action(
+        snap_hurt, vis_none, action_space, cfg, ego_slot=0, step_idx=2
+    )
+    assert a_hurt["yaw_bin"] == action_space.config.yaw_bins // 2
+    assert a_hurt["pitch_bin"] == action_space.config.pitch_bins // 2
+
+
+def test_dagger_disk_chunk_store_persists_and_balances(tmp_path: Path) -> None:
+    """DiskChunkStore persists chunks across versions and samples balanced vis/novis batches."""
+    from cs2rl.live.dagger import DiskChunkStore
+
+    dir_v1 = tmp_path / "v1_chunks"
+    dir_v2 = tmp_path / "v2_chunks"
+    s1 = DiskChunkStore(dir_v1)
+    for i in range(6):
+        s1.add({"target_pitch_bin": np.full((4,), i, dtype=np.int64)}, has_vis=(i < 3), update_idx=1)
+    assert len(s1) == 6
+
+    # Second run loads v1_chunks and adds new chunks in v2_chunks without evicting v1.
+    s2 = DiskChunkStore(dir_v2, extra_load_dirs=[dir_v1])
+    assert len(s2) == 6
+    for i in range(4):
+        s2.add({"target_pitch_bin": np.full((4,), 10 + i, dtype=np.int64)}, has_vis=(i < 2), update_idx=2)
+    assert len(s2) == 10
+    assert len(s2.vis_paths) == 5
+    assert len(s2.novis_paths) == 5
+
+    rng = np.random.default_rng(0)
+    sampled = s2.sample(6, rng, vis_balance_prob=0.5)
+    assert len(sampled) == 6
+
+
+def test_dagger_fixed_set_aim_overfit_beats_marginal_entropy(tmp_path: Path) -> None:
+    """On a fixed synthetic set, DAgger training must drive aim NLL well below marginal entropy."""
+    from cs2rl.live.dagger import LiveDAggerConfig, LiveDAggerTrainer
+    from cs2rl.live.x11_bridge import X11BridgeConfig
+
+    torch.manual_seed(0)
+    np.random.seed(0)
+
+    # 4 distinct visual patterns -> 4 distinct (pitch_bin, yaw_bin) targets.
+    # Marginal entropy = ln(4) = 1.3863 nats for pitch and 1.3863 for yaw (2.7726 total).
+    patterns = [
+        (24, 20, (0, 14, 0, 14)),    # top-left bright
+        (24, 44, (0, 14, 14, 28)),   # top-right bright
+        (40, 20, (14, 28, 0, 14)),   # bottom-left bright
+        (40, 44, (14, 28, 14, 28)),  # bottom-right bright
+    ]
+    h, w = 28, 28
+    policy_cfg = VisualActionPolicyConfig(
+        backbone="dinov2_s",
+        pretrained=False,
+        img_height=h,
+        img_width=w,
+        spatial_pool_h=2,
+        spatial_pool_w=2,
+        d_model=64,
+        n_heads=4,
+        n_layers=1,
+        use_spatial_aim_readout=False,
+        use_aux_heads=False,
+        freeze_backbone=False,
+        disable_prev_action=True,
+    )
+    policy = VisualActionPolicy(policy_cfg)
+
+    class _DummyBridge:
+        cfg = X11BridgeConfig(target_width=w, target_height=h)
+
+        def capture_rgb(self) -> np.ndarray:
+            return np.zeros((h, w, 3), dtype=np.uint8)
+
+        def apply_action(self, **kwargs: Any) -> None:
+            pass
+
+        def release_all_inputs(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _DummyServer:
+        def health(self) -> dict[str, Any]:
+            return {"ok": True, "human_players": 1}
+
+        def send_command(self, cmd: str) -> None:
+            pass
+
+    env = LiveCS2Env(
+        LiveCS2EnvConfig(use_combat_scenarios=False),
+        server_client=_DummyServer(),  # type: ignore[arg-type]
+        client_bridge=_DummyBridge(),  # type: ignore[arg-type]
+    )
+    vec_env = VectorizedLiveCS2Env([env])
+    trainer = LiveDAggerTrainer(
+        vec_env,
+        LiveDAggerConfig(
+            output_dir=str(tmp_path / "overfit_test"),
+            context_len=2,
+            chunk_len=4,
+            minibatch_chunks=4,
+            dagger_epochs=15,
+            lr=3e-3,
+            freeze_backbone=False,
+            compile_backbone=False,
+            precision="fp32",
+            replay_persist=False,
+            replay_max_chunks=0,
+            aux_heatmap_weight=0.0,
+            aim_novis_weight=1.0,
+            select_best_by_in_run_eval=False,
+        ),
+        policy=policy,
+        device="cpu",
+    )
+
+    # Populate buffer with 32 frames (8 chunks of 4) cycling cleanly through the 4 visual patterns.
+    vis_on = LiveVisibilityTargets(
+        heatmap=np.zeros((2, 2), dtype=np.float32),
+        enemy_los=True,
+        crosshair_on_enemy=False,
+        target_delta_pitch=0.0,
+        target_delta_yaw=0.0,
+        target_dx_norm=0.0,
+        target_dy_norm=0.0,
+        nearest_visible_dist=500.0,
+        visible_enemy_count=1,
+    )
+    for rep in range(8):
+        p_bin, y_bin, (r0, r1, c0, c1) = patterns[rep % 4]
+        img = np.zeros((h, w, 3), dtype=np.uint8)
+        img[r0:r1, c0:c1, :] = 255
+        act = {
+            "pitch_bin": p_bin,
+            "yaw_bin": y_bin,
+            "delta_pitch": 0.0,
+            "delta_yaw": 0.0,
+            "buttons": np.zeros((12,), dtype=np.float32),
+            "weapon_class": 0,
+        }
+        for step in range(4):
+            trainer.buffers[0].add(
+                obs={"rgb": img},
+                teacher_action=act,
+                prev_action=None,
+                vis_targets=vis_on,
+                done=(step == 3),
+                episode_start=(step == 0),
+                used_teacher=True,
+            )
+
+    # Run 2 DAgger updates (30 gradient steps total) and measure post-update hard-target aim NLL.
+    trainer.dagger_update()
+    # Re-add the same 8 chunks for a second update pass so we evaluate converged post-update logits.
+    for rep in range(8):
+        p_bin, y_bin, (r0, r1, c0, c1) = patterns[rep % 4]
+        img = np.zeros((h, w, 3), dtype=np.uint8)
+        img[r0:r1, c0:c1, :] = 255
+        act = {
+            "pitch_bin": p_bin,
+            "yaw_bin": y_bin,
+            "delta_pitch": 0.0,
+            "delta_yaw": 0.0,
+            "buttons": np.zeros((12,), dtype=np.float32),
+            "weapon_class": 0,
+        }
+        for step in range(4):
+            trainer.buffers[0].add(
+                obs={"rgb": img},
+                teacher_action=act,
+                prev_action=None,
+                vis_targets=vis_on,
+                done=(step == 3),
+                episode_start=(step == 0),
+                used_teacher=True,
+            )
+    trainer.dagger_update()
+
+    # Evaluate post-update hard-target NLL and exact accuracy across all 4 patterns.
+    policy.eval()
+    nll_total = 0.0
+    exact_hits = 0
+    with torch.no_grad():
+        for p_bin, y_bin, (r0, r1, c0, c1) in patterns:
+            img = np.zeros((h, w, 3), dtype=np.uint8)
+            img[r0:r1, c0:c1, :] = 255
+            rgb_t = torch.from_numpy(img).permute(2, 0, 1).unsqueeze(0).unsqueeze(0)
+            rgb_seq = rgb_t.repeat(1, 2, 1, 1, 1)
+            out = policy.forward_windows(rgb_seq, visual_kind="rgb", window=2)
+            p_logits = out["pitch_logits"][0, -1:].float()
+            y_logits = out["yaw_logits"][0, -1:].float()
+            nll_p = float(
+                torch.nn.functional.cross_entropy(p_logits, torch.tensor([p_bin])).item()
+            )
+            nll_y = float(
+                torch.nn.functional.cross_entropy(y_logits, torch.tensor([y_bin])).item()
+            )
+            nll_total += nll_p + nll_y
+            if int(p_logits.argmax(dim=-1).item()) == p_bin and int(
+                y_logits.argmax(dim=-1).item()
+            ) == y_bin:
+                exact_hits += 1
+    mean_aim_nll = nll_total / len(patterns)
+    # 2 unique pitch values + 2 unique yaw values -> marginal entropy = ln(2) + ln(2) = 1.3863 nats.
+    marginal_entropy_aim = 2.0 * math.log(2.0)
+    assert mean_aim_nll < 0.5 * marginal_entropy_aim and exact_hits == 4, (
+        f"DAgger failed fixed-set overfit: post-update aim NLL={mean_aim_nll:.3f} nats "
+        f"(marginal={marginal_entropy_aim:.3f}), exact_hits={exact_hits}/4"
+    )
+    vec_env.close()
+
+
