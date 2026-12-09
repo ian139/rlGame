@@ -107,14 +107,15 @@ Why: the policy pretraining used very little data. Observed on Unity 2026-12-08:
 1. [x] Path finder callable from Python: `cs2rl.sim.nav.get_navigator().waypoint(start, goal, lookahead=3)` (`0d24388`). 308 live positions snap; height median error 0.03 u.
 2. [x] Live observation bridge: `cs2rl.sim.bridge.LiveObsBridge` (`36187fb`). Round trip has zero feature mismatch; `participants` is required on each episode's first snapshot (`5e1095d`).
 3. [x] Visibility rule sees partly exposed enemies via sideways offsets (`5e1095d`). Game-visible / sim-not cases went from 97 to 16. Agreement is 94.7% excluding the first 8 steps; the rest is the game flag's lag.
+4a. [~] Legal-observation teacher on the six short duels (`obs_live_compat` on), per the 2026-12-08 audit: the first thing live DAgger can use if it beats the scripted teacher's measured score. Training as `runs/sim_teacher_v4_legal_duel` (430M env-steps). Report win/loss/timeout vs the scripted bot with SE, sampled and greedy. Reference: privileged `sim_teacher_v1` reached 99.0% on these duels.
 4. [~] Legal-observation teacher on full rounds (`obs_live_compat` on, 7 scenarios, dead A retake dropped). One change per run, compared on the fixed ~12k-episode eval with SE. Reference: old v2 gets 22.6% ± 0.4% wins and 23.2% timeouts.
    - [x] Baseline redo on the corrected visibility rule (`runs/sim_teacher_v3_b0_shared`, 250M steps): 26.1% ± 0.3% wins, 11.4% timeouts. Untrained policy on the same eval (teammates-only baseline): 24.8% ± 0.3% wins, 4.4% timeouts.
    - [x] Asymmetric critic (`runs/sim_teacher_v3_b1_asym`, 250M steps): 26.9% ± 0.4% wins, 23.0% timeouts; +0.8 ± 0.5 points vs baseline (1.6 SE), so not kept under rule 1. Losses fell 62.5% -> 50.0% and mean return rose -1.30 -> -0.93, but by surviving to the time limit. Run 1 of 3 without a win-rate gain.
-   - [~] Legal memory features: last-seen position and time per enemy are already in the legal observation; adding last-heard position and time.
-   - [ ] Curriculum from short duels to full rounds, plus potential-based shaping (Φ = −nav path distance to the nearest enemy).
+   - [~] Legal memory features: last-seen position and time per enemy were already in the legal observation; last-heard position and time added (`6e627ce`), run `runs/sim_teacher_v3_b2_heard` training.
+   - [ ] Curriculum from short duels to full rounds, plus potential-based shaping (Φ = −nav path distance to the nearest enemy) and a timeout penalty. Code is in (`42f8910`: `--curriculum`, `--nav-shaping-coef`, `--timeout-penalty`); no run yet.
    - [ ] Recurrent policy (GRU), only if the above plateau.
    - **Done when:** legal full-round win rate is clearly above the teammates-only baseline and timeouts are under 10%. Report after that, or after 3 runs with no gain.
-5. [ ] Policy-label agreement on recorded live episodes through the bridge, using the first teacher trained with `obs_live_compat`.
+5. [ ] Policy-label agreement on recorded live episodes through the bridge, using the short-duel teacher from 4a as soon as it exists (96 recorded A long duels).
 6. [ ] Live labelling trial. Ask the main thread for workers first. The teacher labels live frames through the bridge, and the result is checked with `eval_ab` before any DAgger training uses those labels.
 7. [ ] Self-play: the teacher against copies of itself via the controlled-opponent slot.
 
