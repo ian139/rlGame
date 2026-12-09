@@ -55,12 +55,19 @@ def filter_valid_episodes(
     return valid, discarded
 
 
-def _extract_win(ep: Mapping[str, Any]) -> float | None:
-    if "round_won" in ep and ep["round_won"] is not None:
-        return 1.0 if bool(ep["round_won"]) else 0.0
-    if "won" in ep and ep["won"] is not None:
-        return 1.0 if bool(ep["won"]) else 0.0
-    return None
+def _extract_win(ep: Mapping[str, Any]) -> float:
+    """Return 1.0 if the episode was won, else 0.0 (deaths and timeouts count as not-won)."""
+    ws = ep.get("win_score")
+    if ws is not None:
+        return 1.0 if float(ws) >= 0.5 else 0.0
+    won = ep.get("won")
+    if won is not None:
+        return 1.0 if bool(won) else 0.0
+    return 0.0
+
+
+def _is_decided(ep: Mapping[str, Any]) -> bool:
+    return ep.get("win_score") is not None or ep.get("won") is not None
 
 
 def summarize_episodes(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -75,13 +82,14 @@ def summarize_episodes(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         td_m, td_se, _ = mean_and_se([float(e.get("team_damage", 0.0)) for e in eps])
         st_m, st_se, _ = mean_and_se([float(e.get("steps", 0.0)) for e in eps])
 
-        wins = [w for e in eps if (w := _extract_win(e)) is not None]
+        wins = [_extract_win(e) for e in eps]
         win_m, win_se, win_n = mean_and_se(wins)
+        win_decided_n = sum(1 for e in eps if _is_decided(e))
 
         duel_wins = [
-            w
+            _extract_win(e)
             for e in eps
-            if str(e.get("kind", "")).lower() == "duel" and (w := _extract_win(e)) is not None
+            if str(e.get("kind", "")).lower() == "duel"
         ]
         w1_m, w1_se, w1_n = mean_and_se(duel_wins)
 
@@ -96,6 +104,7 @@ def summarize_episodes(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "win": win_m,
             "win_se": win_se,
             "win_n": win_n,
+            "win_decided_n": win_decided_n,
             "win_1v1": w1_m,
             "win_1v1_se": w1_se,
             "win_1v1_n": w1_n,
@@ -139,6 +148,8 @@ def _index_episodes_for_pairing(
 def _paired_diff_stat(
     pairs: Sequence[tuple[dict[str, Any], dict[str, Any]]],
     extractor: Any,
+    *,
+    n_cells_tested: int = 1,
 ) -> dict[str, Any]:
     diffs: list[float] = []
     for ea, eb in pairs:
@@ -149,8 +160,17 @@ def _paired_diff_stat(
         diffs.append(float(va) - float(vb))
     dm, dse, n = mean_and_se(diffs)
     z = (dm / dse) if (n > 1 and dse > 0.0 and not math.isnan(dm)) else 0.0
-    verdict = "better" if z > 2.0 else ("worse" if z < -2.0 else "same")
-    return {"diff": dm, "se": dse, "z": z, "n_pairs": n, "verdict": verdict}
+    out: dict[str, Any] = {"diff": dm, "se": dse, "z": z, "n_pairs": n}
+    if n_cells_tested <= 1:
+        out["verdict"] = "better" if z > 2.0 else ("worse" if z < -2.0 else "same")
+    else:
+        out["n_cells_tested"] = int(n_cells_tested)
+        out["nominal_flag"] = (
+            f"nominal_z>2 (unadjusted, {n_cells_tested} cells tested)"
+            if abs(z) > 2.0
+            else "within_2se"
+        )
+    return out
 
 
 def compute_paired_ab(
@@ -160,8 +180,8 @@ def compute_paired_ab(
     """Compute paired `A - B` differences and SEs overall and per scenario.
 
     Pairs episodes by `(block_idx, scenario, repeat_slot)` after discarding drop-cut episodes.
-    For win rate, also reports Welch unpaired diff/SE across all decisive episodes so draws
-    in one arm don't drop information.
+    Win rate is defined over all valid episodes (`win_score`, with deaths and timeouts counted as
+    not-won, so `win_n == n`).
     """
     valid_a, disc_a = filter_valid_episodes(episodes_a)
     valid_b, disc_b = filter_valid_episodes(episodes_b)
@@ -171,21 +191,42 @@ def compute_paired_ab(
     common_keys = sorted(set(idx_a.keys()) & set(idx_b.keys()))
     all_pairs = [(idx_a[k], idx_b[k]) for k in common_keys]
 
-    def _pair_block(pairs: Sequence[tuple[dict[str, Any], dict[str, Any]]]) -> dict[str, Any]:
+    pairs_by_sc: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+    for k in common_keys:
+        pairs_by_sc[k[1]].append((idx_a[k], idx_b[k]))
+    n_sc = max(1, len(pairs_by_sc))
+
+    def _pair_block(
+        pairs: Sequence[tuple[dict[str, Any], dict[str, Any]]],
+        *,
+        n_cells_tested: int = 1,
+    ) -> dict[str, Any]:
         return {
             "n_pairs": len(pairs),
-            "damage": _paired_diff_stat(pairs, lambda e: float(e.get("damage", 0.0))),
-            "kills": _paired_diff_stat(pairs, lambda e: float(e.get("kills", 0.0))),
-            "deaths": _paired_diff_stat(pairs, lambda e: float(e.get("deaths", 0.0))),
-            "win_paired": _paired_diff_stat(pairs, _extract_win),
-            "teamkills": _paired_diff_stat(pairs, lambda e: float(e.get("teamkills", 0.0))),
-            "team_damage": _paired_diff_stat(pairs, lambda e: float(e.get("team_damage", 0.0))),
+            "damage": _paired_diff_stat(
+                pairs, lambda e: float(e.get("damage", 0.0)), n_cells_tested=n_cells_tested
+            ),
+            "kills": _paired_diff_stat(
+                pairs, lambda e: float(e.get("kills", 0.0)), n_cells_tested=n_cells_tested
+            ),
+            "deaths": _paired_diff_stat(
+                pairs, lambda e: float(e.get("deaths", 0.0)), n_cells_tested=n_cells_tested
+            ),
+            "win_paired": _paired_diff_stat(
+                pairs, _extract_win, n_cells_tested=n_cells_tested
+            ),
+            "teamkills": _paired_diff_stat(
+                pairs, lambda e: float(e.get("teamkills", 0.0)), n_cells_tested=n_cells_tested
+            ),
+            "team_damage": _paired_diff_stat(
+                pairs, lambda e: float(e.get("team_damage", 0.0)), n_cells_tested=n_cells_tested
+            ),
         }
 
     sum_a = summarize_episodes(valid_a)
     sum_b = summarize_episodes(valid_b)
 
-    # Unpaired Welch win diff using all decisive episodes in A and B
+    # Unpaired Welch win diff over all valid episodes (n_a, n_b)
     oa, ob = sum_a["overall"], sum_b["overall"]
     win_diff = oa["win"] - ob["win"] if not (math.isnan(oa["win"]) or math.isnan(ob["win"])) else float("nan")
     win_se = (
@@ -196,15 +237,13 @@ def compute_paired_ab(
     win_z = (win_diff / win_se) if (win_se and win_se > 0.0 and not math.isnan(win_diff)) else 0.0
     win_verdict = "better" if win_z > 2.0 else ("worse" if win_z < -2.0 else "same")
 
-    pairs_by_sc: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
-    for k in common_keys:
-        pairs_by_sc[k[1]].append((idx_a[k], idx_b[k]))
-
-    overall_paired = _pair_block(all_pairs)
+    overall_paired = _pair_block(all_pairs, n_cells_tested=1)
     overall_paired["win_welch"] = {
         "diff": win_diff,
         "se": win_se,
         "z": win_z,
+        "n_a": int(oa["win_n"]),
+        "n_b": int(ob["win_n"]),
         "verdict": win_verdict,
     }
 
@@ -215,7 +254,7 @@ def compute_paired_ab(
         "discarded_b": disc_b,
         "paired_overall": overall_paired,
         "paired_per_scenario": {
-            sc: _pair_block(ps) for sc, ps in sorted(pairs_by_sc.items())
+            sc: _pair_block(ps, n_cells_tested=n_sc) for sc, ps in sorted(pairs_by_sc.items())
         },
     }
 
@@ -443,8 +482,8 @@ def main() -> None:
             ob = ab["b"]["overall"]
             po = ab["paired_overall"]
             logger.info(
-                "[A/B d%d] %s: dmg=%.1f+/-%.1f k=%.3f win=%.3f+/-%.3f tk=%.3f tdmg=%.2f fv=%.3f fn=%.4f hm=%.3f | "
-                "%s: dmg=%.1f+/-%.1f k=%.3f win=%.3f+/-%.3f tk=%.3f tdmg=%.2f fv=%.3f fn=%.4f hm=%.3f",
+                "[A/B d%d] %s: dmg=%.1f+/-%.1f k=%.3f win=%.3f+/-%.3f (n=%d) tk=%.3f tdmg=%.2f fv=%.3f fn=%.4f hm=%.3f | "
+                "%s: dmg=%.1f+/-%.1f k=%.3f win=%.3f+/-%.3f (n=%d) tk=%.3f tdmg=%.2f fv=%.3f fn=%.4f hm=%.3f",
                 diff,
                 args.label_a,
                 oa["damage"],
@@ -452,6 +491,7 @@ def main() -> None:
                 oa["kills"],
                 oa["win"],
                 oa["win_se"],
+                oa["win_n"],
                 oa["teamkills"],
                 oa["team_damage"],
                 ab["aux_means"]["A"]["fire_p_vis"],
@@ -463,6 +503,7 @@ def main() -> None:
                 ob["kills"],
                 ob["win"],
                 ob["win_se"],
+                ob["win_n"],
                 ob["teamkills"],
                 ob["team_damage"],
                 ab["aux_means"]["B"]["fire_p_vis"],
@@ -470,20 +511,51 @@ def main() -> None:
                 ab["aux_means"]["B"]["hm_loc_err_patches"],
             )
             logger.info(
-                "[A-B d%d] dmg_diff=%+.2f+/-%.2f (z=%+.2f, %s, n=%d) | win_diff=%+.3f+/-%.3f (z=%+.2f, %s) | dropped=(A:%d, B:%d)",
+                "[A-B d%d] dmg_diff=%+.2f+/-%.2f (z=%+.2f, %s, n=%d) | win_diff=%+.3f+/-%.3f (z=%+.2f, %s, n=%d) | dropped=(A:%d, B:%d)",
                 diff,
                 po["damage"]["diff"],
                 po["damage"]["se"],
                 po["damage"]["z"],
                 po["damage"]["verdict"],
                 po["damage"]["n_pairs"],
-                po["win_welch"]["diff"],
-                po["win_welch"]["se"],
-                po["win_welch"]["z"],
-                po["win_welch"]["verdict"],
+                po["win_paired"]["diff"],
+                po["win_paired"]["se"],
+                po["win_paired"]["z"],
+                po["win_paired"]["verdict"],
+                po["win_paired"]["n_pairs"],
                 total_dropped["A"] + ab["discarded_a"],
                 total_dropped["B"] + ab["discarded_b"],
             )
+            pps = ab["paired_per_scenario"]
+            n_sc = len(pps)
+            logger.info(
+                "[Per-scenario d%d] (%d scenarios tested; per-scenario z is nominal, not multiple-testing adjusted)",
+                diff,
+                n_sc,
+            )
+            for sc_name, sc_pair in pps.items():
+                sa = ab["a"]["per_scenario"].get(sc_name, {})
+                sb = ab["b"]["per_scenario"].get(sc_name, {})
+                logger.info(
+                    "  %-28s | A: dmg=%5.1f win=%.2f dth=%.2f st=%4.0f | B: dmg=%5.1f win=%.2f dth=%.2f st=%4.0f | "
+                    "dmg_diff=%+6.1f+/-%4.1f (z=%+5.2f) | win_diff=%+.2f+/-%.2f (z=%+5.2f) [n=%d]",
+                    sc_name,
+                    sa.get("damage", float("nan")),
+                    sa.get("win", float("nan")),
+                    sa.get("deaths", float("nan")),
+                    sa.get("steps", float("nan")),
+                    sb.get("damage", float("nan")),
+                    sb.get("win", float("nan")),
+                    sb.get("deaths", float("nan")),
+                    sb.get("steps", float("nan")),
+                    sc_pair["damage"]["diff"],
+                    sc_pair["damage"]["se"],
+                    sc_pair["damage"]["z"],
+                    sc_pair["win_paired"]["diff"],
+                    sc_pair["win_paired"]["se"],
+                    sc_pair["win_paired"]["z"],
+                    sc_pair["n_pairs"],
+                )
     finally:
         vec_env.close()
 
