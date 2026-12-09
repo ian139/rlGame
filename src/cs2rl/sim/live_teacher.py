@@ -25,6 +25,7 @@ import torch.nn as nn
 
 from cs2rl.live.protocol import LiveServerSnapshot
 from cs2rl.sim.bridge import LiveObsBridge
+from cs2rl.sim.fingerprint import compute_fingerprint, describe, fingerprint_mismatch
 
 TRAINABLE_BUTTONS = (0, 1, 2, 3, 4, 5, 6, 7, 9)  # as scripts/train_sim_teacher.py
 SPAWN_MATCH_RADIUS = 48.0
@@ -56,8 +57,16 @@ def scenario_participants(snapshot: LiveServerSnapshot, scenario: Any, ego_slot:
 
 
 class SimTeacherPolicy:
-    def __init__(self, checkpoint: str | Path, num_envs: int, *, max_players: int | None = None, obs_mode: str = "legal") -> None:
-        ckpt = torch.load(checkpoint, map_location="cpu")
+    def __init__(
+        self,
+        checkpoint: str | Path,
+        num_envs: int,
+        *,
+        max_players: int | None = None,
+        obs_mode: str = "legal",
+        allow_unverified: bool = False,
+    ) -> None:
+        ckpt = torch.load(checkpoint, map_location="cpu", weights_only=False)
         obs_dim = int(ckpt["obs_dim"])
         # Observation = 24 own + 20 per other player + 48 sound features.
         inferred = (obs_dim - 24 - 48) // 20 + 1
@@ -69,6 +78,24 @@ class SimTeacherPolicy:
         self.net = _TeacherNet(obs_dim, state["trunk.0.weight"].shape[0])
         self.net.load_state_dict(state)
         self.net.eval()
+        # The observation this install builds must be the one the teacher was trained on.
+        saved = ckpt.get("obs_fingerprint")
+        if saved is None:
+            if not allow_unverified:
+                raise ValueError(
+                    f"{checkpoint} carries no observation fingerprint; stamp it on the install it was trained with "
+                    "(python -m cs2rl.sim.fingerprint --stamp <ckpt>) or pass allow_unverified=True"
+                )
+            self.fingerprint = None
+        else:
+            current = compute_fingerprint(self.max_players, obs_mode, True, mesh=None)
+            problem = fingerprint_mismatch(saved, current)
+            if problem is not None:
+                raise ValueError(
+                    f"{checkpoint} was trained with a different observation than this install builds ({problem}). "
+                    "Use the simulator code, Rust build and collision mesh it was trained with."
+                )
+            self.fingerprint = describe(current)
         self.num_envs = int(num_envs)
         self._scenario: list[Any] = [None] * self.num_envs
         self._step = [0] * self.num_envs

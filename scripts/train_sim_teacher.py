@@ -25,6 +25,7 @@ import torch.nn as nn
 
 from cs2rl.models.action_space import ActionSpace
 from cs2rl.sim.env import GF, PF, FastSimConfig, FastSimVecEnv, default_sim_scenarios
+from cs2rl.sim.fingerprint import compute_fingerprint
 from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, scripted_labels
 
 TRAINABLE_BUTTONS = (0, 1, 2, 3, 4, 5, 6, 7, 9)  # forward back left right jump duck walk fire reload
@@ -254,7 +255,7 @@ def main() -> None:
     critic_dim = critic_state(env).shape[1] if args.asym_critic else None
     policy = TeacherPolicy(env.obs_dim, critic_dim=critic_dim).to(device)
     if args.eval_only:
-        policy.load_state_dict(torch.load(args.eval_only, map_location=device)["policy"])
+        policy.load_state_dict(torch.load(args.eval_only, map_location=device, weights_only=False)["policy"])
         result = {
             "sampled": evaluate(env, policy, device, 1500, 10_000, eval_names),
             "greedy": evaluate(env, policy, device, 1500, 10_000, eval_names, greedy=True),
@@ -267,6 +268,8 @@ def main() -> None:
     (out / "config.json").write_text(json.dumps({**vars(args), "scenarios": names, "obs_dim": env.obs_dim, "mesh": env.mesh_source}, indent=1))
 
     eval_steps = 1500 if args.kind == "full" else 400
+    # Stored in every checkpoint so a labelling install can prove it builds the same observation.
+    fingerprint = compute_fingerprint(env.max_players, args.obs_mode, args.live_compat)
     baseline = evaluate(env, policy, device, eval_steps, 10_000, eval_names)
     print(f"untrained policy: {baseline}", flush=True)
     log = (out / "metrics.jsonl").open("w")
@@ -315,7 +318,7 @@ def main() -> None:
             ref_policy = copy.deepcopy(policy).eval()
             for prm in ref_policy.parameters():
                 prm.requires_grad_(False)
-            torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update}, out / "warmstart.pt")
+            torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update, "obs_fingerprint": fingerprint}, out / "warmstart.pt")
             ws_eval = {
                 "sampled": evaluate(env, policy, device, eval_steps, 10_000, eval_names),
                 "greedy": evaluate(env, policy, device, eval_steps, 10_000, eval_names, greedy=True),
@@ -416,9 +419,9 @@ def main() -> None:
         log.flush()
         if update % 5 == 1:
             print({k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()}, flush=True)
-            torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update}, out / "latest.pt")
+            torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update, "obs_fingerprint": fingerprint}, out / "latest.pt")
 
-    torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update}, out / "latest.pt")
+    torch.save({"policy": policy.state_dict(), "obs_dim": env.obs_dim, "update": update, "obs_fingerprint": fingerprint}, out / "latest.pt")
     final = evaluate(env, policy, device, eval_steps, 10_000, eval_names)
     final_greedy = evaluate(env, policy, device, eval_steps, 10_000, eval_names, greedy=True)
     print(f"trained policy ({update} updates, {env_steps:,} env steps): sampled {final} greedy {final_greedy}", flush=True)
