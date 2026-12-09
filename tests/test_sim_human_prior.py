@@ -653,3 +653,206 @@ def test_closed_loop_counts_the_first_episodes_of_every_env(mesh):
     assert dones[0].all() and np.sum(dones[1:]) >= 32 - 16  # every env starts fresh; resets reach the actor
     assert res["steps"] == pytest.approx(res["mean_episode_steps"] * 32) and 0 < res["share_steps_enemy_visible"] <= 1
     assert res["abs_yaw_turn_deg_no_enemy_visible"] is not None or res["abs_yaw_turn_deg_enemy_visible"] is not None
+
+
+# ------------------------------------------------------------------ recipes: horizon, onsets, outcomes
+
+
+def ordered_steps() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`ego_steps` sorted by (round, player, tick), so expectations can be written by position."""
+    r, p, t = ego_steps()
+    order = np.lexsort((t, p, r))
+    return r[order], p[order], t[order]
+
+
+def test_horizon_targets_stop_at_round_death_and_gap_boundaries():
+    from cs2rl.sim import human_prior_recipes as rec
+
+    r, p, t = ordered_steps()
+    n = len(t)
+    rng = np.random.default_rng(1)
+    d_yaw, d_pitch = rng.normal(0, 3, n).astype(np.float32), rng.normal(0, 1, n).astype(np.float32)
+    fire = rng.random(n) < 0.2
+    usable = np.ones(n, dtype=bool)
+    flagged = int(np.flatnonzero((r == 0) & (p == 3) & (t == 8 + 4 * 40))[0])
+    usable[flagged] = False
+    where = {key: i for i, key in enumerate(zip(r.tolist(), p.tolist(), t.tolist()))}
+    perm = rng.permutation(n)  # the sample order must not matter
+    for k in (1, 4, 8):
+        yaw, pitch, any_fire, valid = (np.empty_like(x) for x in rec.horizon_targets(r, p, t, d_yaw, d_pitch, fire, usable, k))
+        out = rec.horizon_targets(r[perm], p[perm], t[perm], d_yaw[perm], d_pitch[perm], fire[perm], usable[perm], k)
+        for dst, src in zip((yaw, pitch, any_fire, valid), out):
+            dst[perm] = src
+        for i in range(n):
+            rows = [where.get((int(r[i]), int(p[i]), int(t[i]) + 4 * j), -1) for j in range(k)]
+            want = all(j >= 0 and usable[j] for j in rows)
+            assert valid[i] == want
+            if want:
+                assert yaw[i] == pytest.approx(d_yaw[rows].astype(np.float64).sum() / k) and pitch[i] == pytest.approx(d_pitch[rows].astype(np.float64).sum() / k)
+                assert any_fire[i] == fire[rows].any()
+            else:
+                assert yaw[i] == 0.0 and pitch[i] == 0.0 and not any_fire[i]
+        # the last k-1 steps of a round, the steps before a death and before a dropped or flagged step have no target
+        last = (p == 3) & (r == 0) & (t > 8 + 4 * (59 - (k - 1)))
+        assert last.sum() == k - 1 and not valid[last].any()
+        dying = (p == 4) & (t - np.where(r == 0, 8, 4000) > 4 * (19 - (k - 1)))
+        assert dying.sum() == 2 * (k - 1) and not valid[dying].any()
+        before_gap = (r == 1) & (p == 11) & (t < 4000 + 4 * 30) & (t > 4000 + 4 * (30 - k))
+        assert before_gap.sum() == k - 1 and not valid[before_gap].any()
+        assert not valid[max(flagged - k + 1, 0) : flagged + 1].any() and valid[flagged + 1]
+        assert valid.sum() > 0
+    with pytest.raises(ValueError):
+        rec.horizon_targets(r, p, t, d_yaw, d_pitch, fire, usable, 0)
+
+
+def test_onset_flags_need_a_hold_inside_the_same_round_and_ego():
+    from cs2rl.sim import human_prior_recipes as rec
+
+    r, p, t = ordered_steps()
+    n = len(t)
+    d_yaw, d_pitch, fire = np.zeros(n, np.float32), np.zeros(n, np.float32), np.zeros(n, dtype=bool)
+
+    def at(rnd: int, pid: int, step: int) -> int:
+        return int(np.flatnonzero((r == rnd) & (p == pid) & (t == (8 if rnd == 0 else 4000) + 4 * step))[0])
+
+    d_yaw[at(0, 3, 10)] = 5.0  # a flick after a long hold: onset; its second step is not
+    d_yaw[at(0, 3, 11)] = 4.0
+    d_yaw[at(0, 3, 15)] = -2.0  # three still steps (12, 13, 14) since the flick: onset
+    d_yaw[at(0, 3, 18)] = 3.0  # only two still steps since step 15: no onset
+    d_yaw[at(0, 3, 25)] = 0.25  # tracking noise below the still threshold
+    d_pitch[at(0, 3, 28)], d_yaw[at(0, 3, 28)] = 0.9, 0.9  # 1.27 degrees in total: onset (steps 25-27 are still)
+    d_yaw[at(0, 3, 35)] = 0.4  # neither still nor a turn
+    d_yaw[at(0, 3, 37)] = 6.0  # two steps after a non-still step: no onset
+    d_yaw[at(1, 3, 1)] = 8.0  # second step of a round: the hold cannot be shown
+    d_yaw[at(1, 4, 3)] = 9.0  # exactly three stored still steps before it: onset
+    d_yaw[at(1, 11, 32)] = 7.0  # step 30 of this ego was dropped, so the hold is not shown
+    d_yaw[at(1, 11, 40)] = -7.0
+    fire[[at(0, 11, 5), at(0, 11, 6), at(0, 11, 7)]] = True  # a burst: onset at its first step
+    fire[at(0, 11, 9)] = True  # one released step since the burst: no onset
+    fire[at(0, 11, 13)] = True  # three released steps: onset
+    fire[at(1, 11, 2)] = True  # too early in the round
+    fire[at(1, 11, 33)] = True  # the dropped step breaks the hold
+    perm = np.random.default_rng(2).permutation(n)
+    turn_on, fire_on = (np.empty(n, dtype=bool) for _ in range(2))
+    out = rec.onset_flags(r[perm], p[perm], t[perm], d_yaw[perm], d_pitch[perm], fire[perm])
+    turn_on[perm], fire_on[perm] = out
+    assert sorted(np.flatnonzero(turn_on)) == sorted([at(0, 3, 10), at(0, 3, 15), at(0, 3, 28), at(1, 4, 3), at(1, 11, 40)])
+    assert sorted(np.flatnonzero(fire_on)) == sorted([at(0, 11, 5), at(0, 11, 13)])
+    # a longer hold requirement removes the onset that had exactly three still steps
+    assert not rec.onset_flags(r, p, t, d_yaw, d_pitch, fire, hold_steps=4)[0][at(0, 3, 15)]
+
+
+def test_outcome_times_and_keep_rule():
+    from cs2rl.sim import human_prior_recipes as rec
+
+    # players 1, 2 on team 2 and 5, 6 on team 3; in round 1 player 2 has moved to team 3
+    team_of = {(0, 1): 2, (0, 2): 2, (0, 5): 3, (0, 6): 3, (1, 1): 2, (1, 2): 3, (1, 5): 3}
+    ak, he = 7, 44
+    hurt = {
+        "round_idx": np.array([0, 0, 0, 0, 0, 1, 0]), "tick": np.array([200, 300, 320, 400, 500, 250, 900]),
+        "attacker_id": np.array([1, 1, 2, 1, -1, 1, 5]), "player_id": np.array([5, 5, 1, 6, 1, 2, 1]),
+        "weapon_id": np.array([ak, he, ak, ak, -1, ak, ak]), "dmg_health": np.array([30, 40, 20, 0, 10, 25, 100]),
+    }  # fmt: skip
+    # 200: 1 hits enemy 5 with a rifle. 300: a grenade (not counted). 320: teammate 2 hits 1 (not counted).
+    # 400: zero damage (not counted). 500: world damage. Round 1, 250: 1 hits 2, now an enemy. 900: 5 hits 1.
+    death = {
+        "round_idx": np.array([0, 0, 0, 1]), "tick": np.array([600, 900, 950, 300]),
+        "attacker_id": np.array([1, 5, -1, 1]), "player_id": np.array([6, 1, 2, 1]), "weapon_id": np.array([ak, ak, -1, ak]),
+    }  # fmt: skip
+    # round 0: 1 kills 6 at 600, 5 kills 1 at 900, 2 dies to the world at 950. Round 1: 1 "kills" itself at 300.
+    rows = [(0, 1, 100), (0, 1, 200), (0, 1, 201), (0, 1, 596), (0, 1, 600), (0, 1, 800), (0, 2, 100), (0, 5, 880), (0, 6, 100), (1, 1, 100), (1, 2, 100), (1, 1, 300)]
+    r, p, t = (np.array(x) for x in zip(*rows))
+    times = rec.outcome_times(r, p, t, hurt, death, team_of)
+    nv = rec.NEVER
+    assert times["to_damage"].tolist() == [100, nv, nv, nv, nv, nv, nv, 20, nv, 150, nv, nv]
+    assert times["to_kill"].tolist() == [500, 400, 399, 4, nv, nv, nv, 20, nv, nv, nv, nv]
+    assert times["to_death"].tolist() == [800, 700, 699, 304, 300, 100, 850, nv, 500, 200, nv, nv]
+    keep = rec.outcome_keep(times, soon_ticks=96, fight_ticks=192)
+    # (0,1,100): damage in 100 ticks, too late. (0,1,596): kill in 4 ticks and alive long after: kept.
+    # (0,5,880): kills in 20 ticks: kept. (1,1,100): damage in 150 ticks: not soon enough.
+    assert keep.tolist() == [False, False, False, True, False, False, False, True, False, False, False, False]
+    assert rec.outcome_keep(times, soon_ticks=150, fight_ticks=192).tolist()[9] is True  # damage, and the death at 200 ticks is outside the fight window
+    lost = rec.outcome_keep(times, soon_ticks=150, fight_ticks=250).tolist()
+    assert lost[9] is False and lost[0] is True  # dies within the window without a kill; (0,1,100) kills before it dies
+    # the next event is searched strictly after the tick, inside the round, for that player only
+    one = rec.ticks_to_next_event(np.array([0, 0, 1, 0]), np.array([1, 1, 1, 2]), np.array([10, 20, 10, 10]), np.array([0, 0]), np.array([1, 1]), np.array([20, 10]))
+    assert one.tolist() == [10, nv, nv, nv]
+    assert rec.ticks_to_next_event(r, p, t, np.array([]), np.array([]), np.array([])).tolist() == [nv] * len(t)
+
+
+def test_outcome_index_reads_a_match_and_caches_by_sample_key(tmp_path, monkeypatch):
+    from cs2rl.sim import human_prior_recipes as rec
+
+    labels, data = tmp_path / "labels", tmp_path / "data"
+    match = labels / "match=m1"
+    match.mkdir(parents=True)
+    ticks = np.arange(0, 400, 4)
+    states = pd.DataFrame({"tick": np.tile(ticks, 2), "player_id": np.repeat([1, 5], len(ticks)), "round_idx": 0, "team_num": np.repeat([2, 3], len(ticks)).astype(np.uint8)})
+    states.to_parquet(match / "states.parquet")
+    states[["tick", "player_id"]].to_parquet(match / "actions.parquet")
+    events = pd.DataFrame({
+        "tick": [120, 200], "round_idx": [0, 0], "event": ["player_hurt", "player_death"], "player_id": [5, 5], "attacker_id": [1, 1], "weapon_id": [7, 7],
+        "dmg_health": [40, 60], "dmg_armor": [0, 0], "hitgroup": ["chest", "head"], "distance_units": [500.0, 500.0], "headshot": [False, True], "penetrated": [0, 0],
+    })  # fmt: skip
+    events.to_parquet(match / "events.parquet")
+    assert rec.round_teams(match) == {(0, 1): 2, (0, 5): 3}
+    (data / "shards").mkdir(parents=True)
+    key = {"round": np.zeros(4, np.int16), "tick": np.array([100, 120, 100, 196], np.int32), "player_id": np.array([1, 1, 5, 5], np.int16)}
+    np.savez(data / "shards" / "match=m1.npz", **key)
+    first = rec.load_outcome_index(data, labels, "m1")
+    assert first["to_damage"].tolist() == [20, rec.NEVER, rec.NEVER, rec.NEVER] and first["to_kill"].tolist() == [100, 80, rec.NEVER, rec.NEVER]
+    assert first["to_death"].tolist() == [rec.NEVER, rec.NEVER, 100, 4]
+    monkeypatch.setattr(rec, "outcome_index", lambda *a, **k: pytest.fail("the cached index was not used"))
+    again = rec.load_outcome_index(data, labels, "m1")
+    assert all(np.array_equal(first[k], again[k]) for k in first)
+    # a shard with other samples must not be served the stale cache
+    np.savez(data / "shards" / "match=m1.npz", **{**key, "tick": key["tick"] + 4})
+    with pytest.raises(pytest.fail.Exception):
+        rec.load_outcome_index(data, labels, "m1")
+
+
+@needs_mesh
+def test_own_line_of_sight_angles_match_the_observation(mesh):
+    from cs2rl.sim.env import FastSimConfig, FastSimVecEnv, default_sim_scenarios
+
+    duels = tuple(s.name for s in default_sim_scenarios() if s.kind == "duel")
+    env = FastSimVecEnv(FastSimConfig(num_envs=64, scenario_names=duels, seed=5, obs_mode="legal", params={("sim", "obs_live_compat"): 1}), mesh=mesh)
+    obs, _ = env.reset()
+    rng = np.random.default_rng(0)
+    both = only_los = 0
+    for _ in range(40):
+        ey, ep, seen = ev.nearest_enemy_error(obs)
+        ly, lp, los = ev.ego_los_error(env.players)
+        assert not (seen & ~los).any()  # what the observation shows as visible is in the ego's line of sight
+        m = seen & los
+        both += int(m.sum())
+        only_los += int((los & ~seen).sum())
+        assert np.abs(ev.wrap_deg(ey[m] - ly[m])).max(initial=0) < 0.5 and np.abs(ep[m] - lp[m]).max(initial=0) < 0.5
+        buttons = np.zeros((64, 12), dtype=np.float32)
+        obs, *_ = env.step({"delta_pitch": rng.normal(0, 1, 64).astype(np.float32), "delta_yaw": rng.normal(0, 25, 64).astype(np.float32), "buttons": buttons})
+    assert both > 200 and only_los > 0  # turned away, the enemy stays in line of sight but leaves the observation
+    res = ev.run_closed_loop(lambda o, d: (np.zeros(64, np.float32), np.zeros(64, np.float32), np.zeros((64, 9), dtype=bool)), env, 1, own_los=True)
+    assert res["episodes"] == 64 and res["win_rate"] == 0.0 and 0 < res["share_steps_enemy_visible"] <= 1
+
+
+def test_low_temperature_and_fire_threshold_decoding():
+    space = ev.ActionSpace()
+    yaw = torch.zeros(4000, 65)
+    yaw[:, 32], yaw[:, 40] = 2.0, 1.0
+    pitch = torch.zeros(4000, 65)
+    btn = torch.full((4000, 9), -3.0)
+    btn[:, ev.FIRE] = -1.0  # p = 0.27
+    hot = ev.decode(pitch, yaw, btn, space, torch.Generator().manual_seed(0))
+    cold = ev.decode(pitch, yaw, btn, space, torch.Generator().manual_seed(0), aim_temperature=0.25)
+    assert (hot["sampled_yaw"] == 0).float().mean() < 0.2 and (cold["sampled_yaw"] == 0).float().mean() > 0.9
+    assert torch.equal(hot["mean_yaw"], cold["mean_yaw"]) and torch.equal(hot["yaw_bin"], cold["yaw_bin"])  # only the sampled turn changes
+
+    class Fixed(torch.nn.Module):
+        def forward(self, x):
+            return pitch[: len(x)], yaw[: len(x)], btn[: len(x)]
+
+    obs = np.zeros((8, 92), dtype=np.float32)
+    done = np.ones(8, dtype=bool)
+    fire = lambda **kw: ev.policy_actor(Fixed(), False, device=torch.device("cpu"), num_envs=8, obs_dim=92, **kw)(obs, done)[2][:, ev.FIRE]  # noqa: E731
+    assert not fire(mode="mean").any() and not fire(mode="greedy", fire_threshold=0.3).any()
+    assert fire(mode="mean", fire_threshold=0.2).all() and fire(mode="greedy", fire_threshold=0.2).all()

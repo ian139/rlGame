@@ -49,6 +49,30 @@ def nearest_enemy_error(obs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nda
     return np.where(seen, yaw[rows, k], 0.0), np.where(seen, pitch[rows, k], 0.0), seen
 
 
+def ego_los_error(players: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`nearest_enemy_error` from the simulator's player buffer `[B, P, PLAYER_FEATS]` (ego in
+    slot 0) with "visible" = the ego's own line of sight to a living enemy, in any direction
+    (its `los_mask`), whether or not the observation shows that enemy. Angles go from the
+    ego's eye to the enemy's chest point (feet + 46 u, 34 u ducked), as in the observation."""
+    from cs2rl.sim.env import PF
+
+    b, p = players.shape[:2]
+    me = players[:, 0].astype(np.float64)
+    enemy = (players[:, :, PF["alive"]] > 0) & (players[:, :, PF["active"]] > 0) & (players[:, :, PF["team"]] != players[:, :1, PF["team"]])
+    vis = enemy & (((players[:, 0, PF["los_mask"]].astype(np.int64)[:, None] >> np.arange(p)[None, :]) & 1) > 0)
+    eye = me[:, PF["pos"] : PF["pos"] + 3].copy()
+    eye[:, 2] += 64.0 - 18.0 * me[:, PF["duck"]]
+    to = players[:, :, PF["pos"] : PF["pos"] + 3].astype(np.float64)
+    to[:, :, 2] += 46.0 - 12.0 * players[:, :, PF["duck"]]
+    to -= eye[:, None, :]
+    yaw = wrap_deg(np.degrees(np.arctan2(to[:, :, 1], to[:, :, 0])) - me[:, None, PF["yaw"]])
+    pitch = -np.degrees(np.arctan2(to[:, :, 2], np.hypot(to[:, :, 0], to[:, :, 1]))) - me[:, None, PF["pitch"]]
+    k = np.where(vis, np.hypot(yaw, pitch), np.inf).argmin(axis=1)
+    rows = np.arange(b)
+    seen = vis.any(axis=1)
+    return np.where(seen, yaw[rows, k], 0.0), np.where(seen, pitch[rows, k], 0.0), seen
+
+
 def quantiles(x: np.ndarray, qs: tuple[int, ...]) -> dict[str, float] | None:
     if len(x) == 0:
         return None
@@ -154,13 +178,15 @@ def gather_history(obs: torch.Tensor, hist: torch.Tensor, idx: torch.Tensor) -> 
     return x * present[:, :, None], present
 
 
-def decode(pitch: torch.Tensor, yaw: torch.Tensor, btn: torch.Tensor, space: ActionSpace, generator: torch.Generator | None = None) -> dict[str, torch.Tensor]:
-    """Greedy, mean-decoded and sampled actions from the three logit heads."""
+def decode(pitch: torch.Tensor, yaw: torch.Tensor, btn: torch.Tensor, space: ActionSpace, generator: torch.Generator | None = None,
+           aim_temperature: float = 1.0) -> dict[str, torch.Tensor]:  # fmt: skip
+    """Greedy, mean-decoded and sampled actions from the three logit heads. `aim_temperature`
+    divides the pitch and yaw logits for the sampled turn only (buttons are sampled as they are)."""
     pc = torch.as_tensor(space.pitch_centers, device=pitch.device, dtype=torch.float32)
     yc = torch.as_tensor(space.yaw_centers, device=yaw.device, dtype=torch.float32)
     pp, yp, bp = pitch.softmax(-1), yaw.softmax(-1), btn.sigmoid()
-    ps = torch.multinomial(pp.cpu(), 1, generator=generator).squeeze(1).to(pitch.device)
-    ys = torch.multinomial(yp.cpu(), 1, generator=generator).squeeze(1).to(yaw.device)
+    ps = torch.multinomial((pitch / aim_temperature).softmax(-1).cpu(), 1, generator=generator).squeeze(1).to(pitch.device)
+    ys = torch.multinomial((yaw / aim_temperature).softmax(-1).cpu(), 1, generator=generator).squeeze(1).to(yaw.device)
     return {
         "pitch_bin": pitch.argmax(-1), "yaw_bin": yaw.argmax(-1),
         "greedy_pitch": pc[pitch.argmax(-1)], "greedy_yaw": yc[yaw.argmax(-1)],
@@ -177,10 +203,13 @@ def decode(pitch: torch.Tensor, yaw: torch.Tensor, btn: torch.Tensor, space: Act
 Actor = Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]
 
 
-def policy_actor(policy: torch.nn.Module, history: bool, mode: str, device: torch.device, num_envs: int, obs_dim: int, seed: int = 0) -> Actor:
+def policy_actor(policy: torch.nn.Module, history: bool, mode: str, device: torch.device, num_envs: int, obs_dim: int, seed: int = 0,
+                 aim_temperature: float = 1.0, fire_threshold: float = 0.5) -> Actor:  # fmt: skip
     """An actor `(obs [B, D], done [B]) -> (d_pitch deg, d_yaw deg, buttons [B, 9] bool)`.
     `mode`: "greedy" (most likely bins and buttons), "mean" (expected turn, most likely
-    buttons) or "sampled". Observations are rounded to float16, as the training data is."""
+    buttons) or "sampled" (turn sampled at `aim_temperature`, buttons sampled). In the
+    greedy and mean modes fire is pressed when its probability exceeds `fire_threshold`.
+    Observations are rounded to float16, as the training data is."""
     if mode not in ("greedy", "mean", "sampled"):
         raise ValueError(mode)
     space = ActionSpace()
@@ -194,16 +223,21 @@ def policy_actor(policy: torch.nn.Module, history: bool, mode: str, device: torc
             out = policy(*buf.push(x, torch.from_numpy(done.astype(bool)).to(device)))
         else:
             out = policy(x)
-        d = decode(*out, space, gen)
+        d = decode(*out, space, gen, aim_temperature)
         btn = d["sampled_buttons"] if mode == "sampled" else d["buttons"]
+        if mode != "sampled" and fire_threshold != 0.5:
+            btn = btn.clone()
+            btn[:, FIRE] = d["button_prob"][:, FIRE] > fire_threshold
         return d[f"{mode}_pitch"].cpu().numpy(), d[f"{mode}_yaw"].cpu().numpy(), btn.cpu().numpy()
 
     return act
 
 
-def run_closed_loop(actor: Actor, env, episodes_per_env: int = 4) -> dict:
+def run_closed_loop(actor: Actor, env, episodes_per_env: int = 4, own_los: bool = False) -> dict:
     """Run `actor` as the ego of `env` (a `FastSimVecEnv` with auto-reset) and report on the
-    first `episodes_per_env` episodes of every env, so short episodes are not over-counted."""
+    first `episodes_per_env` episodes of every env, so short episodes are not over-counted.
+    "Visible enemy" is what the observation shows, or with `own_los` the ego's own line of
+    sight in any direction (`ego_los_error`)."""
     from cs2rl.sim.env import GF, PF
 
     obs, _ = env.reset()
@@ -219,7 +253,7 @@ def run_closed_loop(actor: Actor, env, episodes_per_env: int = 4) -> dict:
         if ep.min() >= episodes_per_env:
             break
         ego_team = env.globals[:, GF["ego_team"]].copy()
-        ey, epi, seen = nearest_enemy_error(obs)
+        ey, epi, seen = ego_los_error(env.players) if own_los else nearest_enemy_error(obs)
         d_pitch, d_yaw, btn = actor(obs, done)
         rec["keep"].append(ep < episodes_per_env)
         rec["cont"].append(~done)
@@ -278,6 +312,7 @@ def run_closed_loop(actor: Actor, env, episodes_per_env: int = 4) -> dict:
         "aim_over_5deg": aim_stats(r["ey"][vis], r["ep"][vis], r["dy"][vis], r["dp"][vis], min_angle=5.0),
         "fire": fire_stats(angle[keep], seen[keep], r["fire"][keep]),
         "abs_yaw_turn_deg_enemy_visible": quantiles(np.abs(r["dy"][vis]), (50, 90, 99)),
+        "share_visible_steps_within_2deg": float((angle[vis] <= 2.0).mean()) if vis.any() else None,
         "abs_yaw_turn_deg_no_enemy_visible": quantiles(np.abs(r["dy"][keep & ~seen]), (50, 90, 99)),
     }  # fmt: skip
     for name, fire in (("first_shot", r["shot"]), ("first_fire_key", r["fire"])):
