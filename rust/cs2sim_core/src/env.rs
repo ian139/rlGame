@@ -562,6 +562,26 @@ impl BatchEnv {
         });
     }
 
+    /// Walk point and look point (`Nav::route`) from each env's ego toward its nearest living
+    /// enemy, `[B, 3]` each. With no path both are the enemy's position; with no enemy, the ego's.
+    pub fn ego_routes(&self, lookahead: usize, look_nodes: usize, walk: &mut [f32], look: &mut [f32]) {
+        let nav = self.nav();
+        self.envs.par_iter().zip(walk.par_chunks_mut(3)).zip(look.par_chunks_mut(3)).for_each(|((e, w), l)| {
+            let ego = &e.players[0];
+            let goal = (1..e.n)
+                .map(|j| &e.players[j])
+                .filter(|q| q.alive && q.team != ego.team)
+                .map(|q| q.mv.pos)
+                .min_by(|a, b| (*a - ego.mv.pos).len().total_cmp(&(*b - ego.mv.pos).len()));
+            let (wp, lp) = match goal {
+                Some(g) => nav.route(&self.world, ego.mv.pos, g, lookahead, look_nodes).unwrap_or((g, g)),
+                None => (ego.mv.pos, ego.mv.pos),
+            };
+            w.copy_from_slice(&wp.to_array());
+            l.copy_from_slice(&lp.to_array());
+        });
+    }
+
     /// Rebuild the hitbox set from the extracted pose and the current `arm_radius_scale`.
     pub fn refresh_hitboxes(&mut self) {
         let mut hb = combat::default_hitboxes();
@@ -1166,6 +1186,51 @@ impl BatchEnv {
         ]
     }
 
+    /// The first of a player's body points (`body_points`) in clear sight from `eye`: head,
+    /// chest, knees, then points on the body's edge. None = not in line of sight.
+    fn visible_point(&self, eye: V3, pts: &[V3; 3]) -> Option<V3> {
+        if let Some(&pt) = pts.iter().find(|&&pt| !self.world.occluded(eye, pt, BLOCK_VISION)) {
+            return Some(pt);
+        }
+        let to = pts[1] - eye;
+        if to.len() <= 1.0 {
+            return None;
+        }
+        // Partial exposure at a wall edge: a shoulder or the side of the head shows although
+        // the body's centre line is hidden. In live duels 97% of the cases the game called
+        // visible and the centre line missed had such a point clear.
+        let side = v3(-to.y, to.x, 0.0).normalized();
+        [(1usize, 12.0f32), (1, -12.0), (0, 8.0), (0, -8.0), (2, 12.0), (2, -12.0)]
+            .iter()
+            .map(|&(k, off)| pts[k] + side * off)
+            .find(|&pt| !self.world.occluded(eye, pt, BLOCK_VISION))
+    }
+
+    /// Where the ego can aim at each other player: body point `first` (0 head, 1 chest,
+    /// 2 knees) when it is in clear sight, else the first one that is (`visible_point`), flat
+    /// `[B, P, 3]`; NaN for a slot that is not a living enemy in sight.
+    pub fn ego_aim_points(&self, first: usize, out: &mut [f32]) {
+        self.envs.par_iter().zip(out.par_chunks_mut(self.pmax * 3)).for_each(|(e, o)| {
+            o.fill(f32::NAN);
+            let ego = &e.players[0];
+            if !ego.alive {
+                return;
+            }
+            let eye = self.eye(ego);
+            for j in 1..e.n {
+                let q = &e.players[j];
+                if q.alive && q.team != ego.team && (self.body_points(q)[1] - eye).len() <= self.sp.spot_max_dist {
+                    let pts = self.body_points(q);
+                    let want = pts[first.min(2)];
+                    let seen = if self.world.occluded(eye, want, BLOCK_VISION) { self.visible_point(eye, &pts) } else { Some(want) };
+                    if let Some(pt) = seen {
+                        o[j * 3..j * 3 + 3].copy_from_slice(&pt.to_array());
+                    }
+                }
+            }
+        });
+    }
+
     /// Recompute line of sight between enemies, the `spotted_by` masks and team memory.
     fn update_visibility(&self, e: &mut Env) {
         let n = e.n;
@@ -1191,20 +1256,7 @@ impl BatchEnv {
                 if dist > self.sp.spot_max_dist {
                     continue;
                 }
-                let mut clear = pts.iter().any(|&pt| !self.world.occluded(eye, pt, BLOCK_VISION));
-                if !clear && dist > 1.0 {
-                    // Partial exposure at a wall edge: a shoulder or the side of the head shows
-                    // although the body's centre line is hidden. In live duels 97% of the cases
-                    // the game called visible and the centre line missed had such a point clear.
-                    let side = v3(-to.y, to.x, 0.0).normalized();
-                    'edge: for &(k, off) in &[(1usize, 12.0f32), (1, -12.0), (0, 8.0), (0, -8.0), (2, 12.0), (2, -12.0)] {
-                        if !self.world.occluded(eye, pts[k] + side * off, BLOCK_VISION) {
-                            clear = true;
-                            break 'edge;
-                        }
-                    }
-                }
-                if !clear {
+                if self.visible_point(eye, &pts).is_none() {
                     continue;
                 }
                 e.players[i].los |= 1 << j;

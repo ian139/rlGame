@@ -108,8 +108,12 @@ def test_envs_stepped_at_different_times_keep_separate_memory() -> None:
     assert together._obs[:, 0, 24 + 19].min() == 0.0
 
 
-def test_scripted_sim_teacher_gives_the_same_action_from_live_snapshots() -> None:
-    """The control for a live trial: snapshot -> bridge -> scripted teacher equals the in-sim scripted teacher."""
+@pytest.mark.parametrize("version", [1, 2])
+def test_scripted_sim_teacher_gives_the_same_action_from_live_snapshots(version: int) -> None:
+    """The control for a live trial: snapshot -> bridge -> scripted teacher equals the in-sim scripted teacher.
+
+    Version 2 is compared with its recoil allowance off: a live snapshot carries no aim punch.
+    """
     from cs2rl.live.scenarios import SCENARIO_BY_NAME
     from cs2rl.models.action_space import ActionSpace
     from cs2rl.sim.live_teacher import ScriptedSimTeacherPolicy
@@ -119,11 +123,11 @@ def test_scripted_sim_teacher_gives_the_same_action_from_live_snapshots() -> Non
     n = 6
     env = FastSimVecEnv(FastSimConfig(num_envs=n, scenario_names=(name,), obs_mode="legal", seed=2))
     env.reset(2)
-    live = ScriptedSimTeacherPolicy(n, max_players=4)
-    space, cfg = ActionSpace(), ScriptedTeacherConfig(aim_height=61.0)
+    live = ScriptedSimTeacherPolicy(n, max_players=4, version=version)
+    space, cfg = ActionSpace(), ScriptedTeacherConfig(aim_height=61.0, version=version, recoil_comp=0.0)
     for w in range(n):
         live.start_episode(w, SCENARIO_BY_NAME[name])
-    same_fire = same_aim = total = aimed = fired = walked = 0
+    same_fire = same_aim = same_keys = total = aimed = fired = walked = 0
     for _ in range(120):
         want = scripted_labels(env, space, cfg)
         got = live.act_batch({w: (env.to_live_snapshot(w), 0) for w in range(n)})
@@ -132,6 +136,7 @@ def test_scripted_sim_teacher_gives_the_same_action_from_live_snapshots() -> Non
             same_fire += got[w]["buttons"][7] == want["buttons"][w, 7]
             fired += int(want["buttons"][w, 7])
             walked += int(want["buttons"][w, 0])
+            same_keys += bool((got[w]["buttons"][:4] == want["buttons"][w, :4]).all())
             if (int(env.players[w, 0, 27]) != 0) and env.players[w, 0, 2] > 0:  # an enemy in the ego's line of sight
                 aimed += 1
                 same_aim += got[w]["yaw_bin"] == want["yaw_bin"][w] and got[w]["pitch_bin"] == want["pitch_bin"][w]
@@ -141,3 +146,4 @@ def test_scripted_sim_teacher_gives_the_same_action_from_live_snapshots() -> Non
     assert total == 720 and aimed > 100 and fired > 20 and walked > 50
     assert same_fire == total
     assert same_aim == aimed
+    assert same_keys == total

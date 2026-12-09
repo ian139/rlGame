@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 
 use crate::math::{v3, V3};
-use crate::world::{World, BLOCK_PLAYER};
+use crate::world::{World, BLOCK_PLAYER, BLOCK_VISION};
 
 const CELL: f32 = 32.0;
 const STEP: f32 = 18.0;
@@ -17,6 +17,8 @@ const STEP: f32 = 18.0;
 const MAX_RISE: f32 = 34.0;
 const MAX_DROP: f32 = 72.0;
 const NONE: u32 = u32::MAX;
+/// Standing eye height above the feet, for the look point's sight test.
+const EYE: f32 = 64.0;
 const DIRS: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
 const MAX_NODES: usize = 200_000;
 
@@ -187,13 +189,8 @@ impl Nav {
         (d != u16::MAX).then_some(d as f32)
     }
 
-    /// Point to walk toward from `from` to get to `to`: the node `lookahead` edges along the
-    /// A* path. None when either end is off the graph or no path exists.
-    pub fn waypoint(&self, from: V3, to: V3, lookahead: usize) -> Option<V3> {
-        let (s, g) = (self.nearest(from)?, self.nearest(to)?);
-        if s == g {
-            return Some(to);
-        }
+    /// Node indices of the A* path from node `s` to node `g`, goal first. None when no path exists.
+    fn chain(&self, s: u32, g: u32) -> Option<Vec<u32>> {
         let goal = self.nodes[g as usize];
         SCRATCH.with(|cell| {
             let mut sc = cell.borrow_mut();
@@ -243,16 +240,50 @@ impl Nav {
             if !found {
                 return None;
             }
-            // Walk back from the goal, keeping the last `lookahead + 1` nodes nearest the start.
             let mut chain = Vec::with_capacity(64);
             let mut n = g;
             while n != NONE {
                 chain.push(n);
                 n = parent[n as usize];
             }
-            let idx = chain.len().saturating_sub(1 + lookahead);
-            Some(self.nodes[chain[idx] as usize])
+            Some(chain)
         })
+    }
+
+    /// Point to walk toward from `from` to get to `to`: the node `lookahead` edges along the
+    /// A* path. None when either end is off the graph or no path exists.
+    pub fn waypoint(&self, from: V3, to: V3, lookahead: usize) -> Option<V3> {
+        let (s, g) = (self.nearest(from)?, self.nearest(to)?);
+        if s == g {
+            return Some(to);
+        }
+        let chain = self.chain(s, g)?;
+        Some(self.nodes[chain[chain.len().saturating_sub(1 + lookahead)] as usize])
+    }
+
+    /// Walk point and look point for a walker at `from` heading to `to`.
+    ///
+    /// The walk point is `waypoint(from, to, lookahead)`. The look point is where a walker
+    /// would rest its view: the farthest point of the path, up to `look_nodes` edges ahead,
+    /// that is in unbroken sight from eye height (the next corner, or `to` itself when the
+    /// whole path is in sight), never nearer than the walk point. Both are feet positions.
+    pub fn route(&self, world: &World, from: V3, to: V3, lookahead: usize, look_nodes: usize) -> Option<(V3, V3)> {
+        let (s, g) = (self.nearest(from)?, self.nearest(to)?);
+        if s == g {
+            return Some((to, to));
+        }
+        let chain = self.chain(s, g)?;
+        let last = chain.len() - 1;
+        let at = |k: usize| if k >= last { to } else { self.nodes[chain[last - k] as usize] };
+        let eye = v3(0.0, 0.0, EYE);
+        let mut look = lookahead.min(last);
+        for k in look + 1..=look_nodes.min(last) {
+            if world.ray(from + eye, at(k) + eye, BLOCK_VISION).is_some() {
+                break;
+            }
+            look = k;
+        }
+        Some((self.nodes[chain[last.saturating_sub(lookahead)] as usize], at(look)))
     }
 }
 
@@ -296,6 +327,18 @@ mod tests {
         }
         assert!((p - goal).len2d() <= 40.0, "did not reach the goal in {steps} steps");
         assert!(max_y > 480.0, "path did not go through the gap (max y {max_y})");
+        // The look point from the start is in sight, on the far side of nothing: the goal is
+        // behind the wall, so it is a point on the way to the gap, at least as far as the walk point.
+        let (walk, look) = nav.route(&world, start, goal, 3, 48).expect("path exists");
+        assert_eq!(walk, nav.waypoint(start, goal, 3).unwrap());
+        let eye = v3(0.0, 0.0, EYE);
+        assert!(world.ray(start + eye, look + eye, BLOCK_VISION).is_none(), "look point {look:?} is hidden");
+        assert!(look.x < 316.0 && look.y > 300.0, "look point {look:?} should be up toward the gap");
+        assert!((look - start).len2d() >= (walk - start).len2d());
+        // With the whole path in sight the look point is the goal itself.
+        let open = v3(100.0, 400.0, 1.0);
+        assert_eq!(nav.route(&world, start, open, 3, 48).unwrap().1, open);
+        assert!(nav.route(&world, start, v3(5000.0, 5000.0, 0.0), 3, 48).is_none());
         // Unreachable target (outside the floor) gives no waypoint.
         assert!(nav.waypoint(start, v3(5000.0, 5000.0, 0.0), 1).is_none());
         // Walking distance goes around the wall: far longer than the 440 u straight line, and

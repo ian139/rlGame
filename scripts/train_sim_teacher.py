@@ -206,6 +206,7 @@ def main() -> None:
     )
     ap.add_argument("--kl-anchor-floor", type=float, default=0.0, help="the KL anchor coefficient never decays below this")
     ap.add_argument("--spawn-jitter-yaw", type=float, default=0.0, help="training only: random yaw offset at spawn (degrees, +-), so off-target states are in the training distribution")
+    ap.add_argument("--teacher-version", type=int, default=1, help="scripted teacher version (2 = human-shaped view movement)")
     ap.add_argument("--teacher-aim-height", type=float, default=61.0, help="scripted teacher aim point above the enemy's feet (61 = head)")
     ap.add_argument("--curriculum", action="store_true", help="kind=full only: short duels first, then mixed, then full rounds (needs --max-env-steps)")
     ap.add_argument("--eval-only", type=str, default=None, help="checkpoint to evaluate instead of training")
@@ -285,7 +286,7 @@ def main() -> None:
     log.write(json.dumps({"update": 0, "env_steps": 0, **baseline}) + "\n")
 
     space = ActionSpace()
-    teacher_cfg = ScriptedTeacherConfig(aim_height=args.teacher_aim_height)
+    teacher_cfg = ScriptedTeacherConfig(aim_height=args.teacher_aim_height, version=args.teacher_version)
     ref_policy = None  # frozen copy of the warm-started policy, for the KL anchor
     btn_idx = list(TRAINABLE_BUTTONS)
 

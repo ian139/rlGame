@@ -252,6 +252,16 @@ impl SimCore {
         Ok(())
     }
 
+    /// See `BatchEnv::ego_aim_points`; `out` is float32 `[B, P, 3]`.
+    #[pyo3(signature = (out, first=0))]
+    fn ego_aim_points(&self, py: Python<'_>, mut out: RwF<'_>, first: usize) -> PyResult<()> {
+        let o = out.as_slice_mut()?;
+        want("out", o.len(), self.env.num_envs() * self.env.pmax * 3)?;
+        let env = &self.env;
+        py.detach(|| env.ego_aim_points(first, o));
+        Ok(())
+    }
+
     /// Walk-graph waypoint from each env's ego toward its nearest living enemy, `[B, 3]`.
     #[pyo3(signature = (out, lookahead=3))]
     fn ego_waypoints(&self, py: Python<'_>, mut out: RwF<'_>, lookahead: usize) -> PyResult<()> {
@@ -259,6 +269,17 @@ impl SimCore {
         want("out", o.len(), self.env.num_envs() * 3)?;
         let env = &self.env;
         py.detach(|| env.ego_waypoints(lookahead, o));
+        Ok(())
+    }
+
+    /// Walk point and look point from each env's ego toward its nearest living enemy, `[B, 3]` each.
+    #[pyo3(signature = (walk, look, lookahead=3, look_nodes=48))]
+    fn ego_routes(&self, py: Python<'_>, mut walk: RwF<'_>, mut look: RwF<'_>, lookahead: usize, look_nodes: usize) -> PyResult<()> {
+        let (w, l) = (walk.as_slice_mut()?, look.as_slice_mut()?);
+        want("walk", w.len(), self.env.num_envs() * 3)?;
+        want("look", l.len(), self.env.num_envs() * 3)?;
+        let env = &self.env;
+        py.detach(|| env.ego_routes(lookahead, look_nodes, w, l));
         Ok(())
     }
 
@@ -347,6 +368,7 @@ impl SimCore {
 #[pyclass]
 struct NavMesh {
     nav: crate::nav::Nav,
+    world: World,
 }
 
 #[pymethods]
@@ -361,11 +383,14 @@ impl NavMesh {
             return Err(PyValueError::new_err("seeds must be a non-empty [K,3] array"));
         }
         let pts: Vec<_> = seeds.chunks(3).map(|c| v3(c[0], c[1], c[2])).collect();
-        let nav = py.detach(|| crate::nav::Nav::build(&World::new(tris, flags), &pts));
+        let (nav, world) = py.detach(|| {
+            let world = World::new(tris, flags);
+            (crate::nav::Nav::build(&world, &pts), world)
+        });
         if nav.nodes.is_empty() {
             return Err(PyValueError::new_err("no seed landed on walkable floor"));
         }
-        Ok(NavMesh { nav })
+        Ok(NavMesh { nav, world })
     }
 
     #[getter]
@@ -386,6 +411,16 @@ impl NavMesh {
         self.nav
             .waypoint(v3(start[0], start[1], start[2]), v3(goal[0], goal[1], goal[2]), lookahead)
             .map(|p| p.to_array())
+    }
+
+    /// `(walk point, look point)` from `start` toward `goal`: the walk point is `waypoint`, the
+    /// look point the farthest point of the path (up to `look_nodes` edges ahead) in unbroken
+    /// sight from eye height, i.e. the next corner. None when there is no walking path.
+    #[pyo3(signature = (start, goal, lookahead=3, look_nodes=48))]
+    fn route(&self, start: [f32; 3], goal: [f32; 3], lookahead: usize, look_nodes: usize) -> Option<([f32; 3], [f32; 3])> {
+        self.nav
+            .route(&self.world, v3(start[0], start[1], start[2]), v3(goal[0], goal[1], goal[2]), lookahead, look_nodes)
+            .map(|(w, l)| (w.to_array(), l.to_array()))
     }
 
     /// All node positions, flat `[n*3]` (for plotting and tests).

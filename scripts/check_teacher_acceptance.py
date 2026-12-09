@@ -72,7 +72,7 @@ def teammate_probe_scenarios() -> tuple[CombatScenario, ...]:
     return tuple(out)
 
 
-def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = False) -> dict[str, float]:
+def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = False, teacher_version: int = 1) -> dict[str, float]:
     params = {("sim", "obs_live_compat"): 1}
     if probe:  # everyone but the ego stands still, so the teammate stays in front
         params.update({("bot", "reaction_time"): 1e9, ("bot", "move_mode"): 0})
@@ -93,7 +93,7 @@ def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = F
             # Insert absent other-player blocks before the sound features.
             o = np.concatenate([obs[:, :-48], np.zeros((n, pad), np.float32), obs[:, -48:]], axis=1)
         if policy is None:  # calibration: judge the scripted teacher's own labels
-            ref = scripted_labels(env, space, ScriptedTeacherConfig(aim_height=61.0))
+            ref = scripted_labels(env, space, ScriptedTeacherConfig(aim_height=61.0, version=teacher_version))
             dy = space.dequantize_yaw(ref["yaw_bin"])
             dp = space.dequantize_pitch(ref["pitch_bin"])
             fire = ref["buttons"][:, 7] > 0.5
@@ -177,7 +177,7 @@ def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = F
             )
             continue
         # Drive the ego with the perturbed scripted actor, not with the checkpoint.
-        lab = scripted_labels(env, space, ScriptedTeacherConfig(aim_height=61.0))
+        lab = scripted_labels(env, space, ScriptedTeacherConfig(aim_height=61.0, version=teacher_version))
         buttons = lab["buttons"].copy()
         flip = rng.random(buttons.shape) < 0.12
         flip[:, [8, 10, 11]] = False
@@ -212,6 +212,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default=None)
     ap.add_argument("--scripted", action="store_true", help="judge the scripted sim teacher instead of a checkpoint (calibrates the check)")
+    ap.add_argument("--teacher-version", type=int, default=1, help="scripted teacher version: the one judged with --scripted, and the perturbed driver")
     ap.add_argument("--envs", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=300)
     ap.add_argument("--json", default=None)
@@ -231,7 +232,7 @@ def main() -> int:
     }
     report, failed = {}, 0
     for name, scenarios in groups.items():
-        r = measure(policy, scenarios, args.envs, args.steps, seed=11)
+        r = measure(policy, scenarios, args.envs, args.steps, seed=11, teacher_version=args.teacher_version)
         report[name] = r
         if "skipped" in r:
             print(f"{name}: skipped (checkpoint handles fewer players)")
@@ -244,7 +245,7 @@ def main() -> int:
             failed += not ok
             print(f"  {'PASS' if ok else 'FAIL'} {key:<30} {r[key]:.4f} {'<=' if kind == 'max' else '>='} {bound}")
     # The teammate threshold, tested on purpose: a teammate in front, no enemy in sight.
-    r = measure(policy, teammate_probe_scenarios(), 512, 40, seed=13, probe=True)
+    r = measure(policy, teammate_probe_scenarios(), 512, 40, seed=13, probe=True, teacher_version=args.teacher_version)
     report["teammate probe"] = r
     ok = r["fire_teammate_only_steps"] == 0
     failed += not ok

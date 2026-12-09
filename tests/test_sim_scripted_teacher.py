@@ -1,0 +1,113 @@
+"""Scripted sim teacher, version 2: how the view moves, when it fires, and that it still walks and wins."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+pytest.importorskip("cs2rl_sim_core", reason="build rust/cs2sim_core with `maturin develop --release`")
+
+from cs2rl.models.action_space import ActionSpace  # noqa: E402
+from cs2rl.sim.assets import BLOCK_VISION, resolve_collision_path  # noqa: E402
+from cs2rl.sim.env import GF, PF, FastSimConfig, FastSimVecEnv  # noqa: E402
+from cs2rl.sim.scenarios import FULL_ROUND_SCENARIOS  # noqa: E402
+from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, scripted_action  # noqa: E402
+
+pytestmark = pytest.mark.skipif(
+    not resolve_collision_path().is_file(), reason="Dust2 collision mesh is not on this machine"
+)
+
+V2 = ScriptedTeacherConfig(aim_height=61.0, version=2)
+
+
+def _speed(me: np.ndarray) -> np.ndarray:
+    return np.hypot(me[:, PF["vel"]], me[:, PF["vel"] + 1])
+
+
+def test_version2_turns_are_action_bins_and_fire_waits_for_a_still_aimed_view() -> None:
+    n = 32
+    names = ("dust2_a_long_skirmish_2v2_t", "dust2_mid_xbox_duel_ct_v2", "dust2_b_retake_3v3_ct_v2")
+    env = FastSimVecEnv(FastSimConfig(num_envs=n, scenario_names=names, obs_mode="legal", seed=5, retakes_as_elimination=True))
+    env.reset(5)
+    space = ActionSpace()
+    fired = flicks = strafed = 0
+    for _ in range(300):
+        me = env.players[:, 0].copy()
+        act = scripted_action(env, V2)
+        # Every turn is exactly an action-space bin, so the label and the executed turn are the same.
+        np.testing.assert_array_equal(space.dequantize_yaw(space.quantize_yaw(act["delta_yaw"])), act["delta_yaw"])
+        np.testing.assert_array_equal(space.dequantize_pitch(space.quantize_pitch(act["delta_pitch"])), act["delta_pitch"])
+        fire = act["buttons"][:, 7] > 0
+        seen = me[:, PF["los_mask"]] != 0
+        assert not (fire & ~seen).any(), "fired with no enemy in line of sight"
+        assert (_speed(me)[fire] <= V2.fire_max_speed).all(), "fired while moving"
+        assert (np.hypot(act["delta_yaw"], act["delta_pitch"])[fire] <= V2.fire_max_turn_deg + 1e-3).all(), "fired on a flick"
+        assert not (seen & act["buttons"][:, :4].any(axis=1)).any(), "walked with an enemy in sight"
+        fired += int(fire.sum())
+        flicks += int((np.abs(act["delta_yaw"]) > 20.0).sum())
+        strafed += int(act["buttons"][:, 2:4].any(axis=1).sum())
+        env.step(act)
+    assert fired > 200 and flicks > 20 and strafed > 20, (fired, flicks, strafed)
+
+
+def test_version2_keeps_its_view_still_on_a_long_walk_and_still_gets_there() -> None:
+    """Version 1 turns on about 87% of walking steps; a person on under half, mostly by under a degree."""
+    n = 16
+    scenario = next(s for s in FULL_ROUND_SCENARIOS if s.name == "sim_full_1v1_spawns_t")
+    params = {("bot", "reaction_time"): 1e9, ("bot", "move_mode"): 0}  # the enemy waits at its spawn
+    turns = {}
+    for version in (1, 2):
+        env = FastSimVecEnv(FastSimConfig(num_envs=n, scenarios=(scenario,), obs_mode="legal", seed=7, auto_reset=False, params=params))
+        env.reset(7)
+        cfg = ScriptedTeacherConfig(aim_height=61.0, version=version)
+        start = env.players[:, 0, PF["pos"] : PF["pos"] + 2].copy()
+        yaw, speed = [], []
+        for _ in range(240):
+            me = env.players[:, 0].copy()
+            act = scripted_action(env, cfg)
+            walking = (me[:, PF["los_mask"]] == 0) & (me[:, PF["alive"]] > 0) & (env.globals[:, GF["round_over"]] == 0)
+            yaw.append(np.abs(act["delta_yaw"][walking]))
+            speed.append(_speed(me)[walking])
+            env.step(act)
+        yaw, speed = np.concatenate(yaw), np.concatenate(speed)
+        assert len(yaw) > 2000
+        moved = np.linalg.norm(env.players[:, 0, PF["pos"] : PF["pos"] + 2] - start, axis=1)
+        assert np.median(speed) > 180.0 and moved.min() > 1500.0, (version, np.median(speed), moved.min())
+        turns[version] = yaw
+    small = {v: float((t <= 1.5).mean()) for v, t in turns.items()}
+    assert small[2] >= 0.65 and np.percentile(turns[2], 90) <= 5.0, (small, np.percentile(turns[2], 90))
+    assert small[2] > small[1] + 0.15, small
+
+
+def test_route_look_point_is_in_sight_and_aim_points_are_visible_body_points() -> None:
+    n = 16
+    env = FastSimVecEnv(FastSimConfig(num_envs=n, scenario_names=("dust2_mid_cat_skirmish_2v2_t",), obs_mode="legal", seed=1, retakes_as_elimination=True))
+    env.reset(1)
+    walk, look, old = (np.zeros((n, 3), np.float32) for _ in range(3))
+    aim = np.zeros((n, env.max_players, 3), np.float32)
+    checked_look = checked_aim = 0
+    for _ in range(60):
+        env.core.ego_routes(walk, look)
+        env.core.ego_waypoints(old)
+        env.core.ego_aim_points(aim)
+        np.testing.assert_array_equal(walk, old)  # the walk point is the version 1 waypoint
+        me = env.players[:, 0]
+        alive = me[:, PF["alive"]] > 0
+        eye = me[:, PF["pos"] : PF["pos"] + 3] + [0.0, 0.0, 64.0]
+        blocked = np.zeros(n, np.uint8)
+        # The look point is further along the path than the walk point unless sight ends there,
+        # and when it is, nothing stands between the standing eye and it.
+        further = alive & (np.abs(look - walk).max(axis=1) > 1.0)
+        env.core.occluded(eye.astype(np.float32), (look + [0.0, 0.0, 64.0]).astype(np.float32), BLOCK_VISION, blocked)
+        assert not blocked[further].any()
+        checked_look += int(further.sum())
+        # An aim point exists exactly for the enemies in the ego's line of sight, and is on the body.
+        los = me[:, PF["los_mask"]].astype(np.int64)
+        for j in range(1, env.max_players):
+            has = np.isfinite(aim[:, j]).all(axis=1)
+            np.testing.assert_array_equal(has[alive], (((los >> j) & 1) > 0)[alive])
+            off = aim[has, j] - env.players[has, j, PF["pos"] : PF["pos"] + 3]
+            assert (np.hypot(off[:, 0], off[:, 1]) <= 12.5).all() and ((off[:, 2] > 10.0) & (off[:, 2] < 65.0)).all()
+            checked_aim += int(has.sum())
+        env.step(scripted_action(env, V2))
+    assert checked_look > 100 and checked_aim > 100, (checked_look, checked_aim)

@@ -68,6 +68,22 @@ class Navigator:
         return None if out is None else (float(out[0]), float(out[1]), float(out[2]))
 
 
+    def route(self, start: Point, goal: Point, lookahead: int = 3, look_nodes: int = 48) -> tuple[Point, Point] | None:
+        """`(walk point, look point)` for walking from `start` to `goal`.
+
+        The walk point is `waypoint(start, goal, lookahead)`. The look point is where to rest
+        the view meanwhile: the farthest point of the path (up to `look_nodes` cells ahead)
+        in unbroken sight from standing eye height, which is the next corner, or `goal` when
+        the whole path is in sight. Both are feet positions. None when there is no path.
+        """
+        out = self._nav.route(
+            [float(v) for v in start], [float(v) for v in goal], int(lookahead), int(look_nodes)
+        )
+        if out is None:
+            return None
+        return tuple(float(v) for v in out[0]), tuple(float(v) for v in out[1])
+
+
 @lru_cache(maxsize=2)
 def get_navigator(collision_path: str | None = None) -> Navigator:
     """Process-wide cached `Navigator` for the Dust2 collision mesh."""

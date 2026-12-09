@@ -156,9 +156,13 @@ class ScriptedSimTeacherPolicy:
     graph and the action encoding. Walks toward the nearest living enemy along the walk graph
     when none is in its own line of sight (privileged, like the live scripted teacher), else
     stops, turns toward the head and fires when on target.
+
+    `version=1` is the control pinned for the first live trial. `version=2` is the teacher
+    with human-shaped view movement (see `cs2rl.sim.scripted_teacher`); a live snapshot has
+    no aim punch, so its recoil allowance does nothing here.
     """
 
-    def __init__(self, num_envs: int, *, max_players: int = 6, aim_height: float = 61.0) -> None:
+    def __init__(self, num_envs: int, *, max_players: int = 6, aim_height: float = 61.0, version: int = 1) -> None:
         from cs2rl.models.action_space import ActionSpace
         from cs2rl.sim.nav import get_navigator
         from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig
@@ -168,7 +172,7 @@ class ScriptedSimTeacherPolicy:
         self.bridge = LiveObsBridge(num_envs, self.max_players, obs_mode="legal")
         self.nav = get_navigator()
         self.space = ActionSpace()
-        self.cfg = ScriptedTeacherConfig(aim_height=aim_height)
+        self.cfg = ScriptedTeacherConfig(aim_height=aim_height, version=version)
         self._scenario: list[Any] = [None] * self.num_envs
         self._step = [0] * self.num_envs
         self._new = [True] * self.num_envs
@@ -202,6 +206,13 @@ class ScriptedSimTeacherPolicy:
         players = self.bridge._players[active]
         los = self._masks[active, 0, 0].astype(np.int64)
         waypoint = players[:, 0, PF["pos"] : PF["pos"] + 3].copy()
+        v2 = self.cfg.version >= 2
+        look = aim = None
+        if v2:
+            look = waypoint.copy()
+            every = np.zeros((self.num_envs, self.max_players, 3), dtype=np.float32)
+            self.bridge.core.ego_aim_points(every, self.cfg.aim_first)
+            aim = every[active]
         for k in range(len(active)):
             me = players[k, 0]
             foes = (players[k, :, PF["alive"]] > 0) & (players[k, :, PF["active"]] > 0) & (players[k, :, PF["team"]] != me[PF["team"]])
@@ -210,9 +221,13 @@ class ScriptedSimTeacherPolicy:
             pos = players[k, :, PF["pos"] : PF["pos"] + 3]
             j = int(np.where(foes, np.linalg.norm(pos - pos[0], axis=1), np.inf).argmin())
             goal = tuple(float(v) for v in pos[j])
+            if v2:
+                route = self.nav.route(tuple(float(v) for v in pos[0]), goal, 3)
+                waypoint[k], look[k] = route if route is not None else (goal, goal)
+                continue
             w = self.nav.waypoint(tuple(float(v) for v in pos[0]), goal, 3)
             waypoint[k] = w if w is not None else goal  # off the graph: straight at the enemy
-        act = scripted_action_arrays(players, los, waypoint, self.cfg)
+        act = scripted_action_arrays(players, los, waypoint, self.cfg, look, aim)
         out: dict[int, dict[str, Any]] = {}
         for k, w in enumerate(active):
             out[w] = {
