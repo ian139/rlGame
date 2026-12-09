@@ -307,9 +307,61 @@ impl SimCore {
     }
 }
 
+/// Walk graph over a collision mesh for path queries from Python. Build once per map.
+#[pyclass]
+struct NavMesh {
+    nav: crate::nav::Nav,
+}
+
+#[pymethods]
+impl NavMesh {
+    /// `tris` float32 `[N,3,3]`, `flags` uint8 `[N]`, `seeds` float32 `[K,3]`: feet positions
+    /// on or just above walkable floor; the graph is everything walkable from them.
+    #[new]
+    fn new(py: Python<'_>, tris: RoF<'_>, flags: RoU8<'_>, seeds: RoF<'_>) -> PyResult<NavMesh> {
+        let (tris, flags, seeds) = (tris.as_slice()?, flags.as_slice()?, seeds.as_slice()?);
+        want("tris", tris.len(), flags.len() * 9)?;
+        if seeds.is_empty() || seeds.len() % 3 != 0 {
+            return Err(PyValueError::new_err("seeds must be a non-empty [K,3] array"));
+        }
+        let pts: Vec<_> = seeds.chunks(3).map(|c| v3(c[0], c[1], c[2])).collect();
+        let nav = py.detach(|| crate::nav::Nav::build(&World::new(tris, flags), &pts));
+        if nav.nodes.is_empty() {
+            return Err(PyValueError::new_err("no seed landed on walkable floor"));
+        }
+        Ok(NavMesh { nav })
+    }
+
+    #[getter]
+    fn num_nodes(&self) -> usize {
+        self.nav.nodes.len()
+    }
+
+    /// Graph node nearest to `pos` (searched in its 32 u cell and the 8 around it), or None.
+    fn nearest(&self, pos: [f32; 3]) -> Option<[f32; 3]> {
+        self.nav.nearest(v3(pos[0], pos[1], pos[2])).map(|i| self.nav.nodes[i as usize].to_array())
+    }
+
+    /// Point to walk toward from `start` to reach `goal`: the node `lookahead` edges along
+    /// the shortest walkable path (`goal` itself once both snap to the same node). None when
+    /// either end is off the graph or no walking path exists.
+    #[pyo3(signature = (start, goal, lookahead=3))]
+    fn waypoint(&self, start: [f32; 3], goal: [f32; 3], lookahead: usize) -> Option<[f32; 3]> {
+        self.nav
+            .waypoint(v3(start[0], start[1], start[2]), v3(goal[0], goal[1], goal[2]), lookahead)
+            .map(|p| p.to_array())
+    }
+
+    /// All node positions, flat `[n*3]` (for plotting and tests).
+    fn nodes(&self) -> Vec<f32> {
+        self.nav.nodes.iter().flat_map(|p| p.to_array()).collect()
+    }
+}
+
 #[pymodule]
 fn cs2rl_sim_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SimCore>()?;
+    m.add_class::<NavMesh>()?;
     m.add("PLAYER_FEATS", env::PLAYER_FEATS)?;
     m.add("GLOBAL_FEATS", env::GLOBAL_FEATS)?;
     m.add("EVENT_FIELDS", env::EVENT_FIELDS)?;
