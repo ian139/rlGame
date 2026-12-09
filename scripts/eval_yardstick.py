@@ -175,11 +175,13 @@ def _score_window(
     fire_on_vis_num = float((fire_ann & on_ch).sum())
     fire_on_vis_den = float(fire_ann.sum())
 
-    # Aim: target_dir_acc and aim_on_bbox on enemy-visible frames
+    # Aim: target_dir_acc, aim_on_bbox, and angle_reduce_rate (> 1 deg off) on enemy-visible frames
     tdir_num = 0.0
     tdir_den = 0.0
     aob_num = 0.0
     aob_den = 0.0
+    ang_red_num = 0.0
+    ang_red_den = 0.0
     for t in np.nonzero(any_enemy_vis)[0]:
         slots = np.nonzero(active_enemy[t])[0]
         if len(slots) == 0:
@@ -198,6 +200,17 @@ def _score_window(
             dot = (-float(pred_dy[t])) * float(dx[nearest]) + float(pred_dp[t]) * float(dy[nearest])
             if dot > 0.0:
                 tdir_num += 1.0
+
+        # Angle reduction rate when nearest visible enemy is > 1.0 deg off-center
+        err_x_deg = float(dx[nearest]) * HFOV_DEG
+        err_y_deg = float(dy[nearest]) * VFOV_DEG
+        ang_before = math.hypot(err_x_deg, err_y_deg)
+        if ang_before > 1.0:
+            ang_red_den += 1.0
+            # Crosshair moves by (-pred_dy, +pred_dp) in image degrees
+            ang_after = math.hypot(err_x_deg + float(pred_dy[t]), err_y_deg - float(pred_dp[t]))
+            if ang_after < ang_before - 1e-6:
+                ang_red_num += 1.0
 
         # Aim-on-bbox after applying predicted (delta_yaw, delta_pitch) from center (0.5, 0.5)
         aob_den += 1.0
@@ -235,6 +248,8 @@ def _score_window(
         "fire_on_vis_den": fire_on_vis_den,
         "tdir_num": tdir_num,
         "tdir_den": tdir_den,
+        "ang_red_num": ang_red_num,
+        "ang_red_den": ang_red_den,
         "aob_num": aob_num,
         "aob_den": aob_den,
         "had_vis_onset": had_vis_onset,
@@ -253,6 +268,9 @@ def _aggregate_scores(win_stats: list[dict[str, Any]]) -> dict[str, Any]:
     )
     tdir, tdir_se, tdir_n = _bootstrap_ratio_se(
         [w["tdir_num"] for w in win_stats], [w["tdir_den"] for w in win_stats], seed=3
+    )
+    ang_red, ang_red_se, ang_red_n = _bootstrap_ratio_se(
+        [w["ang_red_num"] for w in win_stats], [w["ang_red_den"] for w in win_stats], seed=9
     )
     aob, aob_se, aob_n = _bootstrap_ratio_se(
         [w["aob_num"] for w in win_stats], [w["aob_den"] for w in win_stats], seed=4
@@ -286,6 +304,9 @@ def _aggregate_scores(win_stats: list[dict[str, Any]]) -> dict[str, Any]:
         "target_dir_acc": tdir,
         "target_dir_acc_se": tdir_se,
         "target_dir_n": int(round(tdir_n)),
+        "angle_reduce_rate_gt1deg": ang_red,
+        "angle_reduce_rate_gt1deg_se": ang_red_se,
+        "angle_reduce_gt1deg_n": int(round(ang_red_n)),
         "aim_on_bbox": aob,
         "aim_on_bbox_se": aob_se,
         "aim_on_bbox_n": int(round(aob_n)),
@@ -363,15 +384,25 @@ def evaluate_yardstick(
         pol.eval()
         loaded[name] = (pol, ActionSpace(pol.cfg.action_space))
 
+    decoder_specs: tuple[tuple[str, str, float], ...] = (
+        ("expected_f035", "expected", 0.35),
+        ("argmax_f035", "argmax", 0.35),
+        ("sample_t035_f035", "sample_t035", 0.35),
+        ("expected_f020", "expected", 0.20),
+        ("expected_f050", "expected", 0.50),
+    )
     stats_by_model: dict[str, list[dict[str, Any]]] = {
         "human_gt": [],
         "persistence": [],
         "unigram": [],
-        **{name: [] for name in loaded},
     }
+    for name in loaded:
+        for suffix, _, _ in decoder_specs:
+            stats_by_model[f"{name}__{suffix}"] = []
 
     dev = torch.device(device)
     use_amp = dev.type == "cuda"
+    sample_rng = np.random.default_rng(12345)
 
     for i in range(n_total):
         row = ds.manifest.iloc[i]
@@ -430,26 +461,52 @@ def evaluate_yardstick(
             _score_window(pred_dp=u_dp, pred_dy=u_dy, pred_btn=u_btn, **common)
         )
 
-        # Policies (always prev_action=None, matching live deployment)
+        # Policies (always prev_action=None, matching live deployment; single forward pass scored under all decoders)
         for name, (pol, action_space) in loaded.items():
-            pred_dp = np.zeros(t_len, dtype=np.float32)
-            pred_dy = np.zeros(t_len, dtype=np.float32)
-            pred_btn = np.zeros((t_len, 12), dtype=np.float32)
+            dp_exp = np.zeros(t_len, dtype=np.float32)
+            dy_exp = np.zeros(t_len, dtype=np.float32)
+            dp_arg = np.zeros(t_len, dtype=np.float32)
+            dy_arg = np.zeros(t_len, dtype=np.float32)
+            dp_smp = np.zeros(t_len, dtype=np.float32)
+            dy_smp = np.zeros(t_len, dtype=np.float32)
+            b_probs_all = np.zeros((t_len, 12), dtype=np.float32)
             for t0 in range(0, t_len, chunk_steps):
                 t1 = min(t_len, t0 + chunk_steps)
                 rgb_chunk = rgb[t0:t1].unsqueeze(0).to(device=dev)
                 vf_chunk = torch.from_numpy(vf[t0:t1]).unsqueeze(0).to(device=dev)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else torch.no_grad():
                     out = pol(rgb_chunk, prev_action=None, valid_frames=vf_chunk, return_aux=False)
-                p_probs = torch.softmax(out["pitch_logits"][0].float(), dim=-1).cpu().numpy()
-                y_probs = torch.softmax(out["yaw_logits"][0].float(), dim=-1).cpu().numpy()
+                p_log = out["pitch_logits"][0].float()
+                y_log = out["yaw_logits"][0].float()
+                p_probs = torch.softmax(p_log, dim=-1).cpu().numpy()
+                y_probs = torch.softmax(y_log, dim=-1).cpu().numpy()
+                p_probs_t = torch.softmax(p_log / 0.35, dim=-1).cpu().numpy()
+                y_probs_t = torch.softmax(y_log / 0.35, dim=-1).cpu().numpy()
                 b_probs = torch.sigmoid(out["button_logits"][0].float()).cpu().numpy()
-                pred_dp[t0:t1] = p_probs @ action_space.pitch_centers
-                pred_dy[t0:t1] = y_probs @ action_space.yaw_centers
-                pred_btn[t0:t1] = (b_probs >= float(button_threshold)).astype(np.float32)
-            stats_by_model[name].append(
-                _score_window(pred_dp=pred_dp, pred_dy=pred_dy, pred_btn=pred_btn, **common)
-            )
+
+                dp_exp[t0:t1] = p_probs @ action_space.pitch_centers
+                dy_exp[t0:t1] = y_probs @ action_space.yaw_centers
+                dp_arg[t0:t1] = action_space.pitch_centers[np.argmax(p_probs, axis=-1)]
+                dy_arg[t0:t1] = action_space.yaw_centers[np.argmax(y_probs, axis=-1)]
+                for k in range(t1 - t0):
+                    pp = p_probs_t[k] / max(float(p_probs_t[k].sum()), 1e-12)
+                    yp = y_probs_t[k] / max(float(y_probs_t[k].sum()), 1e-12)
+                    dp_smp[t0 + k] = action_space.pitch_centers[int(sample_rng.choice(len(pp), p=pp))]
+                    dy_smp[t0 + k] = action_space.yaw_centers[int(sample_rng.choice(len(yp), p=yp))]
+                b_probs_all[t0:t1] = b_probs
+
+            aim_map = {
+                "expected": (dp_exp, dy_exp),
+                "argmax": (dp_arg, dy_arg),
+                "sample_t035": (dp_smp, dy_smp),
+            }
+            for suffix, aim_mode, fire_thr in decoder_specs:
+                p_dp_dec, p_dy_dec = aim_map[aim_mode]
+                p_btn_dec = (b_probs_all >= float(button_threshold)).astype(np.float32)
+                p_btn_dec[:, FIRE_IDX] = (b_probs_all[:, FIRE_IDX] >= float(fire_thr)).astype(np.float32)
+                stats_by_model[f"{name}__{suffix}"].append(
+                    _score_window(pred_dp=p_dp_dec, pred_dy=p_dy_dec, pred_btn=p_btn_dec, **common)
+                )
 
     return {
         "shards_dir": str(Path(shards_dir).resolve()),
@@ -502,11 +559,12 @@ def main() -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    print("| Model | target_dir_acc | aim_on_bbox | yaw_MAE | duel_fire_F1 | fire_on_vis | TTFS (s) | wasd_F1 | mod_F1 |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("| Model | ang_red(>1°) | target_dir_acc | aim_on_bbox | yaw_MAE | duel_fire_F1 | fire_on_vis | TTFS (s) | wasd_F1 | mod_F1 |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for name, m in report["results"].items():
         print(
-            f"| `{name}` | {_fmt(m['target_dir_acc'], m['target_dir_acc_se'], pct=True)} | "
+            f"| `{name}` | {_fmt(m['angle_reduce_rate_gt1deg'], m['angle_reduce_rate_gt1deg_se'], pct=True)} | "
+            f"{_fmt(m['target_dir_acc'], m['target_dir_acc_se'], pct=True)} | "
             f"{_fmt(m['aim_on_bbox'], m['aim_on_bbox_se'], pct=True)} | "
             f"{_fmt(m['yaw_mae_deg'], m['yaw_mae_deg_se'])} | "
             f"{_fmt(m['duel_fire_f1'], m['duel_fire_f1_se'], pct=True)} | "
@@ -514,6 +572,12 @@ def main() -> None:
             f"{_fmt(m['time_to_first_shot_sec'], m['time_to_first_shot_se'])} | "
             f"{_fmt(m['wasd_f1'], m['wasd_f1_se'], pct=True)} | "
             f"{_fmt(m['mod_f1'], m['mod_f1_se'], pct=True)} |"
+        )
+    h_rt = report["results"]["human_gt"]["reaction_time_dist_sec"].get("quantiles", {})
+    if h_rt:
+        print(
+            f"\nHuman TTFS quantiles (s): p25={h_rt.get('p25', 0):.3f}, "
+            f"p50={h_rt.get('p50', 0):.3f}, p75={h_rt.get('p75', 0):.3f}"
         )
 
 
