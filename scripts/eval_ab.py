@@ -485,15 +485,17 @@ class TeacherEvalRunner:
 
 
 class SimTeacherEvalRunner:
-    """Sim-bridge teacher runner (`sim_teacher:<path>` or `sim_scripted`) via `live_teacher`."""
+    """Sim-bridge teacher runner (`sim_teacher:<path>`, `sim_scripted`, `sim_scripted:v2`)."""
 
-    def __init__(self, vec_env: Any, ckpt_path: str | None) -> None:
+    def __init__(self, vec_env: Any, ckpt_path: str | None, *, scripted_version: int = 1) -> None:
         from cs2rl.sim.live_teacher import ScriptedSimTeacherPolicy, SimTeacherPolicy
 
         self.vec_env = vec_env
         self.num_envs = len(vec_env.envs)
         if ckpt_path is None:
-            self.policy: Any = ScriptedSimTeacherPolicy(num_envs=self.num_envs, max_players=6)
+            self.policy: Any = ScriptedSimTeacherPolicy(
+                num_envs=self.num_envs, max_players=6, version=int(scripted_version)
+            )
         else:
             self.policy = SimTeacherPolicy(ckpt_path, num_envs=self.num_envs)
 
@@ -746,7 +748,9 @@ def main() -> None:
         if ckpt == "teacher:occluded":
             return TeacherEvalRunner(vec_env, allow_occluded_oracle=True)
         if ckpt == "sim_scripted":
-            return SimTeacherEvalRunner(vec_env, None)
+            return SimTeacherEvalRunner(vec_env, None, scripted_version=1)
+        if ckpt == "sim_scripted:v2":
+            return SimTeacherEvalRunner(vec_env, None, scripted_version=2)
         if ckpt.startswith("sim_teacher:"):
             return SimTeacherEvalRunner(vec_env, ckpt.split(":", 1)[1])
         ppo_cfg = OnlinePPOConfig(
