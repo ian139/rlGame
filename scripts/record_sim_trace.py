@@ -11,6 +11,8 @@ Blocks:
             (full sprays, bursts and taps) at three distances.
 - `duel`:   normal direct-sight duels against live stock bots with a passive ego and with
             a simple aim-and-fire ego, at two bot difficulties.
+- `mover`:  the same duels with an ego that never fires but strafes, runs across the bot's
+            view or rushes it, to measure how well stock bots hit a moving player.
 
 It starts and stops no processes. It sets `bot_stop`/`bot_dont_shoot` on this worker's
 server during the scripted blocks and restores both to 0 on exit.
@@ -227,6 +229,28 @@ def duel_policy(active: bool) -> Any:
     return policy
 
 
+def mover_policy(mode: str) -> Any:
+    """A moving target for live stock bots; the ego never fires, so the bot's accuracy is all that is measured.
+
+    `strafe`: face the bot and alternate left/right every 6 steps. `rush`: face the bot and
+    run at it. `wide`: run left for 2 s, then right, at full speed across the bot's view.
+    """
+
+    def policy(step: int, snap: Any, ego_slot: int, state: dict[str, Any]) -> tuple[Any, float, float]:
+        aim = aim_at_enemy(snap, ego_slot, 46.0)
+        dy = 0.0 if aim is None else max(-12.0, min(12.0, 0.85 * aim[1]))
+        dp = 0.0 if aim is None else max(-6.0, min(6.0, 0.85 * aim[0]))
+        if step < 6:  # settle first, as in the other blocks
+            return [], dy, dp
+        if mode == "strafe":
+            return (["left"] if ((step - 6) // 6) % 2 == 0 else ["right"]), dy, dp
+        if mode == "wide":
+            return (["left"] if ((step - 6) // 32) % 2 == 0 else ["right"]), dy, dp
+        return ["forward"], dy, dp
+
+    return policy
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--worker", type=int, required=True)
@@ -234,6 +258,7 @@ def main() -> None:
     ap.add_argument("--blocks", nargs="+", default=["move", "spray", "duel"])
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--duel-episodes", type=int, default=12)
+    ap.add_argument("--mover-episodes", type=int, default=8, help="episodes per mode and difficulty in the mover block")
     args = ap.parse_args()
 
     out = Path(args.out)
@@ -279,6 +304,14 @@ def main() -> None:
                         sc = SCENARIO_BY_NAME[names[r % 2]]
                         label = f"{'active' if active else 'passive'}_d{difficulty}_{sc.name}_{r}"
                         rec.episode("duel", label, sc, duel_policy(active), difficulty, sc.max_steps)
+        if "mover" in args.blocks:
+            env.server.send_command("bot_stop 0; bot_dont_shoot 0")
+            names = ("dust2_close_a_long_duel_t", "dust2_a_long_duel_ct")
+            for difficulty in (0, 1):
+                for mode in ("strafe", "wide", "rush"):
+                    for r in range(args.mover_episodes):
+                        sc = SCENARIO_BY_NAME[names[r % 2]]
+                        rec.episode("mover", f"{mode}_d{difficulty}_{sc.name}_{r}", sc, mover_policy(mode), difficulty, sc.max_steps)
     finally:
         env.bridge.release_all_inputs()
         env.server.send_command("bot_stop 0; bot_dont_shoot 0")
