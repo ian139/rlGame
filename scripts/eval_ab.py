@@ -311,7 +311,14 @@ def _respawn_bots(vec_env: Any, diff: int) -> None:
 class TeacherEvalRunner:
     """Beta=1 scripted DAgger teacher runner with the same `evaluate_fast_slice` API as PPO."""
 
-    def __init__(self, vec_env: Any, *, allow_occluded_oracle: bool = False) -> None:
+    def __init__(
+        self,
+        vec_env: Any,
+        *,
+        allow_occluded_oracle: bool = False,
+        use_peek_waypoints: bool = False,
+        v2_turn_rules: bool = False,
+    ) -> None:
         from cs2rl.live.dagger import LiveDAggerConfig
         from cs2rl.models.action_space import ActionSpace
 
@@ -320,6 +327,8 @@ class TeacherEvalRunner:
         self.action_space = ActionSpace()
         self.cfg = LiveDAggerConfig(
             teacher_allow_occluded_oracle=bool(allow_occluded_oracle),
+            teacher_use_peek_waypoints=bool(use_peek_waypoints),
+            teacher_v2_turn_rules=bool(v2_turn_rules),
         )
 
     def evaluate_fast_slice(
@@ -648,12 +657,12 @@ def main() -> None:
     ap.add_argument(
         "--ckpt-a",
         required=True,
-        help="Checkpoint A path, 'teacher', 'teacher:occluded', or 'sim_teacher:<path>'",
+        help="Checkpoint A path, 'teacher', 'teacher:occluded', 'teacher:v2', 'teacher:v2:occluded', 'sim_scripted', 'sim_scripted:v2', or 'sim_teacher:<path>'",
     )
     ap.add_argument(
         "--ckpt-b",
         required=True,
-        help="Checkpoint B path, 'teacher', 'teacher:occluded', or 'sim_teacher:<path>'",
+        help="Checkpoint B path, 'teacher', 'teacher:occluded', 'teacher:v2', 'teacher:v2:occluded', 'sim_scripted', 'sim_scripted:v2', or 'sim_teacher:<path>'",
     )
     ap.add_argument("--label-a", default="A")
     ap.add_argument("--label-b", default="B")
@@ -747,6 +756,20 @@ def main() -> None:
             return TeacherEvalRunner(vec_env, allow_occluded_oracle=False)
         if ckpt == "teacher:occluded":
             return TeacherEvalRunner(vec_env, allow_occluded_oracle=True)
+        if ckpt == "teacher:v2":
+            return TeacherEvalRunner(
+                vec_env,
+                allow_occluded_oracle=False,
+                use_peek_waypoints=True,
+                v2_turn_rules=True,
+            )
+        if ckpt == "teacher:v2:occluded":
+            return TeacherEvalRunner(
+                vec_env,
+                allow_occluded_oracle=True,
+                use_peek_waypoints=True,
+                v2_turn_rules=True,
+            )
         if ckpt == "sim_scripted":
             return SimTeacherEvalRunner(vec_env, None, scripted_version=1)
         if ckpt == "sim_scripted:v2":
