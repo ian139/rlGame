@@ -13,8 +13,8 @@ data:
   crop_mode: "event_jitter"
   width: 448
   height: 252
-  ring_shards: 16
-  cache_shards: 16
+  ring_shards: 8
+  cache_shards: 4
   mask_dead_frames: true
   filter_occluded_boxes: true
   splits:
@@ -66,7 +66,7 @@ aux:
 
 sampler:
   mode: "event_balanced"
-  ring_shards: 16
+  ring_shards: 8
   shuffle: true
   seed: 42
   weights:
@@ -84,7 +84,7 @@ train:
   max_steps: 10000
   batch_size: 16
   grad_accum_steps: 2
-  num_workers: 4
+  num_workers: 2
   lr: 5.0e-5
   backbone_lr_scale: 0.2
   weight_decay: 0.01

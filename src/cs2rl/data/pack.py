@@ -1107,12 +1107,16 @@ class PackedShardDataset(Dataset):
                 vf_k = full_vf[:, t0 + k_off : end_idx]
                 sum_dp[:, :avail] += np.where(vf_k, full_dp[:, t0 + k_off : end_idx], 0.0)
                 sum_dy[:, :avail] += np.where(vf_k, full_dy[:, t0 + k_off : end_idx], 0.0)
-            p_bins = self._action_space.encode_pitch(sum_dp)
-            y_bins = self._action_space.encode_yaw(sum_dy)
+            enc = self._action_space.encode_batch(
+                sum_dp,
+                sum_dy,
+                np.zeros((*sum_dp.shape, 12), dtype=np.float32),
+                np.zeros(sum_dp.shape, dtype=np.int64),
+            )
             actions["delta_pitch"] = torch.from_numpy(sum_dp)
             actions["delta_yaw"] = torch.from_numpy(sum_dy)
-            actions["pitch_bin"] = torch.from_numpy(p_bins.astype(np.int64))
-            actions["yaw_bin"] = torch.from_numpy(y_bins.astype(np.int64))
+            actions["pitch_bin"] = torch.from_numpy(enc["pitch_bin"].astype(np.int64))
+            actions["yaw_bin"] = torch.from_numpy(enc["yaw_bin"].astype(np.int64))
         if actions:
             out["actions"] = actions
 

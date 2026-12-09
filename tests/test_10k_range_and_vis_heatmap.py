@@ -206,6 +206,13 @@ def test_range_fetch_pack_and_lru_cache(tmp_path: Path, monkeypatch: pytest.Monk
     assert c0["actions"]["pitch_bin"].shape == (1, 8)
     assert c0["visibility"]["boxes"].shape == (1, 8, 10, 4)
 
+    ds_h4 = PackedShardDataset(out_dir, crop_steps=8, crop_mode="center", aim_horizon_steps=4)
+    h4_0 = ds_h4[0]
+    assert h4_0["actions"]["delta_yaw"].shape == (1, 8)
+    assert h4_0["actions"]["yaw_bin"].shape == (1, 8)
+    # 1.5 deg per 32Hz frame = 3.0 deg per 16Hz step -> 4-step sum = 12.0 deg
+    assert float(h4_0["actions"]["delta_yaw"][0, 0].item()) == pytest.approx(12.0, abs=1e-3)
+
 
 def test_visibility_box_aux_heatmap_loss() -> None:
     cfg = VisualActionPolicyConfig(
