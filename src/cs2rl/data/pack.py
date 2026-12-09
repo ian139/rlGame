@@ -964,7 +964,7 @@ class PackedShardDataset(Dataset):
         self.manifest = pd.read_parquet(self.shard_root / "manifest.parquet").reset_index(drop=True)
         self.cache_shards = max(1, int(cache_shards))
         self.crop_steps = int(crop_steps) if crop_steps is not None else None
-        if crop_mode not in ("random", "center"):
+        if crop_mode not in ("random", "center", "event_jitter"):
             raise ValueError(f"Unsupported crop_mode: {crop_mode!r}")
         self.crop_mode = crop_mode
         self._cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -1014,6 +1014,16 @@ class PackedShardDataset(Dataset):
             max_off = t - self.crop_steps
             if self.crop_mode == "center":
                 t0 = max_off // 2
+            elif self.crop_mode == "event_jitter":
+                cat = scenario_to_category(row.get("scenario"))
+                if cat in ("combat_los", "objective"):
+                    # Mined events sit near the window midpoint (t // 2); jitter so the event stays inside the crop.
+                    center = t // 2
+                    lo = max(0, center - self.crop_steps + 1)
+                    hi = min(max_off, center)
+                    t0 = int(torch.randint(lo, hi + 1, (1,)).item())
+                else:
+                    t0 = int(torch.randint(0, max_off + 1, (1,)).item())
             else:
                 t0 = int(torch.randint(0, max_off + 1, (1,)).item())
             tsl = slice(t0, t0 + self.crop_steps)

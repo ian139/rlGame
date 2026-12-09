@@ -259,7 +259,46 @@ def test_visibility_box_aux_heatmap_loss() -> None:
     assert torch.isfinite(losses["aux_heatmap_loss"])
     assert float(losses["aux_heatmap_loss"].item()) > 0.0
 
-    # When annotated=False, heatmap loss should be 0.
+    # When annotated=False, heatmap loss should be 0 in auto mode, and raise in strict visibility_boxes mode.
     batch["visibility"]["annotated"] = torch.zeros((B, T), dtype=torch.bool)
     losses_unann = compute_policy_losses(outputs, batch, action_space, aux_weights={"enabled": True})
     assert float(losses_unann["aux_heatmap_loss"].item()) == 0.0
+    with pytest.raises(ValueError, match="zero annotated valid frames"):
+        compute_policy_losses(
+            outputs,
+            batch,
+            action_space,
+            aux_weights={"enabled": True, "heatmap_source": "visibility_boxes"},
+        )
+
+    # Missing visibility raises in strict visibility_boxes mode even if enemy_mask is present.
+    batch_no_vis = {k: v for k, v in batch.items() if k != "visibility"}
+    batch_no_vis["enemy_mask"] = torch.ones((B, T, 252, 448), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="visibility_boxes"):
+        compute_policy_losses(
+            outputs,
+            batch_no_vis,
+            action_space,
+            aux_weights={"enabled": True, "heatmap_source": "visibility_boxes"},
+        )
+
+
+def test_policy_augment_and_event_jitter() -> None:
+    from cs2rl.train.train_policy import _apply_policy_augment
+
+    B, T = 2, 8
+    rgb = torch.randint(0, 255, (B, T, 3, 252, 448), dtype=torch.uint8)
+    boxes = torch.zeros((B, T, 10, 4), dtype=torch.float32)
+    boxes[:, :, 0] = torch.tensor([0.4, 0.4, 0.6, 0.6])
+    batch = {
+        "rgb": rgb,
+        "visibility": {"boxes": boxes},
+    }
+    aug = _apply_policy_augment(batch)
+    assert aug["rgb"].shape == (B, T, 3, 252, 448)
+    assert aug["rgb"].dtype == torch.float32
+    assert float(aug["rgb"].min()) >= 0.0 and float(aug["rgb"].max()) <= 1.0
+    ab = aug["visibility"]["boxes"]
+    assert float(ab.min()) >= 0.0 and float(ab.max()) <= 1.0
+    assert (ab[:, :, 0, 2] > ab[:, :, 0, 0]).all()
+

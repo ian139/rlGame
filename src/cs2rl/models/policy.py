@@ -1148,15 +1148,27 @@ def compute_policy_losses(
         if w_heatmap > 0.0 and "aux_enemy_heatmap_logits" in outputs:
             hm_logits = outputs["aux_enemy_heatmap_logits"]
             gh, gw = hm_logits.shape[-2:]
+            hm_source = str(aux_cfg.get("heatmap_source", "auto")).strip().lower()
+            if hm_source not in ("auto", "visibility_boxes", "enemy_mask"):
+                raise ValueError(
+                    f"Unsupported aux heatmap_source={hm_source!r}; expected 'auto', 'visibility_boxes', or 'enemy_mask'."
+                )
             hm_target: torch.Tensor | None = None
             hm_valid_mask: torch.Tensor = valid_mask
-            if "enemy_mask" in batch and batch["enemy_mask"] is not None:
+            use_enemy_mask = (
+                hm_source in ("auto", "enemy_mask")
+                and "enemy_mask" in batch
+                and batch["enemy_mask"] is not None
+            )
+            if use_enemy_mask:
                 enemy_mask = batch["enemy_mask"].to(device=device, dtype=torch.float32)
                 h_img, w_img = enemy_mask.shape[-2:]
                 pooled = F.adaptive_max_pool2d(
                     enemy_mask.reshape(-1, 1, h_img, w_img), (gh, gw)
                 ).reshape(*leading_shape, gh, gw)
                 hm_target = (pooled > 0.5).to(dtype=torch.float32)
+            elif hm_source == "enemy_mask":
+                raise ValueError("aux heatmap_source='enemy_mask' requires batch['enemy_mask'].")
             elif (
                 isinstance(vis, dict)
                 and "boxes" in vis
@@ -1164,6 +1176,16 @@ def compute_policy_losses(
                 and "box_valid" in vis
                 and vis["box_valid"] is not None
             ):
+                if hm_source == "visibility_boxes" and (
+                    "annotated" not in vis or vis["annotated"] is None
+                ):
+                    raise ValueError(
+                        "aux heatmap_source='visibility_boxes' requires batch['visibility']['annotated']."
+                    )
+                if hm_source == "visibility_boxes" and bool(valid_mask.any()) and not bool(vis_mask.any()):
+                    raise ValueError(
+                        "aux heatmap_source='visibility_boxes' received a batch with zero annotated valid frames."
+                    )
                 boxes = vis["boxes"].to(device=device, dtype=torch.float32)
                 active = vis["box_valid"].to(device=device, dtype=torch.bool)
                 if "enemy_visible" in vis and vis["enemy_visible"] is not None:
@@ -1186,6 +1208,10 @@ def compute_policy_losses(
                 hit = active_flat.unsqueeze(-1).unsqueeze(-1) & oy.unsqueeze(-1) & ox.unsqueeze(-2)
                 hm_target = hit.any(dim=1).to(dtype=torch.float32).reshape(*leading_shape, gh, gw)
                 hm_valid_mask = vis_mask
+            elif hm_source == "visibility_boxes":
+                raise ValueError(
+                    "aux heatmap_source='visibility_boxes' requires batch['visibility'] with 'boxes' and 'box_valid'."
+                )
 
             if hm_target is not None:
                 pos_w_t = torch.tensor([hm_pos_w], device=device, dtype=torch.float32)

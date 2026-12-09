@@ -1,0 +1,521 @@
+"""Common held-out yardstick evaluator for Stage 2 visual policies (prev-action disabled).
+
+Map-agnostic: scores any checkpoint (plus persistence and unigram baselines) on a fixed
+packed shard directory, reporting aim, fire/duel skill, movement, and human-likeness
+turn-speed / reaction-time reference distributions with per-window SE.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from cs2rl.data.pack import PackedShardDataset, scenario_to_category
+from cs2rl.data.schema import BUTTON_INDEX
+from cs2rl.models.action_space import ActionSpace
+from cs2rl.train.train_policy import load_policy_checkpoint
+
+WASD_INDICES = (
+    BUTTON_INDEX["forward"],
+    BUTTON_INDEX["back"],
+    BUTTON_INDEX["left"],
+    BUTTON_INDEX["right"],
+)
+MOD_INDICES = (
+    BUTTON_INDEX["jump"],
+    BUTTON_INDEX["duck"],
+    BUTTON_INDEX["walk"],
+)
+FIRE_IDX = BUTTON_INDEX["fire"]
+
+# Standard CS2 16:9 Hor+ FOV (verified on 10k cameras.parquet: fx=0.75, fy=1.3333).
+HFOV_DEG = 106.2602047
+VFOV_DEG = 73.7397953
+
+
+def _mean_se(values: list[float]) -> tuple[float | None, float | None, int]:
+    arr = np.asarray([v for v in values if v is not None and math.isfinite(v)], dtype=np.float64)
+    n = int(len(arr))
+    if n == 0:
+        return None, None, 0
+    mean = float(arr.mean())
+    se = float(arr.std(ddof=1) / math.sqrt(n)) if n > 1 else 0.0
+    return mean, se, n
+
+
+def _f1_from_counts(tp: float, fp: float, fn: float) -> tuple[float, float, float]:
+    prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+    return prec, rec, f1
+
+
+def _bootstrap_ratio_se(
+    num_per_win: list[float],
+    den_per_win: list[float],
+    *,
+    n_boot: int = 400,
+    seed: int = 0,
+) -> tuple[float | None, float | None, float]:
+    nums = np.asarray(num_per_win, dtype=np.float64)
+    dens = np.asarray(den_per_win, dtype=np.float64)
+    total_den = float(dens.sum())
+    if len(nums) == 0 or total_den <= 0.0:
+        return None, None, 0.0
+    point = float(nums.sum() / total_den)
+    if len(nums) < 2:
+        return point, 0.0, total_den
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(nums), size=(n_boot, len(nums)))
+    b_den = dens[idx].sum(axis=1)
+    valid = b_den > 0.0
+    if not valid.any():
+        return point, 0.0, total_den
+    b_est = nums[idx].sum(axis=1)[valid] / b_den[valid]
+    return point, float(b_est.std(ddof=1)), total_den
+
+
+def _bootstrap_f1_se(
+    tp_per_win: list[float],
+    fp_per_win: list[float],
+    fn_per_win: list[float],
+    *,
+    n_boot: int = 400,
+    seed: int = 0,
+) -> dict[str, Any]:
+    tps = np.asarray(tp_per_win, dtype=np.float64)
+    fps = np.asarray(fp_per_win, dtype=np.float64)
+    fns = np.asarray(fn_per_win, dtype=np.float64)
+    prec, rec, f1 = _f1_from_counts(float(tps.sum()), float(fps.sum()), float(fns.sum()))
+    if len(tps) < 2:
+        return {"precision": prec, "recall": rec, "f1": f1, "f1_se": 0.0, "support": float((tps + fns).sum())}
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(tps), size=(n_boot, len(tps)))
+    btp = tps[idx].sum(axis=1)
+    bfp = fps[idx].sum(axis=1)
+    bfn = fns[idx].sum(axis=1)
+    denom = 2.0 * btp + bfp + bfn
+    bf1 = np.where(denom > 0.0, 2.0 * btp / np.maximum(denom, 1e-12), 0.0)
+    return {
+        "precision": prec,
+        "recall": rec,
+        "f1": f1,
+        "f1_se": float(bf1.std(ddof=1)),
+        "support": float((tps + fns).sum()),
+    }
+
+
+def _score_window(
+    *,
+    pred_dp: np.ndarray,
+    pred_dy: np.ndarray,
+    pred_btn: np.ndarray,
+    gt_dp: np.ndarray,
+    gt_dy: np.ndarray,
+    gt_btn: np.ndarray,
+    valid: np.ndarray,
+    vis_boxes: np.ndarray,
+    vis_box_valid: np.ndarray,
+    vis_enemy_visible: np.ndarray,
+    vis_annotated: np.ndarray,
+    is_duel_scenario: bool,
+    fps: float = 16.0,
+) -> dict[str, Any]:
+    """Compute per-window sufficient statistics for all yardstick metrics."""
+    t_len = len(valid)
+    v = valid.astype(bool)
+    v_cnt = float(v.sum())
+
+    # Mouse MAE
+    pitch_ae_sum = float(np.abs(pred_dp[v] - gt_dp[v]).sum()) if v_cnt > 0 else 0.0
+    yaw_ae_sum = float(np.abs(pred_dy[v] - gt_dy[v]).sum()) if v_cnt > 0 else 0.0
+
+    # WASD and modifier button counts
+    wasd_p = pred_btn[v][:, WASD_INDICES] >= 0.5
+    wasd_g = gt_btn[v][:, WASD_INDICES] >= 0.5
+    wasd_tp = float((wasd_p & wasd_g).sum())
+    wasd_fp = float((wasd_p & ~wasd_g).sum())
+    wasd_fn = float((~wasd_p & wasd_g).sum())
+
+    mod_p = pred_btn[v][:, MOD_INDICES] >= 0.5
+    mod_g = gt_btn[v][:, MOD_INDICES] >= 0.5
+    mod_tp = float((mod_p & mod_g).sum())
+    mod_fp = float((mod_p & ~mod_g).sum())
+    mod_fn = float((~mod_p & mod_g).sum())
+
+    # Visibility-gated aim & duel fire metrics
+    active_enemy = vis_box_valid & vis_enemy_visible & (vis_boxes[..., 2] > vis_boxes[..., 0]) & (vis_boxes[..., 3] > vis_boxes[..., 1])
+    any_enemy_vis = active_enemy.any(axis=-1) & vis_annotated & v
+
+    # Crosshair on visible enemy box at (0.5, 0.5)
+    on_ch = (
+        active_enemy
+        & (vis_boxes[..., 0] <= 0.5)
+        & (0.5 <= vis_boxes[..., 2])
+        & (vis_boxes[..., 1] <= 0.5)
+        & (0.5 <= vis_boxes[..., 3])
+    ).any(axis=-1) & vis_annotated & v
+
+    # Duel fire F1 (on duel scenario OR enemy visible frames)
+    duel_mask = v & (any_enemy_vis | is_duel_scenario)
+    fire_p = pred_btn[:, FIRE_IDX] >= 0.5
+    fire_g = gt_btn[:, FIRE_IDX] >= 0.5
+    df_tp = float((fire_p[duel_mask] & fire_g[duel_mask]).sum())
+    df_fp = float((fire_p[duel_mask] & ~fire_g[duel_mask]).sum())
+    df_fn = float((~fire_p[duel_mask] & fire_g[duel_mask]).sum())
+
+    # Fire-on-visible-enemy precision: among frames where model predicts fire (and annotated), how often crosshair is on visible enemy
+    fire_ann = fire_p & vis_annotated & v
+    fire_on_vis_num = float((fire_ann & on_ch).sum())
+    fire_on_vis_den = float(fire_ann.sum())
+
+    # Aim: target_dir_acc and aim_on_bbox on enemy-visible frames
+    tdir_num = 0.0
+    tdir_den = 0.0
+    aob_num = 0.0
+    aob_den = 0.0
+    for t in np.nonzero(any_enemy_vis)[0]:
+        slots = np.nonzero(active_enemy[t])[0]
+        if len(slots) == 0:
+            continue
+        b = vis_boxes[t, slots]  # (K, 4)
+        cx = 0.5 * (b[:, 0] + b[:, 2])
+        cy = 0.5 * (b[:, 1] + b[:, 3])
+        dx = cx - 0.5
+        dy = cy - 0.5
+        dist = np.hypot(dx, dy)
+        nearest = int(np.argmin(dist))
+        # Target direction accuracy when enemy is at least 0.02 off-center
+        if dist[nearest] >= 0.02:
+            tdir_den += 1.0
+            # Source engine: +yaw turns left (-x), +pitch looks down (+y)
+            dot = (-float(pred_dy[t])) * float(dx[nearest]) + float(pred_dp[t]) * float(dy[nearest])
+            if dot > 0.0:
+                tdir_num += 1.0
+
+        # Aim-on-bbox after applying predicted (delta_yaw, delta_pitch) from center (0.5, 0.5)
+        aob_den += 1.0
+        new_x = 0.5 - float(pred_dy[t]) / HFOV_DEG
+        new_y = 0.5 + float(pred_dp[t]) / VFOV_DEG
+        inside = (b[:, 0] <= new_x) & (new_x <= b[:, 2]) & (b[:, 1] <= new_y) & (new_y <= b[:, 3])
+        if inside.any():
+            aob_num += 1.0
+
+    # Time to first shot (from first enemy-visible frame in the window to first predicted fire at or after it)
+    ttfs_sec: float | None = None
+    had_vis_onset = False
+    vis_idxs = np.nonzero(any_enemy_vis)[0]
+    if len(vis_idxs) > 0:
+        t_vis = int(vis_idxs[0])
+        had_vis_onset = True
+        fire_after = np.nonzero(fire_p[t_vis:] & v[t_vis:])[0]
+        if len(fire_after) > 0:
+            ttfs_sec = float(fire_after[0]) / float(fps)
+
+    return {
+        "valid_frames": v_cnt,
+        "pitch_ae_sum": pitch_ae_sum,
+        "yaw_ae_sum": yaw_ae_sum,
+        "wasd_tp": wasd_tp,
+        "wasd_fp": wasd_fp,
+        "wasd_fn": wasd_fn,
+        "mod_tp": mod_tp,
+        "mod_fp": mod_fp,
+        "mod_fn": mod_fn,
+        "duel_fire_tp": df_tp,
+        "duel_fire_fp": df_fp,
+        "duel_fire_fn": df_fn,
+        "fire_on_vis_num": fire_on_vis_num,
+        "fire_on_vis_den": fire_on_vis_den,
+        "tdir_num": tdir_num,
+        "tdir_den": tdir_den,
+        "aob_num": aob_num,
+        "aob_den": aob_den,
+        "had_vis_onset": had_vis_onset,
+        "ttfs_sec": ttfs_sec,
+        "abs_dy": np.abs(pred_dy[v]).tolist() if v_cnt > 0 else [],
+        "abs_dp": np.abs(pred_dp[v]).tolist() if v_cnt > 0 else [],
+    }
+
+
+def _aggregate_scores(win_stats: list[dict[str, Any]]) -> dict[str, Any]:
+    pitch_mae, pitch_mae_se, n_frames = _bootstrap_ratio_se(
+        [w["pitch_ae_sum"] for w in win_stats], [w["valid_frames"] for w in win_stats], seed=1
+    )
+    yaw_mae, yaw_mae_se, _ = _bootstrap_ratio_se(
+        [w["yaw_ae_sum"] for w in win_stats], [w["valid_frames"] for w in win_stats], seed=2
+    )
+    tdir, tdir_se, tdir_n = _bootstrap_ratio_se(
+        [w["tdir_num"] for w in win_stats], [w["tdir_den"] for w in win_stats], seed=3
+    )
+    aob, aob_se, aob_n = _bootstrap_ratio_se(
+        [w["aob_num"] for w in win_stats], [w["aob_den"] for w in win_stats], seed=4
+    )
+    fov_rate, fov_se, fov_n = _bootstrap_ratio_se(
+        [w["fire_on_vis_num"] for w in win_stats], [w["fire_on_vis_den"] for w in win_stats], seed=5
+    )
+    wasd = _bootstrap_f1_se(
+        [w["wasd_tp"] for w in win_stats], [w["wasd_fp"] for w in win_stats], [w["wasd_fn"] for w in win_stats], seed=6
+    )
+    mod = _bootstrap_f1_se(
+        [w["mod_tp"] for w in win_stats], [w["mod_fp"] for w in win_stats], [w["mod_fn"] for w in win_stats], seed=7
+    )
+    duel_fire = _bootstrap_f1_se(
+        [w["duel_fire_tp"] for w in win_stats],
+        [w["duel_fire_fp"] for w in win_stats],
+        [w["duel_fire_fn"] for w in win_stats],
+        seed=8,
+    )
+    ttfs_vals = [w["ttfs_sec"] for w in win_stats if w["ttfs_sec"] is not None]
+    ttfs_mean, ttfs_se, ttfs_n = _mean_se(ttfs_vals)
+    onset_n = sum(1 for w in win_stats if w["had_vis_onset"])
+
+    all_dy = np.concatenate([np.asarray(w["abs_dy"], dtype=np.float64) for w in win_stats if w["abs_dy"]]) if any(w["abs_dy"] for w in win_stats) else np.zeros(0)
+    all_dp = np.concatenate([np.asarray(w["abs_dp"], dtype=np.float64) for w in win_stats if w["abs_dp"]]) if any(w["abs_dp"] for w in win_stats) else np.zeros(0)
+    quantiles = [10, 25, 50, 75, 90, 95, 99]
+
+    return {
+        "num_windows": len(win_stats),
+        "valid_frames": int(round(n_frames)),
+        "target_dir_acc": tdir,
+        "target_dir_acc_se": tdir_se,
+        "target_dir_n": int(round(tdir_n)),
+        "aim_on_bbox": aob,
+        "aim_on_bbox_se": aob_se,
+        "aim_on_bbox_n": int(round(aob_n)),
+        "pitch_mae_deg": pitch_mae,
+        "pitch_mae_deg_se": pitch_mae_se,
+        "yaw_mae_deg": yaw_mae,
+        "yaw_mae_deg_se": yaw_mae_se,
+        "duel_fire_precision": duel_fire["precision"],
+        "duel_fire_recall": duel_fire["recall"],
+        "duel_fire_f1": duel_fire["f1"],
+        "duel_fire_f1_se": duel_fire["f1_se"],
+        "fire_on_visible_enemy_rate": fov_rate,
+        "fire_on_visible_enemy_se": fov_se,
+        "fire_on_visible_enemy_n": int(round(fov_n)),
+        "time_to_first_shot_sec": ttfs_mean,
+        "time_to_first_shot_se": ttfs_se,
+        "time_to_first_shot_n": ttfs_n,
+        "duel_shot_rate": (ttfs_n / onset_n) if onset_n > 0 else None,
+        "duel_onset_n": onset_n,
+        "wasd_f1": wasd["f1"],
+        "wasd_f1_se": wasd["f1_se"],
+        "mod_f1": mod["f1"],
+        "mod_f1_se": mod["f1_se"],
+        "turn_speed_dist": {
+            "abs_yaw_deg_per_step": {
+                "mean": float(all_dy.mean()) if len(all_dy) else None,
+                "std": float(all_dy.std()) if len(all_dy) else None,
+                "quantiles": {f"p{q}": float(np.percentile(all_dy, q)) for q in quantiles} if len(all_dy) else {},
+            },
+            "abs_pitch_deg_per_step": {
+                "mean": float(all_dp.mean()) if len(all_dp) else None,
+                "std": float(all_dp.std()) if len(all_dp) else None,
+                "quantiles": {f"p{q}": float(np.percentile(all_dp, q)) for q in quantiles} if len(all_dp) else {},
+            },
+        },
+        "reaction_time_dist_sec": {
+            "mean": ttfs_mean,
+            "se": ttfs_se,
+            "n": ttfs_n,
+            "quantiles": {f"p{q}": float(np.percentile(ttfs_vals, q)) for q in [10, 25, 50, 75, 90]} if ttfs_vals else {},
+        },
+    }
+
+
+@torch.no_grad()
+def evaluate_yardstick(
+    shards_dir: str | Path,
+    *,
+    checkpoints: dict[str, str | Path] | None = None,
+    device: str = "cuda" if torch.cuda.is_available() else "cpu",
+    chunk_steps: int = 16,
+    max_windows: int | None = None,
+    button_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Evaluate checkpoints plus persistence, unigram, and human reference on a fixed shard set."""
+    ds = PackedShardDataset(shards_dir, cache_shards=2)
+    n_total = len(ds) if max_windows is None else min(len(ds), int(max_windows))
+    if n_total == 0:
+        raise ValueError(f"Yardstick dataset at {shards_dir} is empty.")
+
+    # Pre-load GT + metadata for baselines and unigram marginal prevalence.
+    btn_sum = np.zeros(12, dtype=np.float64)
+    btn_den = 0.0
+    for i in range(n_total):
+        s = ds[i]
+        vf = s["valid_frames"][0].numpy().astype(bool)
+        gb = s["actions"]["buttons"][0].numpy()
+        btn_sum += gb[vf].sum(axis=0)
+        btn_den += float(vf.sum())
+    unigram_btn = (btn_sum / max(btn_den, 1.0) >= 0.5).astype(np.float32)
+
+    loaded: dict[str, tuple[Any, ActionSpace]] = {}
+    for name, path in (checkpoints or {}).items():
+        pol, _ = load_policy_checkpoint(path, device=device)
+        pol.eval()
+        loaded[name] = (pol, ActionSpace(pol.cfg.action_space))
+
+    stats_by_model: dict[str, list[dict[str, Any]]] = {
+        "human_gt": [],
+        "persistence": [],
+        "unigram": [],
+        **{name: [] for name in loaded},
+    }
+
+    dev = torch.device(device)
+    use_amp = dev.type == "cuda"
+
+    for i in range(n_total):
+        row = ds.manifest.iloc[i]
+        is_duel = scenario_to_category(row.get("scenario")) == "combat_los"
+        s = ds[i]
+        rgb = s["rgb"][0]  # (T, 3, H, W)
+        t_len = int(rgb.shape[0])
+        vf = s["valid_frames"][0].numpy().astype(bool)
+        gt_dp = s["actions"]["delta_pitch"][0].numpy().astype(np.float32)
+        gt_dy = s["actions"]["delta_yaw"][0].numpy().astype(np.float32)
+        gt_btn = s["actions"]["buttons"][0].numpy().astype(np.float32)
+
+        vis = s.get("visibility") or {}
+        if "boxes" not in vis or "box_valid" not in vis or "annotated" not in vis:
+            raise ValueError(f"Yardstick window {i} missing required visibility fields.")
+        vis_boxes = vis["boxes"][0].numpy().astype(np.float32)
+        vis_box_valid = vis["box_valid"][0].numpy().astype(bool)
+        vis_enemy_visible = (
+            vis["enemy_visible"][0].numpy().astype(bool)
+            if "enemy_visible" in vis
+            else (vis["is_enemy"][0].numpy().astype(bool) & vis_box_valid)
+        )
+        vis_annotated = vis["annotated"][0].numpy().astype(bool)
+
+        common = dict(
+            gt_dp=gt_dp,
+            gt_dy=gt_dy,
+            gt_btn=gt_btn,
+            valid=vf,
+            vis_boxes=vis_boxes,
+            vis_box_valid=vis_box_valid,
+            vis_enemy_visible=vis_enemy_visible,
+            vis_annotated=vis_annotated,
+            is_duel_scenario=is_duel,
+            fps=float(row.get("fps", 16)),
+        )
+
+        # Human GT (reference turn-speed & reaction-time distributions)
+        stats_by_model["human_gt"].append(
+            _score_window(pred_dp=gt_dp, pred_dy=gt_dy, pred_btn=gt_btn, **common)
+        )
+
+        # Persistence baseline: a[t] = a[t-1] (0 at t=0)
+        p_dp = np.concatenate([[0.0], gt_dp[:-1]]).astype(np.float32)
+        p_dy = np.concatenate([[0.0], gt_dy[:-1]]).astype(np.float32)
+        p_btn = np.concatenate([np.zeros((1, 12), dtype=np.float32), gt_btn[:-1]], axis=0)
+        stats_by_model["persistence"].append(
+            _score_window(pred_dp=p_dp, pred_dy=p_dy, pred_btn=p_btn, **common)
+        )
+
+        # Unigram baseline
+        u_dp = np.zeros(t_len, dtype=np.float32)
+        u_dy = np.zeros(t_len, dtype=np.float32)
+        u_btn = np.broadcast_to(unigram_btn[None, :], (t_len, 12)).copy()
+        stats_by_model["unigram"].append(
+            _score_window(pred_dp=u_dp, pred_dy=u_dy, pred_btn=u_btn, **common)
+        )
+
+        # Policies (always prev_action=None, matching live deployment)
+        for name, (pol, action_space) in loaded.items():
+            pred_dp = np.zeros(t_len, dtype=np.float32)
+            pred_dy = np.zeros(t_len, dtype=np.float32)
+            pred_btn = np.zeros((t_len, 12), dtype=np.float32)
+            for t0 in range(0, t_len, chunk_steps):
+                t1 = min(t_len, t0 + chunk_steps)
+                rgb_chunk = rgb[t0:t1].unsqueeze(0).to(device=dev)
+                vf_chunk = torch.from_numpy(vf[t0:t1]).unsqueeze(0).to(device=dev)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else torch.no_grad():
+                    out = pol(rgb_chunk, prev_action=None, valid_frames=vf_chunk, return_aux=False)
+                p_probs = torch.softmax(out["pitch_logits"][0].float(), dim=-1).cpu().numpy()
+                y_probs = torch.softmax(out["yaw_logits"][0].float(), dim=-1).cpu().numpy()
+                b_probs = torch.sigmoid(out["button_logits"][0].float()).cpu().numpy()
+                pred_dp[t0:t1] = p_probs @ action_space.pitch_centers
+                pred_dy[t0:t1] = y_probs @ action_space.yaw_centers
+                pred_btn[t0:t1] = (b_probs >= float(button_threshold)).astype(np.float32)
+            stats_by_model[name].append(
+                _score_window(pred_dp=pred_dp, pred_dy=pred_dy, pred_btn=pred_btn, **common)
+            )
+
+    return {
+        "shards_dir": str(Path(shards_dir).resolve()),
+        "num_windows": n_total,
+        "chunk_steps": int(chunk_steps),
+        "results": {k: _aggregate_scores(v) for k, v in stats_by_model.items()},
+    }
+
+
+def _fmt(val: float | None, se: float | None = None, *, pct: bool = False) -> str:
+    if val is None:
+        return "n/a"
+    scale = 100.0 if pct else 1.0
+    suffix = "%" if pct else ""
+    if se is not None:
+        return f"{val * scale:.2f} +/- {se * scale:.2f}{suffix}"
+    return f"{val * scale:.2f}{suffix}"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Evaluate Stage 2 policies on a fixed held-out yardstick.")
+    parser.add_argument("--shards-dir", required=True, help="Packed held-out shard directory")
+    parser.add_argument(
+        "--checkpoint",
+        action="append",
+        default=[],
+        help="Model spec as NAME=PATH (repeatable)",
+    )
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--chunk-steps", type=int, default=16)
+    parser.add_argument("--max-windows", type=int, default=None)
+    parser.add_argument("--out-json", required=True, help="Output JSON report path")
+    args = parser.parse_args()
+
+    ckpts: dict[str, str] = {}
+    for spec in args.checkpoint:
+        if "=" not in spec:
+            raise ValueError(f"--checkpoint must be NAME=PATH, got {spec!r}")
+        name, path = spec.split("=", 1)
+        ckpts[name.strip()] = path.strip()
+
+    report = evaluate_yardstick(
+        args.shards_dir,
+        checkpoints=ckpts,
+        device=args.device,
+        chunk_steps=args.chunk_steps,
+        max_windows=args.max_windows,
+    )
+    out_path = Path(args.out_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    print("| Model | target_dir_acc | aim_on_bbox | yaw_MAE | duel_fire_F1 | fire_on_vis | TTFS (s) | wasd_F1 | mod_F1 |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for name, m in report["results"].items():
+        print(
+            f"| `{name}` | {_fmt(m['target_dir_acc'], m['target_dir_acc_se'], pct=True)} | "
+            f"{_fmt(m['aim_on_bbox'], m['aim_on_bbox_se'], pct=True)} | "
+            f"{_fmt(m['yaw_mae_deg'], m['yaw_mae_deg_se'])} | "
+            f"{_fmt(m['duel_fire_f1'], m['duel_fire_f1_se'], pct=True)} | "
+            f"{_fmt(m['fire_on_visible_enemy_rate'], m['fire_on_visible_enemy_se'], pct=True)} | "
+            f"{_fmt(m['time_to_first_shot_sec'], m['time_to_first_shot_se'])} | "
+            f"{_fmt(m['wasd_f1'], m['wasd_f1_se'], pct=True)} | "
+            f"{_fmt(m['mod_f1'], m['mod_f1_se'], pct=True)} |"
+        )
+
+
+if __name__ == "__main__":
+    main()

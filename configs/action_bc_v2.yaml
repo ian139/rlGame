@@ -1,0 +1,116 @@
+# Stage 2 Visual-Only Action Policy Configuration (Deployment-Matched BC + Aux, Map-Agnostic)
+data:
+  repo_id: ArnieRamesh/CounterStrike-Dataset
+  release: "10k"
+  smoke_release: "recon"
+  cache_dir: .cache/cs2
+  shards_dir: runs/stage2/shards
+  source_fps: 32
+  sample_hz: 16
+  window_frames: 256
+  stride_frames: 256
+  crop_steps: 16
+  crop_mode: "event_jitter"
+  width: 448
+  height: 252
+  ring_shards: 16
+  cache_shards: 16
+  mask_dead_frames: true
+  filter_occluded_boxes: true
+  splits:
+    train: train
+    val: val
+    test: test
+
+model:
+  backbone: "dinov2_s"
+  pretrained: true
+  img_height: 252
+  img_width: 448
+  spatial_pool_h: 18
+  spatial_pool_w: 32
+  d_model: 384
+  n_layers: 4
+  n_heads: 6
+  mlp_ratio: 4.0
+  dropout: 0.1
+  prev_action_dropout: 0.0
+  disable_prev_action: true
+  prev_action_scale: 0.0
+  freeze_backbone: false
+  use_aux_heads: true
+  use_spatial_aim_readout: true
+  num_vital_targets: 9
+
+action_space:
+  pitch_bins: 65
+  yaw_bins: 65
+  max_pitch_deg: 30.0
+  max_yaw_deg: 90.0
+  mu_pitch: 40.0
+  mu_yaw: 80.0
+  num_buttons: 12
+  num_weapon_classes: 44
+  button_pos_weight_cap: 8.0
+  weapon_noop_weight: 0.25
+
+aux:
+  enabled: true
+  heatmap_source: "visibility_boxes"
+  heatmap_weight: 1.0
+  heatmap_pos_weight: 10.0
+  enemy_los_weight: 0.5
+  crosshair_enemy_weight: 0.5
+  vital_weight: 0.25
+  weapon_weight: 0.25
+
+sampler:
+  mode: "event_balanced"
+  ring_shards: 16
+  shuffle: true
+  seed: 42
+  weights:
+    combat_los: 0.40
+    objective: 0.15
+    navigation: 0.45
+
+awr:
+  enabled: false
+
+train:
+  variant: "b2"
+  seed: 42
+  epochs: 100
+  max_steps: 10000
+  batch_size: 16
+  grad_accum_steps: 2
+  num_workers: 4
+  lr: 5.0e-5
+  backbone_lr_scale: 0.2
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+  lr_schedule: "cosine"
+  warmup_steps: 500
+  precision: "bf16"
+  augment: true
+  save_every_seconds: 900.0
+  eval_every_steps: 1000
+  keep_last: 4
+  run_dir: runs/stage2/action_bc_v2
+  mirror_dir: null
+  best_metric_name: val_loss
+  best_mode: min
+  init_checkpoint: null
+
+eval:
+  split: val
+  map_name: null
+  max_rounds: 8
+  chunk_size: 16
+  max_batch_views: 10
+  button_threshold: 0.5
+
+mps:
+  high_watermark_ratio: 0.25
+  low_watermark_ratio: 0.15
+  dtype: float32

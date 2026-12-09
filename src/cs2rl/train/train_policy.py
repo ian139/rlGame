@@ -76,6 +76,8 @@ _DEFAULT_POLICY_CONFIG: dict[str, Any] = {
         "sample_hz": 16,
         "window_frames": 32,
         "stride_frames": 32,
+        "crop_steps": None,
+        "crop_mode": "event_jitter",
         "width": 448,
         "height": 252,
         "ring_shards": 2,
@@ -115,6 +117,7 @@ _DEFAULT_POLICY_CONFIG: dict[str, Any] = {
     },
     "aux": {
         "enabled": True,
+        "heatmap_source": "auto",
         "heatmap_weight": 1.0,
         "heatmap_pos_weight": 10.0,
         "enemy_los_weight": 0.5,
@@ -156,6 +159,7 @@ _DEFAULT_POLICY_CONFIG: dict[str, Any] = {
         "lr_schedule": "cosine",
         "warmup_steps": 500,
         "precision": "bf16",
+        "augment": False,
         "save_every_seconds": 900.0,
         "eval_every_steps": 2000,
         "keep_last": 4,
@@ -1296,6 +1300,88 @@ def _prepare_policy_batch(
     return prepared
 
 
+def _apply_policy_augment(
+    batch: dict[str, Any],
+    *,
+    max_crop_frac: float = 0.04,
+    brightness_jitter: float = 0.12,
+    contrast_jitter: float = 0.12,
+    gamma_range: tuple[float, float] = (0.85, 1.15),
+    noise_std: float = 0.015,
+) -> dict[str, Any]:
+    """Apply consistent per-window visual augmentation (crop/shift, color/gamma, noise) on GPU.
+
+    Updates `visibility['boxes']` to stay geometrically aligned with the crop/shift.
+    """
+    rgb = batch["rgb"]
+    orig_shape = rgb.shape
+    c, h, w = orig_shape[-3], orig_shape[-2], orig_shape[-1]
+    if rgb.ndim == 5:
+        bsz, seq_len = orig_shape[0], orig_shape[1]
+        n_win = bsz
+    elif rgb.ndim == 6:
+        bsz, views, seq_len = orig_shape[0], orig_shape[1], orig_shape[2]
+        n_win = bsz * views
+    else:
+        return batch
+
+    dev = rgb.device
+    x = (rgb.to(dtype=torch.float32) / 255.0) if not rgb.is_floating_point() else rgb.to(dtype=torch.float32)
+    x = x.reshape(n_win, seq_len, c, h, w)
+
+    # 1. Small random crop/shift (same crop across all T frames of each window) with matching box update.
+    if max_crop_frac > 0.0:
+        vis = batch.get("visibility")
+        has_boxes = isinstance(vis, dict) and "boxes" in vis and vis["boxes"] is not None
+        boxes = vis["boxes"].reshape(n_win, seq_len, -1, 4).clone() if has_boxes else None
+        out_frames = torch.empty_like(x)
+        for i in range(n_win):
+            scale = 1.0 - float(torch.empty((), device=dev).uniform_(0.0, max_crop_frac).item())
+            ch = max(2, int(round(h * scale)))
+            cw = max(2, int(round(w * scale)))
+            y0 = int(torch.randint(0, max(1, h - ch + 1), (1,), device=dev).item())
+            x0 = int(torch.randint(0, max(1, w - cw + 1), (1,), device=dev).item())
+            cropped = x[i, :, :, y0 : y0 + ch, x0 : x0 + cw]
+            out_frames[i] = torch.nn.functional.interpolate(
+                cropped, size=(h, w), mode="bilinear", align_corners=False
+            )
+            if boxes is not None:
+                fx0 = float(x0) / float(w)
+                fy0 = float(y0) / float(h)
+                fw = float(cw) / float(w)
+                fh = float(ch) / float(h)
+                b = boxes[i]
+                b[..., 0] = ((b[..., 0] - fx0) / fw).clamp(0.0, 1.0)
+                b[..., 2] = ((b[..., 2] - fx0) / fw).clamp(0.0, 1.0)
+                b[..., 1] = ((b[..., 1] - fy0) / fh).clamp(0.0, 1.0)
+                b[..., 3] = ((b[..., 3] - fy0) / fh).clamp(0.0, 1.0)
+                boxes[i] = b
+        x = out_frames
+        if boxes is not None and isinstance(vis, dict):
+            vis_copy = dict(vis)
+            vis_copy["boxes"] = boxes.reshape(vis["boxes"].shape)
+            batch["visibility"] = vis_copy
+
+    # 2. Per-window gamma + contrast + brightness jitter.
+    gamma = torch.empty((n_win, 1, 1, 1, 1), device=dev).uniform_(gamma_range[0], gamma_range[1])
+    contrast = torch.empty((n_win, 1, 1, 1, 1), device=dev).uniform_(
+        1.0 - contrast_jitter, 1.0 + contrast_jitter
+    )
+    brightness = torch.empty((n_win, 1, 1, 1, 1), device=dev).uniform_(
+        -brightness_jitter, brightness_jitter
+    )
+    x = x.clamp(0.0, 1.0).pow(gamma)
+    mean = x.mean(dim=(-3, -2, -1), keepdim=True)
+    x = (x - mean) * contrast + mean + brightness
+
+    # 3. Mild sensor / compression noise.
+    if noise_std > 0.0:
+        x = x + torch.randn_like(x) * float(noise_std)
+
+    batch["rgb"] = x.clamp(0.0, 1.0).reshape(orig_shape)
+    return batch
+
+
 def _build_policy_optimizer(
     policy: VisualActionPolicy,
     *,
@@ -1952,6 +2038,8 @@ def train_policy_from_datasets(
                         use_aux=use_aux,
                         non_blocking=non_blocking,
                     )
+                    if bool(train_cfg.get("augment", False)):
+                        batch = _apply_policy_augment(batch)
 
                     awr_weights: torch.Tensor | None = None
                     if use_awr:
@@ -2171,9 +2259,26 @@ def train_policy(
     cfg = resolve_policy_config(cfg_or_path, variant=variant, overrides=eff_overrides)
     data_cfg = cfg["data"]
     cache_shards = int(data_cfg.get("cache_shards", 2))
+    crop_steps_raw = data_cfg.get("crop_steps")
+    crop_steps = int(crop_steps_raw) if crop_steps_raw is not None else None
+    crop_mode = str(data_cfg.get("crop_mode", "event_jitter"))
     eff_shards_dir = Path(data_cfg["shards_dir"])
-    train_ds = PackedShardDataset(eff_shards_dir, cache_shards=cache_shards)
-    val_ds = PackedShardDataset(val_shards_dir, cache_shards=cache_shards) if val_shards_dir is not None else None
+    train_ds = PackedShardDataset(
+        eff_shards_dir,
+        cache_shards=cache_shards,
+        crop_steps=crop_steps,
+        crop_mode=crop_mode,
+    )
+    val_ds = (
+        PackedShardDataset(
+            val_shards_dir,
+            cache_shards=cache_shards,
+            crop_steps=crop_steps,
+            crop_mode="center",
+        )
+        if val_shards_dir is not None
+        else None
+    )
 
     adv_sidecar: AdvantageSidecar | None = None
     if bool(cfg["awr"].get("enabled", False)):
