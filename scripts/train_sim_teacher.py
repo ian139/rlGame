@@ -247,6 +247,7 @@ def main() -> None:
     ap.add_argument("--arch", choices=["mlp", "set"], default="mlp", help="set = set encoder over the other players (2-10 players with one policy)")
     ap.add_argument("--opponents", default="", help="enemy mix by episode, e.g. scripted_v2:0.4,scripted_v1:0.2,league:0.3,fitted:0.1 (empty = the fitted bot only)")
     ap.add_argument("--teammates", choices=["fitted", "scripted_v2", "scripted_v1"], default="scripted_v2", help="with --opponents: who drives the ego's teammates")
+    ap.add_argument("--aim-hint", type=int, default=0, choices=[0, 1, 2], help="observation schema 5: own-view flag and fine aim error to the visible point, for the ego (1) or every player (2); needs --live-compat")
     ap.add_argument("--fight-weight", type=float, default=1.0, help="imitation loss weight of steps whose observation shows a visible enemy (walking steps weigh 1)")
     ap.add_argument("--league-every", type=int, default=50, help="PPO updates between league snapshots of the learner")
     ap.add_argument("--league-size", type=int, default=6, help="most recent snapshots kept as opponents")
@@ -267,6 +268,7 @@ def main() -> None:
     )
     ap.add_argument("--kl-anchor-floor", type=float, default=0.0, help="the KL anchor coefficient never decays below this")
     ap.add_argument("--spawn-jitter-yaw", type=float, default=0.0, help="training only: random yaw offset at spawn (degrees, +-), so off-target states are in the training distribution")
+    ap.add_argument("--spawn-jitter-pos", type=float, default=0.0, help="random spawn offset (units, +-), in training and in the trainer's own evaluations")
     ap.add_argument("--teacher-version", type=int, default=1, help="scripted teacher version (2 = human-shaped view movement)")
     ap.add_argument("--teacher-aim-height", type=float, default=61.0, help="scripted teacher aim point above the enemy's feet (61 = head)")
     ap.add_argument("--curriculum", action="store_true", help="kind=full only: short duels first, then mixed, then full rounds (needs --max-env-steps)")
@@ -317,10 +319,14 @@ def main() -> None:
     params = {("sim", "obs_live_compat"): 1.0} if args.live_compat else {}
     if args.nav_hint:
         params[("sim", "obs_nav_hint")] = float(args.nav_hint)
+    if args.aim_hint:
+        params[("sim", "obs_aim_hint")] = float(args.aim_hint)
     if args.timeout_penalty:
         params[("sim", "timeout_penalty")] = args.timeout_penalty
     if args.spawn_jitter_yaw:
         params[("sim", "spawn_jitter_yaw")] = args.spawn_jitter_yaw
+    if args.spawn_jitter_pos:
+        params[("sim", "spawn_jitter_pos")] = args.spawn_jitter_pos
     if args.nav_shaping_coef:
         params[("sim", "nav_shaping_coef")] = args.nav_shaping_coef
         params[("sim", "nav_shaping_gamma")] = args.gamma
@@ -356,7 +362,7 @@ def main() -> None:
 
     eval_steps = 1500 if args.kind in ("full", "fullevalv2") else 400
     # Stored in every checkpoint so a labelling install can prove it builds the same observation.
-    fingerprint = compute_fingerprint(env.max_players, args.obs_mode, args.live_compat, nav_hint=args.nav_hint)
+    fingerprint = compute_fingerprint(env.max_players, args.obs_mode, args.live_compat, nav_hint=args.nav_hint, aim_hint=args.aim_hint)
     baseline = evaluate(env, policy, device, eval_steps, 10_000, eval_names)
     print(f"untrained policy: {baseline}", flush=True)
     log = (out / "metrics.jsonl").open("w")

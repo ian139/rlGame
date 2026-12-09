@@ -97,6 +97,9 @@ pub const SOUND_SECTORS: usize = 8;
 pub const SOUND_RANGES: usize = 3;
 pub const OBS_SOUND: usize = SOUND_SECTORS * SOUND_RANGES * 2;
 
+/// Half the rendered field of view, degrees (live: 106.26 x 73.74).
+const VIEW_HALF_YAW: f32 = 53.13;
+const VIEW_HALF_PITCH: f32 = 36.87;
 /// A goal counts as reached within this distance (u, horizontal).
 const GOAL_REACHED: f32 = 160.0;
 /// Dust2 places a player checks once the enemy's spawn points turned out empty (feet
@@ -181,6 +184,15 @@ pub struct SimParams {
     /// goal (`legal_goal`): sin and cos of the walk point's bearing from the view, and the
     /// look point's bearing from the view / 180. 1 = for slot 0 only, 2 = for every player.
     pub obs_nav_hint: u32,
+    /// Observation schema 5 (needs `obs_live_compat`; 1 = slot 0 only, 2 = every player):
+    /// what is on the player's own screen, fine enough to aim by. For each enemy, feature 3
+    /// of its block becomes "in this player's own view" (a clear line to a body point,
+    /// `visible_point`, inside the rendered field of view) instead of "spotted by the team",
+    /// and feature 13 (enemy health, always zero in legal mode) carries the yaw error from
+    /// the view to that visible point. Own feature 19 (a constant 1 in live-compatible mode)
+    /// carries the pitch error to the nearest such enemy, 0 when none is in view. Errors are
+    /// compressed as sign(e) * min(1, sqrt(|e| / 16 deg)), so 0.25 degrees reads 0.125.
+    pub obs_aim_hint: u32,
     /// Potential-based shaping for the ego: reward += coef * (gamma * phi' - phi) with
     /// phi = -(walking distance to the nearest living enemy, capped at `nav_shaping_cap`) and
     /// phi = 0 after termination. 0 disables it. It uses true enemy positions (privileged),
@@ -218,6 +230,7 @@ impl Default for SimParams {
             arm_radius_scale: 1.0,
             obs_live_compat: false,
             obs_nav_hint: 0,
+            obs_aim_hint: 0,
             nav_shaping_coef: 0.0,
             nav_shaping_gamma: 0.995,
             nav_shaping_cap: 4000.0,
@@ -1324,6 +1337,22 @@ impl BatchEnv {
     /// Record where each living player last heard each enemy, from this step's cues. The
     /// stored position is what the quantised cue says (sector centre, range band centre),
     /// not the enemy's true position.
+    /// Enemy `q` as it is on `me`'s own screen: (yaw error, pitch error, distance) from the
+    /// view to the first body point of `q` in clear sight (`visible_point`), or None when no
+    /// point is in sight or that point is outside the rendered field of view. The same test
+    /// the scripted teacher (version 2 on) uses to call an enemy in view.
+    fn own_view_aim(&self, me: &Player, q: &Player) -> Option<(f32, f32, f32)> {
+        let eye = self.eye(me);
+        let pts = self.body_points(q);
+        if (pts[1] - eye).len() > self.sp.spot_max_dist {
+            return None;
+        }
+        let to = self.visible_point(eye, &pts)? - eye;
+        let yaw_err = wrap_deg(to.y.atan2(to.x).to_degrees() - me.yaw);
+        let pitch_err = -(to.z.atan2(to.len2d())).to_degrees() - me.pitch;
+        (yaw_err.abs() <= VIEW_HALF_YAW && pitch_err.abs() <= VIEW_HALF_PITCH).then_some((yaw_err, pitch_err, to.len()))
+    }
+
     /// Where player `k` is heading, from what a player knows: the most recent position at
     /// which its team saw, or it heard, a living enemy (unless that spot was already walked
     /// to and found empty); else the scenario's enemy spawn points in slot order and then
@@ -1733,12 +1762,25 @@ impl BatchEnv {
 
             let eye = self.eye(me);
             let t = team_idx(me.team);
+            let aim_hint = self.sp.obs_live_compat && (self.sp.obs_aim_hint >= 2 || (self.sp.obs_aim_hint == 1 && k == 0));
+            let fine = |deg: f32| deg.signum() * (deg.abs() / 16.0).sqrt().min(1.0);
+            let mut nearest_in_view = f32::MAX;
+            if aim_hint {
+                o[19] = 0.0;
+            }
             let mut slot = 0;
             for j in 0..e.n {
                 if j == k {
                     continue;
                 }
                 let q = &e.players[j];
+                let own_view = if aim_hint && q.alive && q.team != me.team { self.own_view_aim(me, q) } else { None };
+                if let Some((_, pitch_err, dist)) = own_view {
+                    if dist < nearest_in_view {
+                        nearest_in_view = dist;
+                        o[19] = fine(pitch_err);
+                    }
+                }
                 let r = &mut o[OBS_SELF + slot * OBS_OTHER..OBS_SELF + (slot + 1) * OBS_OTHER];
                 slot += 1;
                 let enemy = q.team != me.team;
@@ -1760,6 +1802,10 @@ impl BatchEnv {
                     continue;
                 };
                 r[3] = visible as u8 as f32;
+                if aim_hint && enemy {
+                    r[3] = own_view.is_some() as u8 as f32;
+                    r[13] = own_view.map_or(0.0, |(yaw_err, _, _)| fine(yaw_err));
+                }
                 let to = pos + v3(0.0, 0.0, 46.0) - eye;
                 let d2 = to.len2d();
                 r[4] = (to.x * cy + to.y * sy) / 2048.0;
@@ -1963,7 +2009,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     ticks_per_step, tick_dt, mouse_count_deg, mouse_delay_ticks, key_delay_ticks, spawn_armor,
     spawn_helmet, ff_damage_scale, spot_fov_half_deg, spot_max_dist, terminate_on_ego_death,
     spawn_jitter_pos, spawn_jitter_yaw, obs_mode, hear_step_radius, hear_shot_radius,
-    assist_damage, auto_reset, spawn_deploy, arm_radius_scale, obs_live_compat, obs_nav_hint,
+    assist_damage, auto_reset, spawn_deploy, arm_radius_scale, obs_live_compat, obs_nav_hint, obs_aim_hint,
     nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty,
 ]);
 

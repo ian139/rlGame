@@ -57,8 +57,10 @@ def ego_actor(spec: str, env, device: torch.device):
     return act
 
 
-def run(ego: str, opponent: str, scenarios, n: int, steps: int, seed: int, device: torch.device, nav_hint: int = 0, teammates: str = "scripted_v2") -> dict:
-    params = {("sim", "obs_live_compat"): 1, ("sim", "obs_nav_hint"): nav_hint}
+def run(ego: str, opponent: str, scenarios, n: int, steps: int, seed: int, device: torch.device, nav_hint: int = 0, teammates: str = "scripted_v2",
+        aim_hint: int = 0, jitter: tuple[float, float] = (0.0, 0.0)) -> dict:  # fmt: skip
+    params = {("sim", "obs_live_compat"): 1, ("sim", "obs_nav_hint"): nav_hint, ("sim", "obs_aim_hint"): aim_hint}
+    params.update({("sim", "spawn_jitter_pos"): jitter[0], ("sim", "spawn_jitter_yaw"): jitter[1]})
     cfg = FastSimConfig(num_envs=n, scenarios=scenarios, obs_mode="legal", seed=seed, retakes_as_elimination=True, params=params)
     if opponent in (*SCRIPTED, "fitted"):
         env = OpponentPoolEnv(cfg, {opponent: 1.0}, seed=seed, teammates=teammates)
@@ -126,6 +128,9 @@ def main() -> None:
     ap.add_argument("--ego", action="append", required=True, help="checkpoint, scripted_v2 or scripted_v1 (repeatable)")
     ap.add_argument("--opponent", action="append", default=[], help="scripted_v2 (default), scripted_v1, fitted or a checkpoint (repeatable)")
     ap.add_argument("--nav-hint", type=int, default=0, help="observation schema 4 (for agents trained with it); 2 when a checkpoint is the opponent")
+    ap.add_argument("--aim-hint", type=int, default=0, help="observation schema 5 (for agents trained with it)")
+    ap.add_argument("--jitter-pos", type=float, default=32.0, help="random spawn offset, units (+-); 0 with --jitter-yaw 0 = the scenarios exactly as written")
+    ap.add_argument("--jitter-yaw", type=float, default=20.0, help="random spawn yaw offset, degrees (+-)")
     ap.add_argument("--teammates", default="scripted_v2")
     ap.add_argument("--envs", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=2000)
@@ -138,7 +143,7 @@ def main() -> None:
     rows = []
     for opp in args.opponent or ["scripted_v2"]:
         for ego in args.ego:
-            r = run(ego, opp, scenarios, args.envs, args.steps, args.seed, device, args.nav_hint, args.teammates)
+            r = run(ego, opp, scenarios, args.envs, args.steps, args.seed, device, args.nav_hint, args.teammates, args.aim_hint, (args.jitter_pos, args.jitter_yaw))
             rows.append(r)
             y, z = r["yaw_in_view_p50_p90_p99"], r["yaw_no_view_p50_p90_p99"]
             print(
