@@ -93,7 +93,7 @@ Revised order:
 
 ## Main thread: backlog and open questions (not scheduled)
 
-- [ ] Commit or discard the uncommitted changes in the main checkout (configs, ppo.py, policy.py, action_space.py, roadmap). Untracked: `body.gz`, `h.txt`, `scripts/preflight_fleet.py`.
+- [x] Commit or discard the uncommitted changes in the main checkout (`0bd2860`: committed `action_space.py`, `policy.py`, `ppo.py`, `configs/live_dagger.yaml`, `configs/online_ppo.yaml`, `scripts/preflight_fleet.py`; deleted scratch `body.gz`, `h.txt`; clean-clone verified with Rust build, 74 tests collected, 16/16 + 4/4 tests passing, and `v2`/`v6c` checkpoint forward passes).
 - [ ] Root cause of the client stall at `/reset` (NETWORK_DISCONNECT_OVERFLOW from TerminateRound). Mitigated by core pinning and auto-rejoin; not fixed.
 - [ ] Step-rate headroom: lower `fps_max` for clients, consider putting clients on one GPU, reserve trainer cores.
 - [ ] The roadmap's "Verify before relying on" list (`docs/gamesense_roadmap.md`): recoil cvars, server-side player_footstep, smoke/flash spotted state, multi-client sv_lan join, DreamedCS2Env review.
