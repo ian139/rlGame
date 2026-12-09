@@ -127,6 +127,7 @@ def main() -> None:
     ap.add_argument("--data", default="data/human_prior")
     ap.add_argument("--policy", action="append", default=[], metavar="NAME=CHECKPOINT")
     ap.add_argument("--sweep", action="append", default=[], metavar="NAME", help="also run the mean decoder at fire thresholds 0.2, 0.3, 0.4")
+    ap.add_argument("--decoder", action="append", default=[], choices=tuple(DECODERS), help="closed-loop decoders to run (default: all three)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--name", default="recipes_eval", help="file stem of the JSON and the table")
     ap.add_argument("--num-envs", type=int, default=512)
@@ -175,6 +176,8 @@ def main() -> None:
         run("scripted_teacher", teacher)
     for name, (policy, history) in policies.items():
         for dec, cfg in DECODERS.items():
+            if args.decoder and dec not in args.decoder:
+                continue
             run(f"{name}/{dec}", ev.policy_actor(policy, history, device=device, num_envs=args.num_envs, obs_dim=env.obs_dim, seed=args.seed, **cfg))
         if name in args.sweep:
             for thr in SWEEP:

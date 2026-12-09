@@ -12,7 +12,8 @@ Recipes (flags; none = base), see `cs2rl.sim.human_prior_recipes`:
                        same bins), so executing the prediction each step applies one step's
                        share. --horizon-fire any: fire target = fire at any of those K steps.
   --outcome only|weight  train only on, or weight by --outcome-weight, steps that lead to gun
-                       damage on an enemy within 1.5 s in a fight the ego does not lose.
+                       damage on an enemy within --outcome-window (1.5 s) in a fight the ego
+                       does not lose.
   --onset-weight W     combat steps whose label starts a turn or starts firing weigh W.
 
 Outputs under `--out`: policy.pt (state dict + config), config.json, log.jsonl.
@@ -67,7 +68,7 @@ def recipe_samples(data: Path, labels: str, match_ids: list[str], args: argparse
             target &= valid
             count["horizon_valid"] += int(valid.sum())
         if args.outcome != "none":
-            keep = recipes.outcome_keep(recipes.load_outcome_index(data, labels, match_id))
+            keep = recipes.outcome_keep(recipes.load_outcome_index(data, labels, match_id), soon_ticks=round(args.outcome_window * 64))
             count["outcome_kept"] += int((keep & target).sum())
             if args.outcome == "only":
                 target &= keep
@@ -104,6 +105,7 @@ def main() -> None:
     ap.add_argument("--horizon-fire", choices=("step", "any"), default="step")
     ap.add_argument("--outcome", choices=("none", "only", "weight"), default="none")
     ap.add_argument("--outcome-weight", type=float, default=40.0)
+    ap.add_argument("--outcome-window", type=float, default=1.5, help="seconds within which the step must lead to gun damage on an enemy")
     ap.add_argument("--onset-weight", type=float, default=0.0, help="0 = off")
     ap.add_argument("--steps", type=int, default=12000)
     ap.add_argument("--batch", type=int, default=8192)

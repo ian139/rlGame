@@ -28,19 +28,33 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from cs2rl.sim import human_prior_recipes as recipes
 from cs2rl.sim.human_prior import load_history_samples, split_match_ids
 from cs2rl.sim.human_prior_eval import gather_history
 from cs2rl.sim.human_prior_policy import HISTORY_OFFSETS, TRAINABLE_BUTTONS, HumanPriorHistoryPolicy
 
 
-def to_device(d: dict[str, np.ndarray], combat_weight: float, device: torch.device) -> dict[str, torch.Tensor]:
+def outcome_mask(data: str, match_ids: list[str], window: float) -> np.ndarray:
+    """`recipes.outcome_keep` for every stored sample of the matches, in `load_history_samples` order."""
+    labels = json.loads((Path(data) / "manifest.json").read_text())["labels"]
+    return np.concatenate([recipes.outcome_keep(recipes.load_outcome_index(data, labels, m), soon_ticks=round(window * 64)) for m in match_ids])
+
+
+def to_device(
+    d: dict[str, np.ndarray], combat_weight: float, device: torch.device, keep: np.ndarray | None = None, outcome_weight: float = 0.0
+) -> dict[str, torch.Tensor]:
+    weight = np.where(d["enemy_visible"] | d["fired_recent"], combat_weight, 1.0).astype(np.float32)
+    if keep is not None:  # steps that lead to damage in a fight the ego does not lose
+        if len(keep) != len(weight):
+            raise ValueError(f"outcome index covers {len(keep)} samples, the shards {len(weight)}")
+        weight = np.where(keep, outcome_weight, weight).astype(np.float32)
     return {
         "obs": torch.from_numpy(d["obs"]).to(device),  # float16, every sample
         "hist": torch.from_numpy(d["hist"]).to(device),
         "pitch": torch.from_numpy(d["pitch_bin"].astype(np.int64)).to(device),
         "yaw": torch.from_numpy(d["yaw_bin"].astype(np.int64)).to(device),
         "buttons": torch.from_numpy(d["buttons"][:, TRAINABLE_BUTTONS].astype(np.float32)).to(device),
-        "weight": torch.from_numpy(np.where(d["enemy_visible"] | d["fired_recent"], combat_weight, 1.0).astype(np.float32)).to(device),
+        "weight": torch.from_numpy(weight).to(device),
         "targets": torch.from_numpy(np.flatnonzero(d["mask"] == 0)).to(device),
     }
 
@@ -49,6 +63,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default="data/human_prior")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--outcome", choices=("none", "weight"), default="none", help="weight steps that lead to gun damage in a fight the ego does not lose")
+    ap.add_argument("--outcome-weight", type=float, default=40.0)
+    ap.add_argument("--outcome-window", type=float, default=1.5, help="seconds")
     ap.add_argument("--steps", type=int, default=12000)
     ap.add_argument("--batch", type=int, default=8192)
     ap.add_argument("--lr", type=float, default=5e-4)
@@ -82,10 +99,11 @@ def main() -> None:
         raise SystemExit("need at least one match to fit on and one to validate on")
 
     val_np = load_history_samples(args.data, val_ids)
-    val = to_device(val_np, args.combat_weight, device)
+    keep = (lambda ids: outcome_mask(args.data, ids, args.outcome_window)) if args.outcome == "weight" else (lambda ids: None)
+    val = to_device(val_np, args.combat_weight, device, keep(val_ids), args.outcome_weight)
     val["targets"] = val["targets"][torch.from_numpy(rng.permutation(len(val["targets"]))[: args.val_samples]).to(device)]
     fit_np = load_history_samples(args.data, fit_ids)
-    fit = to_device(fit_np, args.combat_weight, device)
+    fit = to_device(fit_np, args.combat_weight, device, keep(fit_ids), args.outcome_weight)
     n = len(fit["targets"])
     present_share = float((fit_np["hist"][fit_np["mask"] == 0] >= 0).mean())
     print(f"fit on {len(fit_ids)} matches: {len(fit_np['mask']):,} samples, {n:,} targets; history slots present {present_share:.4f}; "

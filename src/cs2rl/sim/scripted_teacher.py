@@ -284,3 +284,57 @@ def hybrid_labels(
         "buttons": np.where(use[:, None], learned["buttons"], ref["buttons"]).astype(np.float32),
         "learned": use,
     }
+
+
+def scripted_action_for_slot(env: FastSimVecEnv, slot: int, cfg: ScriptedTeacherConfig | None = None) -> dict[str, np.ndarray]:
+    """Scripted version 2's action for the player in `slot`, as if it were the ego (an opponent for evaluations).
+
+    Same rule as `scripted_action` except for the aim point: the sim computes visible body
+    points for slot 0 only, so this player aims at `aim_height` (the head by default) even
+    when only another part shows.
+    """
+    from cs2rl.sim.nav import get_navigator
+
+    cfg = cfg or ScriptedTeacherConfig(aim_height=61.0, version=2)
+    if cfg.version < 2:
+        raise ValueError("scripted_action_for_slot implements version 2")
+    n, p = env.num_envs, env.max_players
+    order = [slot] + [j for j in range(p) if j != slot]
+    players = env.players[:, order]
+    masks = np.zeros((n, p, 2), dtype=np.int32)
+    env.core.visibility_masks(masks)
+    old = masks[:, slot, 0].astype(np.int64)
+    los = np.zeros(n, dtype=np.int64)
+    for k, j in enumerate(order):
+        los |= ((old >> j) & 1) << k
+    nav = get_navigator()
+    me = players[:, 0]
+    pos = players[:, :, PF["pos"] : PF["pos"] + 3]
+    walk, look = pos[:, 0].copy(), pos[:, 0].copy()
+    foes = (players[:, :, PF["alive"]] > 0) & (players[:, :, PF["active"]] > 0) & (players[:, :, PF["team"]] != me[:, None, PF["team"]])
+    nearest = np.where(foes, np.linalg.norm(pos - pos[:, :1], axis=2), np.inf).argmin(axis=1)
+    for b in np.flatnonzero(foes.any(axis=1) & (me[:, PF["alive"]] > 0)):
+        goal = tuple(float(v) for v in pos[b, nearest[b]])
+        route = nav.route(tuple(float(v) for v in pos[b, 0]), goal)
+        walk[b], look[b] = route if route is not None else (goal, goal)
+    return scripted_action_arrays(players, los, walk, cfg, look, np.full((n, p, 3), np.nan, dtype=np.float32))
+
+
+class ScriptedOpponentEnv(FastSimVecEnv):
+    """A duel env whose enemy (slot 1) is driven by scripted version 2 instead of the fitted bot."""
+
+    def __init__(self, cfg, opponent: ScriptedTeacherConfig | None = None) -> None:
+        super().__init__(cfg)
+        if any(len(s.spawns) != 2 for s in self.scenarios):
+            raise ValueError("ScriptedOpponentEnv takes duels only")
+        self.opponent = opponent or ScriptedTeacherConfig(aim_height=61.0, version=2)
+        self.set_controlled_slots([0, 1])
+
+    def step(self, action):
+        act = scripted_action_for_slot(self, 1, self.opponent)
+        self._d_pitch[:, 1] = act["delta_pitch"]
+        self._d_yaw[:, 1] = act["delta_yaw"]
+        self._buttons[:, 1] = act["buttons"] >= 0.5
+        if np.asarray(action["buttons"]).ndim != 2:
+            raise ValueError("ScriptedOpponentEnv takes the ego's action only")
+        return super().step(action)

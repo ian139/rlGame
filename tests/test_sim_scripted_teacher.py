@@ -153,3 +153,20 @@ def test_hybrid_switch_gives_fights_to_the_learned_teacher_for_a_second_after() 
     assert not sw.update(no, new).any()
     assert sw.update(np.array([True]), np.array([False]), np.array([1])).tolist() == [True]
     assert sw.update(no, np.array([False, True])).tolist() == [False, False]  # a new episode forgets the fight
+
+
+def test_scripted_opponent_walks_to_an_idle_ego_and_kills_it() -> None:
+    """Version 2 driving the enemy slot: it has to find an ego that stands still out of sight."""
+    from cs2rl.sim.scripted_teacher import ScriptedOpponentEnv
+
+    n = 16
+    env = ScriptedOpponentEnv(FastSimConfig(num_envs=n, scenario_names=("dust2_mid_doors_duel_ct",), obs_mode="legal", seed=3, auto_reset=False))
+    env.reset(3)
+    assert (env.players[:, 0, PF["los_mask"]] == 0).all(), "this duel starts out of sight"
+    start = env.players[:, 1, PF["pos"] : PF["pos"] + 2].copy()
+    idle = {"delta_pitch": np.zeros(n, np.float32), "delta_yaw": np.zeros(n, np.float32), "buttons": np.zeros((n, 12), np.float32)}
+    for _ in range(400):
+        env.step(idle)
+    assert (np.linalg.norm(env.players[:, 1, PF["pos"] : PF["pos"] + 2] - start, axis=1) > 100.0).all()
+    assert (env.players[:, 0, PF["alive"]] == 0).mean() >= 0.9
+    assert (env.players[:, 1, PF["alive"]] > 0).all()
