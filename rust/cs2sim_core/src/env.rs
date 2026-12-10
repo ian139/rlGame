@@ -194,6 +194,9 @@ pub struct SimParams {
     /// carries the pitch error to the nearest such enemy, 0 when none is in view. Errors are
     /// compressed as sign(e) * min(1, sqrt(|e| / 16 deg)), so 0.25 degrees reads 0.125.
     pub obs_aim_hint: u32,
+    /// Reuse each player's last A* path while its start and goal nodes are unchanged. Exact
+    /// (A* is deterministic given its end nodes); only saves the search. Off by default.
+    pub route_cache: bool,
     /// Potential-based shaping for the ego: reward += coef * (gamma * phi' - phi) with
     /// phi = -(walking distance to the nearest living enemy, capped at `nav_shaping_cap`) and
     /// phi = 0 after termination. 0 disables it. It uses true enemy positions (privileged),
@@ -232,6 +235,7 @@ impl Default for SimParams {
             obs_live_compat: false,
             obs_nav_hint: 0,
             obs_aim_hint: 0,
+            route_cache: false,
             nav_shaping_coef: 0.0,
             nav_shaping_gamma: 0.995,
             nav_shaping_cap: 4000.0,
@@ -381,6 +385,9 @@ struct WeaponEntry {
 }
 
 pub struct Env {
+    /// Last A* chain per (player slot, goal kind) for `Nav::route_cached` (`route_cache`):
+    /// index slot * 2 + 1 for the legal goal, slot * 2 for the nearest enemy's position.
+    route_cache: std::sync::Mutex<Vec<crate::nav::ChainCache>>,
     id: u64,
     episode: u64,
     scenario: usize,
@@ -545,6 +552,7 @@ impl BatchEnv {
                 seen_pos: [[V3::ZERO; MAXP]; 2],
                 heard_time: [[-1.0; MAXP]; MAXP],
                 heard_pos: [[V3::ZERO; MAXP]; MAXP],
+                route_cache: std::sync::Mutex::new(vec![None; MAXP * 2]),
                 goal_cutoff: [-1.0; MAXP],
                 goal_stage: [0; MAXP],
                 rng_ctr: 0,
@@ -605,16 +613,15 @@ impl BatchEnv {
     /// With no path both are the goal's position;
     /// with no enemy (or an empty or dead slot), the player's own.
     pub fn slot_routes(&self, slot: usize, legal: bool, lookahead: usize, look_nodes: usize, walk: &mut [f32], look: &mut [f32]) {
-        let nav = self.nav();
         self.envs.par_iter().zip(walk.par_chunks_mut(3)).zip(look.par_chunks_mut(3)).for_each(|((e, w), l)| {
-            let (wp, lp) = self.route_of(nav, e, slot, legal, lookahead, look_nodes);
+            let (wp, lp) = self.route_of(e, slot, legal, lookahead, look_nodes);
             w.copy_from_slice(&wp.to_array());
             l.copy_from_slice(&lp.to_array());
         });
     }
 
-    /// `slot_routes` for one env.
-    fn route_of(&self, nav: &Nav, e: &Env, slot: usize, legal: bool, lookahead: usize, look_nodes: usize) -> (V3, V3) {
+    /// `slot_routes` for one env (through the chain cache when `route_cache` is on).
+    fn route_of(&self, e: &Env, slot: usize, legal: bool, lookahead: usize, look_nodes: usize) -> (V3, V3) {
         let me = &e.players[slot.min(e.players.len() - 1)];
         let goal = if legal {
             self.legal_goal(e, slot)
@@ -626,7 +633,7 @@ impl BatchEnv {
                 .min_by(|a, b| (*a - me.mv.pos).len().total_cmp(&(*b - me.mv.pos).len()))
         };
         match goal {
-            Some(g) => nav.route(&self.world, me.mv.pos, g, lookahead, look_nodes).unwrap_or((g, g)),
+            Some(g) => self.route_for(e, slot.min(MAXP - 1), legal, me.mv.pos, g, lookahead, look_nodes).unwrap_or((g, g)),
             None => (me.mv.pos, me.mv.pos),
         }
     }
@@ -643,7 +650,7 @@ impl BatchEnv {
         &self, players: &[f32], version: &[u8], moves: &[i64], hold_fire: &[u8], target_rank: &[i64], bins: &script::Bins,
         d_pitch: &mut [f32], d_yaw: &mut [f32], buttons: &mut [u8],
     ) {
-        let (nav, p) = (self.nav(), self.pmax);
+        let p = self.pmax;
         let rows = players.par_chunks(p * PLAYER_FEATS).zip(d_pitch.par_chunks_mut(p)).zip(d_yaw.par_chunks_mut(p)).zip(buttons.par_chunks_mut(p * NUM_BUTTONS));
         self.envs.par_iter().zip(rows).enumerate().for_each(|(b, (e, (((pl, dp), dy), bt)))| {
             let mut aim = [f32::NAN; MAXP * 3];
@@ -652,7 +659,7 @@ impl BatchEnv {
                 if v == 0 {
                     continue;
                 }
-                let (walk, look) = self.route_of(nav, e, s, v >= 3, 3, 48);
+                let (walk, look) = self.route_of(e, s, v >= 3, 3, 48);
                 if v >= 2 {
                     self.aim_points_of(e, s, 0, &mut aim[..p * 3]);
                 }
@@ -1382,6 +1389,17 @@ impl BatchEnv {
     /// Record where each living player last heard each enemy, from this step's cues. The
     /// stored position is what the quantised cue says (sector centre, range band centre),
     /// not the enemy's true position.
+    /// `Nav::route` for player `slot` toward a goal of the given kind (`legal`: its legal goal,
+    /// else the nearest enemy's position), through the env's chain cache when `route_cache` is on.
+    #[allow(clippy::too_many_arguments)]
+    fn route_for(&self, e: &Env, slot: usize, legal: bool, from: V3, to: V3, lookahead: usize, look_nodes: usize) -> Option<(V3, V3)> {
+        if !self.sp.route_cache {
+            return self.nav().route(&self.world, from, to, lookahead, look_nodes);
+        }
+        let mut cache = e.route_cache.lock().unwrap_or_else(|p| p.into_inner());
+        self.nav().route_cached(&self.world, from, to, lookahead, look_nodes, &mut cache[slot * 2 + legal as usize])
+    }
+
     /// Enemy `q` as it is on `me`'s own screen: (yaw error, pitch error, distance) from the
     /// view to the first body point of `q` in clear sight (`visible_point`), or None when no
     /// point is in sight or that point is outside the rendered field of view. The same test
@@ -1784,7 +1802,7 @@ impl BatchEnv {
             if self.sp.obs_live_compat {
                 o[19] = 1.0;
                 if self.sp.obs_nav_hint >= 2 || (self.sp.obs_nav_hint == 1 && k == 0) {
-                    if let Some((walk, look)) = self.legal_goal(e, k).and_then(|g| self.nav().route(&self.world, me.mv.pos, g, 3, 48)) {
+                    if let Some((walk, look)) = self.legal_goal(e, k).and_then(|g| self.route_for(e, k, true, me.mv.pos, g, 3, 48)) {
                         let rel = |p: V3| ((p.y - me.mv.pos.y).atan2(p.x - me.mv.pos.x).to_degrees() - me.yaw).to_radians();
                         if (walk - me.mv.pos).len2d() > 8.0 {
                             o[18] = rel(walk).sin();
@@ -2054,7 +2072,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     ticks_per_step, tick_dt, mouse_count_deg, mouse_delay_ticks, key_delay_ticks, spawn_armor,
     spawn_helmet, ff_damage_scale, spot_fov_half_deg, spot_max_dist, terminate_on_ego_death,
     spawn_jitter_pos, spawn_jitter_yaw, obs_mode, hear_step_radius, hear_shot_radius,
-    assist_damage, auto_reset, spawn_deploy, arm_radius_scale, obs_live_compat, obs_nav_hint, obs_aim_hint,
+    assist_damage, auto_reset, spawn_deploy, arm_radius_scale, obs_live_compat, obs_nav_hint, obs_aim_hint, route_cache,
     nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty,
 ]);
 

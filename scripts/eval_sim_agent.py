@@ -44,6 +44,7 @@ SCRIPTED = {
 
 
 OPTION_GREEDY = True  # option policies: greedy choices (set False by --option-sampled)
+ROUTE_CACHE = False  # set by --route-cache
 
 
 def ego_actor(spec: str, env, device: torch.device):
@@ -72,6 +73,8 @@ def run(ego: str, opponent: str, scenarios, n: int, steps: int, seed: int, devic
         aim_hint: int = 0, jitter: tuple[float, float] = (0.0, 0.0)) -> dict:  # fmt: skip
     params = {("sim", "obs_live_compat"): 1, ("sim", "obs_nav_hint"): nav_hint, ("sim", "obs_aim_hint"): aim_hint}
     params.update({("sim", "spawn_jitter_pos"): jitter[0], ("sim", "spawn_jitter_yaw"): jitter[1]})
+    if ROUTE_CACHE:
+        params[("sim", "route_cache")] = 1.0
     cfg = FastSimConfig(num_envs=n, scenarios=scenarios, obs_mode="legal", seed=seed, retakes_as_elimination=True, params=params)
     if opponent in (*SCRIPTED, "fitted", "scripted_v4_hold"):
         env = OpponentPoolEnv(cfg, {opponent: 1.0}, seed=seed, teammates=teammates)
@@ -152,6 +155,7 @@ def main() -> None:
     ap.add_argument("--jitter-pos", type=float, default=32.0, help="random spawn offset, units (+-); 0 with --jitter-yaw 0 = the scenarios exactly as written")
     ap.add_argument("--jitter-yaw", type=float, default=20.0, help="random spawn yaw offset, degrees (+-)")
     ap.add_argument("--teammates", default="scripted_v2")
+    ap.add_argument("--route-cache", action="store_true", help="exact A* path cache (faster; needs a crate built with it)")
     ap.add_argument("--option-sampled", action="store_true", help="option policies sample their choices instead of taking the most likely one")
     ap.add_argument("--envs", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=2000)
@@ -159,8 +163,9 @@ def main() -> None:
     ap.add_argument("--json", default=None)
     ap.add_argument("--device", default="cpu")
     args = ap.parse_args()
-    global OPTION_GREEDY
+    global OPTION_GREEDY, ROUTE_CACHE
     OPTION_GREEDY = not args.option_sampled
+    ROUTE_CACHE = args.route_cache
     scenarios = (*EVAL_V2_SCENARIOS, *FULL_ROUND_SCENARIOS)
     device = torch.device(args.device)
     rows = []

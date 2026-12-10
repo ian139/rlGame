@@ -41,8 +41,9 @@ ALL_KINDS = {"scripted_v4": 0.2, "scripted_v4_hold": 0.2, "scripted_v3": 0.1, "s
 CFG = {v: ScriptedTeacherConfig(aim_height=61.0, version=v) for v in (1, 2, 3, 4)}
 
 
-def _env(n: int, seed: int, rust: bool) -> OpponentPoolEnv:
-    cfg = FastSimConfig(num_envs=n, scenarios=SCENARIOS, seed=seed, obs_mode="legal", params=PARAMS, retakes_as_elimination=True)
+def _env(n: int, seed: int, rust: bool, route_cache: bool) -> OpponentPoolEnv:
+    params = {**PARAMS, ("sim", "route_cache"): float(route_cache)}
+    cfg = FastSimConfig(num_envs=n, scenarios=SCENARIOS, seed=seed, obs_mode="legal", params=params, retakes_as_elimination=True)
     return OpponentPoolEnv(cfg, ALL_KINDS, teammates="scripted_v4", seed=seed, hold_start_share=0.5,
                            search_scenarios=tuple(s.name for s in SEARCH_TRAIN_SCENARIOS), rust_executor=rust)  # fmt: skip
 
@@ -99,7 +100,7 @@ def _look_far(env) -> np.ndarray:
 
 def test_rust_actions_equal_the_python_script_for_every_version_and_option() -> None:
     n, steps = 1024, 150
-    env = _env(n, seed=11, rust=True)
+    env = _env(n, seed=11, rust=True, route_cache=True)  # the Python reference reads the same cache
     env.set_league(_league(env))
     env.reset(11)
     rng = np.random.default_rng(0)
@@ -176,9 +177,9 @@ def test_rust_actions_equal_the_python_script_for_every_version_and_option() -> 
 
 
 def test_opponent_pool_rust_path_gives_the_same_trajectories() -> None:
-    """The whole env, Python path against Rust path: every buffer equal, every step."""
+    """The whole env, Python path (no route cache) against Rust path (route cache): every buffer equal, every step."""
     n, steps = 256, 300
-    envs = [_env(n, seed=3, rust=rust) for rust in (False, True)]
+    envs = [_env(n, seed=3, rust=rust, route_cache=rust) for rust in (False, True)]
     for env in envs:
         env.set_league(_league(env))
         env.reset(3)
