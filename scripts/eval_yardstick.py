@@ -400,7 +400,7 @@ def _select_fire_threshold_on_val(
     *,
     device: torch.device,
     chunk_steps: int = 16,
-    candidates: tuple[float, ...] = (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55),
+    candidates: tuple[float, ...] = tuple(round(0.15 + 0.05 * i, 2) for i in range(15)),  # 0.15..0.85
 ) -> tuple[float, float]:
     """Sweep fire threshold on a separate validation shard set to maximize duel fire F1."""
     tp = np.zeros(len(candidates), dtype=np.float64)
