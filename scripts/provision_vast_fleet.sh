@@ -43,6 +43,12 @@ if [[ ! -f "${LOCAL_REPO}/data/cs2_extract/de_dust2_collision_v2.npz" ]]; then
   exit 1
 fi
 
+# Point the local live dashboard (scripts/live_dashboard.py, :8910) at this box. It re-reads the
+# file before every poll, so no restart is needed when boxes change.
+BOX_FILE="${HOME}/.config/cs2rl/current_box.json"
+mkdir -p "$(dirname "${BOX_FILE}")"
+printf '{"ssh_host": "root@%s", "ssh_port": %s, "updated": "%s"}\n' "${HOST}" "${PORT}" "$(date -u +%FT%TZ)" > "${BOX_FILE}"
+
 T0=$(date +%s)
 echo "=== [1/6] Base packages, swap, and user groups on ${HOST}:${PORT} ==="
 ssh "${SSH_OPTS[@]}" "root@${HOST}" 'set -euo pipefail
@@ -103,7 +109,13 @@ PYTHONPATH=src .venv/bin/python -m cs2rl.sim.fingerprint --show --max-players 6
 '
 
 echo "=== [4/6] Stream Steam auth backup over SSH stdin (no tarball saved on remote) ==="
-ssh "${SSH_OPTS[@]}" "root@${HOST}" 'mkdir -p /home/user && tar -xzf - -C /home/user && chown -R user:users /home/user/.steam /home/user/.local 2>/dev/null || true' < "${STEAM_AUTH_LOCAL}"
+# SKIP_STEAM_AUTH_RESTORE=1 when Steam is already signed in on the box (e.g. signed in by hand
+# because the saved session was refused): restoring would overwrite the live session's files.
+if [[ "${SKIP_STEAM_AUTH_RESTORE:-0}" == "1" ]]; then
+  echo "Skipping the Steam auth restore (SKIP_STEAM_AUTH_RESTORE=1)"
+else
+  ssh "${SSH_OPTS[@]}" "root@${HOST}" 'mkdir -p /home/user && tar -xzf - -C /home/user && chown -R user:users /home/user/.steam /home/user/.local 2>/dev/null || true' < "${STEAM_AUTH_LOCAL}"
+fi
 
 echo "=== [5/6] Install CS2 + Metamod + CounterStrikeSharp + CS2RLBridge (if missing), start Steam + HUD-free fleet ==="
 ssh "${SSH_OPTS[@]}" "root@${HOST}" "set -euo pipefail
@@ -153,7 +165,9 @@ if [[ ! -f /opt/cs2/game/csgo/addons/counterstrikesharp/plugins/CS2RLBridge/CS2R
   rm -rf /tmp/cs2_addons
   chown -R user:users /opt/cs2/game/csgo/cfg 2>/dev/null || true
 fi
-pgrep -f 'Xvfb :99' >/dev/null || (nohup Xvfb :99 -screen 0 1280x800x24 -ac >/tmp/xvfb99.log 2>&1 < /dev/null &)
+# Match the Xvfb process itself: \`pgrep -f 'Xvfb :99'\` also matches this shell's own command line,
+# which contains that text, so it never started Xvfb and Steam exited with no display (2026-12-09/10).
+pgrep -x Xvfb -a | grep -q ' :99 ' || (setsid nohup Xvfb :99 -screen 0 1280x800x24 -ac >/tmp/xvfb99.log 2>&1 < /dev/null &)
 sleep 2
 if ! pgrep -u user -f 'steamwebhelper|ubuntu12_32/steam' >/dev/null; then
   su - user -c 'DISPLAY=:99 nohup dbus-run-session -- /home/user/.local/share/Steam/steam.sh -no-cef-sandbox >/tmp/steam99.log 2>&1 < /dev/null &'

@@ -136,3 +136,18 @@ def test_enemy_los_reads_server_visibility(reel):
     assert reel._enemy_los({"live_vis_targets": Vis()}) is True
     assert reel._on_target({"live_vis_targets": Vis()}) is False
     assert reel._enemy_los({}) is False
+
+
+def test_expected_aim_mode_matches_ppo_eval_decoder(reel):
+    args = _args(reel, "--aim-mode", "expected", "--fire-threshold", "0.8")
+    for seed in range(4):
+        out = _outputs(seed)
+        pc = torch.linspace(-20.0, 20.0, out["pitch_logits"].shape[-1])
+        yc = torch.linspace(-30.0, 30.0, out["yaw_logits"].shape[-1])
+        got = reel.decode_reel_action(out, args, pc, yc)
+        ref = ppo.decode_eval_action(
+            out, fire_threshold=0.8, aim_mode="expected", pitch_centers=pc, yaw_centers=yc
+        )
+        assert got["pitch_bin"] == int(ref["pitch_bin"][0])
+        assert got["yaw_bin"] == int(ref["yaw_bin"][0])
+        np.testing.assert_array_equal(got["buttons"], ref["buttons"][0].numpy())
