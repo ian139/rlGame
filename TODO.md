@@ -269,7 +269,10 @@ Why: the policy pretraining used very little data. Observed on Unity 2026-12-08:
    - [x] Round end rule: elimination wins; a round that hits its step limit is a loss for the ego (reward -1.5, as a lost round) and a win for neither side in evaluations, so hiding never pays.
    - [x] Run o1 seed 0 at 90M steps (`runs/sim_options_o1_s0/at_90M.pt`), strict seat-neutral (timeouts count for neither side), jittered, teammates scripted v4, greedy choices (sampled in brackets): vs scripted v4 68.7% (66.0); vs the holding script 41.5% (39.8). Baselines: v4 vs v4 49.6%, hold vs v4 55.1%, v4 vs hold 38.9%, hold vs hold 28.5% (36% of holder-pair rounds time out). Mean option length 5.6-5.8 steps.
    - [x] How it wins at 90M (vs v4): advances cautiously before first contact (follows the path on 37% of steps, stops or side-steps otherwise, median 135 u/s vs the script's 210); after first contact holds (stands on 55% of steps, does not chase the last-seen position), so v4, which walks to where it last saw someone, walks into the held angle; in fights mostly the script's engage, side-stepping left while engaging on about a quarter of steps. No answer to the holder yet (full-round 1v1 from CT spawn vs the holder: 0 wins, all timeouts).
-   - [ ] Seeds 0 (job 3, to 300M) and 1 (job 1) running side by side; seed 2 after. Then the full check: both decoders, movement check, acceptance, how it wins.
+   - [x] Seed 0 at 300M (`runs/sim_options_o1_s0/latest.pt`), strict seat-neutral, greedy (sampled): vs scripted v4 68.4% (66.9); vs the holding script 45.7% (44.8). From 90M to 300M the score vs v4 stayed (68.7 -> 68.4) and vs the holder rose (41.5 -> 45.7). Mean option length 5.6-5.8 steps.
+   - [x] Seed 0 acceptance (jittered): all four pass in 1v1, 2v2, 3v3 and the probe, with 0 off-target fire steps.
+   - [!] Seed 0 movement check FAILS: greedy 80.2% wins, 19.3% timeouts; sampled 49.5% wins, 49.7% timeouts (scripted v4 98.4%). Same weakness as against the holder: against an enemy that waits out of sight it too often stops and holds instead of searching.
+   - [ ] Seeds 1 and 2 still training (three runs side by side gave more total throughput than one alone). Then the three-seed table.
 
 
 ## Sim thread: open fidelity issues
