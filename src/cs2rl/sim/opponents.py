@@ -39,7 +39,7 @@ from cs2rl.sim.scripted_teacher import (
 )
 
 HOLD_AFTER_MAX = 96  # steps (6 s)
-KINDS = ("fitted", "scripted_v2", "scripted_v1", "league", "scripted_v3", "scripted_v4", "scripted_v4_hold")
+KINDS = ("fitted", "scripted_v2", "scripted_v1", "league", "scripted_v3", "scripted_v4", "scripted_v4_hold", "scripted_v5")
 # (pitch degrees [N], yaw degrees [N], buttons [N, 12]) for observations [N, D]
 LeagueActor = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]
 
@@ -59,6 +59,7 @@ class OpponentPoolEnv(FastSimVecEnv):
             "scripted_v1": ScriptedTeacherConfig(aim_height=61.0),
             "scripted_v3": ScriptedTeacherConfig(aim_height=61.0, version=3),
             "scripted_v4": ScriptedTeacherConfig(aim_height=61.0, version=4),
+            "scripted_v5": ScriptedTeacherConfig(aim_height=61.0, version=5),
         }
         self.league: list[LeagueActor | OptionMember] = []
         self.kind = np.zeros(self.num_envs, dtype=np.int64)
@@ -124,6 +125,8 @@ class OpponentPoolEnv(FastSimVecEnv):
         self.controlled[:, 0] = 1
         v4, hold, lg_kind = KINDS.index("scripted_v4"), KINDS.index("scripted_v4_hold"), KINDS.index("league")
         option_member = np.array([isinstance(m, OptionMember) for m in self.league], dtype=bool)
+        # The scripted version that executes each league member's options (4 for low-level members, unused).
+        member_version = np.array([getattr(m, "executor_version", 4) for m in self.league] or [4], dtype=np.uint8)
         step_now = self.globals[:, GF["step"]]
         counts = in_view_counts(self) if self.rust_executor and option_member.any() else None
         # Option-policy league members choose where their player is at a decision point.
@@ -152,15 +155,19 @@ class OpponentPoolEnv(FastSimVecEnv):
             self.ctrl.reset_slot(j, np.flatnonzero(~by_option))
             options = self.ctrl.options(j)
             options["move"][(driver[:, j] == hold) & (step_now >= self.hold_after)] = MOVE_STOP
+            ver = np.full(self.num_envs, 4, dtype=np.uint8)
+            ver[by_option] = member_version[self.member[by_option]]
             if self.rust_executor:
-                version[executed, j] = 4
+                version[executed, j] = ver[executed]
                 for key in opts:
                     opts[key][:, j] = options[key]
             else:
-                act = scripted_action_for_slot(self, j, self._cfgs["scripted_v4"], options)
-                self._d_pitch[executed, j] = act["delta_pitch"][executed]
-                self._d_yaw[executed, j] = act["delta_yaw"][executed]
-                self._buttons[executed, j] = act["buttons"][executed] >= 0.5
+                for v in np.unique(ver[executed]):
+                    m = executed & (ver == v)
+                    act = scripted_action_for_slot(self, j, ScriptedTeacherConfig(aim_height=61.0, version=int(v)), options)
+                    self._d_pitch[m, j] = act["delta_pitch"][m]
+                    self._d_yaw[m, j] = act["delta_yaw"][m]
+                    self._buttons[m, j] = act["buttons"][m] >= 0.5
             self.ctrl.advance(j)
         executed_any = np.zeros(driver.shape, dtype=bool)
         for j, _, executed in executed_slots:

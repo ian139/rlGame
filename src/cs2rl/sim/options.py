@@ -145,8 +145,9 @@ class OptionPolicy(nn.Module):
 class OptionMember:
     """A frozen option policy as an opponent or teammate in `OpponentPoolEnv` (it samples its choices)."""
 
-    def __init__(self, policy: OptionPolicy, device: torch.device, greedy: bool = False) -> None:
+    def __init__(self, policy: OptionPolicy, device: torch.device, greedy: bool = False, executor_version: int | None = None) -> None:
         self.policy, self.device, self.greedy = policy.eval(), device, greedy
+        self.executor_version = int(executor_version or getattr(policy, "executor_version", 4))
 
     @torch.no_grad()
     def choose(self, obs: np.ndarray, extra: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -161,11 +162,13 @@ def save_option_policy(path, policy: OptionPolicy, **meta) -> None:
 
 
 def load_option_policy(path, device: torch.device | str = "cpu") -> OptionPolicy:
+    """The policy, with `executor_version` (the scripted version that executes its options; 4 for checkpoints that predate the field)."""
     ckpt = torch.load(path, map_location=device, weights_only=False)
     if ckpt.get("kind") != "options":
         raise ValueError(f"{path} is not an option-policy checkpoint")
     policy = OptionPolicy()
     policy.load_state_dict(ckpt["policy"])
+    policy.executor_version = int(ckpt.get("executor_version", 4))
     return policy.to(device).eval()
 
 
@@ -184,7 +187,7 @@ class EgoOptionDriver:
         from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig
 
         self.env, self.policy, self.device, self.greedy = env, policy, device, greedy
-        self.cfg = ScriptedTeacherConfig(aim_height=61.0, version=4)
+        self.cfg = ScriptedTeacherConfig(aim_height=61.0, version=getattr(policy, "executor_version", 4) if policy is not None else 4)
         min_steps = env.ctrl.min_steps if hasattr(env, "ctrl") else 6
         self.ctrl = OptionController(env.num_envs, env.max_players, min_steps=min_steps)
         self.hold_after_max = hold_after_max

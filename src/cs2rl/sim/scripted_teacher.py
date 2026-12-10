@@ -34,6 +34,11 @@ has already walked there and found nobody; else the scenario's enemy spawn point
 a fixed list of map points (A site, B site, mid, CT spawn, T spawn), moving on each time one
 is reached. Everything it does follows from what a player knows.
 
+Version 5 is version 4 that counter-strafes in a fight: while faster than the fire gate it
+presses the keys opposite to its horizontal velocity, so it is under the gate in 2 steps
+instead of 4. The sim's braking matches 28 live counter-strafe reversals (same step under the
+gate in 93%). Only when movement is left to the script: a side-step a policy chose is kept.
+
 Version 4 is version 3 firing as soon as it is slow enough to be accurate (73 u/s) instead
 of almost stopped (30 u/s). A learned agent found the earlier shot; the looser gate takes
 the script from 50% to 62% against version 2 with both seats averaged.
@@ -89,8 +94,9 @@ class ScriptedTeacherConfig:
     # Version 4: the game adds no movement inaccuracy below 34% of the weapon's top speed (73 u/s
     # for the AK-47, 76.5 for the M4A4), so there is nothing to gain from waiting longer.
     fire_max_speed_v4: float = 73.0
-    # Experiment (off): in a fight, while faster than the fire gate, press the keys opposite to the
-    # horizontal velocity to stop in about 2 steps instead of 4 (counter-strafing).
+    # In a fight, while faster than the fire gate, press the keys opposite to the horizontal
+    # velocity to stop in about 2 steps instead of 4 (counter-strafing). On from version 5;
+    # this flag turns it on for earlier versions (experiments).
     counter_strafe: bool = False
     counter_strafe_min_speed: float = 40.0
     fire_max_turn_deg: float = 8.0  # no shot on the step of a larger turn: flick, then fire (version 2)
@@ -274,11 +280,14 @@ def scripted_action_arrays(
         for key, on in ((FORWARD, np.cos(away) > 0.38), (BACK, np.cos(away) < -0.38), (LEFT, np.sin(away) > 0.38), (RIGHT, np.sin(away) < -0.38)):
             buttons[back & ~has_target & on, key] = 1.0
         buttons[np.asarray(options.get("hold_fire", np.zeros(b, dtype=bool))), FIRE] = 0.0
-    if v2 and cfg.counter_strafe:
+    if v2 and (cfg.counter_strafe or cfg.version >= 5):
         yaw = np.radians(me[:, PF["yaw"]])
         vx, vy = me[:, PF["vel"]], me[:, PF["vel"] + 1]
         fwd, left = vx * np.cos(yaw) + vy * np.sin(yaw), -vx * np.sin(yaw) + vy * np.cos(yaw)
-        braking = has_target & (np.hypot(vx, vy) > cfg.fire_max_speed)
+        gate = cfg.fire_max_speed_v4 if cfg.version >= 4 else cfg.fire_max_speed
+        braking = has_target & (np.hypot(vx, vy) > gate)
+        if options is not None and "move" in options:  # a movement option the policy chose stays in force
+            braking &= np.asarray(options["move"]) == MOVE_SCRIPT
         m = cfg.counter_strafe_min_speed
         buttons[braking, :4] = 0.0
         buttons[braking & (fwd > m), BACK] = 1.0
@@ -369,12 +378,12 @@ def scripted_action_for_slot(
 
 # The configurations the Rust executor (`SimCore.scripted_actions`, rust/cs2sim_core/src/script.rs)
 # implements: the ones training rollouts use. `scripted_action_arrays` stays the reference.
-RUST_VERSIONS = {ScriptedTeacherConfig(aim_height=61.0, version=v): v for v in (1, 2, 3, 4)}
+RUST_VERSIONS = {ScriptedTeacherConfig(aim_height=61.0, version=v): v for v in (1, 2, 3, 4, 5)}
 
 
 def rust_version(cfg: ScriptedTeacherConfig) -> int:
     if cfg not in RUST_VERSIONS:
-        raise ValueError(f"the Rust executor implements ScriptedTeacherConfig(aim_height=61.0, version=1..4) only, got {cfg}")
+        raise ValueError(f"the Rust executor implements ScriptedTeacherConfig(aim_height=61.0, version=1..5) only, got {cfg}")
     return RUST_VERSIONS[cfg]
 
 

@@ -64,6 +64,7 @@ def main() -> None:
     ap.add_argument("--max-env-steps", type=float, default=300e6)
     ap.add_argument("--min-steps", type=int, default=6, help="an option holds at least this many steps unless an event ends it")
     ap.add_argument("--opponents", default="scripted_v4:0.25,scripted_v4_hold:0.2,scripted_v2:0.05,fitted:0.05,league:0.45")
+    ap.add_argument("--executor-version", type=int, default=4, choices=[4, 5], help="scripted version that executes the options (5 = with counter-strafing); stored in the checkpoints")
     ap.add_argument("--route-cache", action="store_true", help="reuse each player's A* path while its end nodes are unchanged (exact, about 2x faster steps; needs a crate built with it)")
     ap.add_argument("--hold-start-share", type=float, default=0.0, help="share of holding opponents that hold from the first step")
     ap.add_argument("--search-weight", type=int, default=0, help="add SEARCH_TRAIN_SCENARIOS (enemy holds from the start) once each, with every other scenario repeated this many times; 0 = off")
@@ -112,7 +113,7 @@ def main() -> None:
         # Scenario weights by repetition: the base set `search_weight` times, each search scenario once.
         env.core.set_allowed_scenarios(list(range(len(base))) * args.search_weight + list(range(len(base), len(scenarios))))
     fingerprint = compute_fingerprint(env.max_players, "legal", True, nav_hint=2, aim_hint=2)
-    executor = ScriptedTeacherConfig(aim_height=61.0, version=4)
+    executor = ScriptedTeacherConfig(aim_height=61.0, version=args.executor_version)
 
     def ego_view() -> np.ndarray:
         return in_view_counts(env)[:, 0] if args.rust_executor else in_view_count(env, 0, executor)
@@ -140,7 +141,7 @@ def main() -> None:
         return net
 
     def refresh_league() -> None:
-        env.set_league(fixed + [OptionMember(frozen(s), league_device) for s in snaps])
+        env.set_league(fixed + [OptionMember(frozen(s), league_device, executor_version=args.executor_version) for s in snaps])
 
     update = env_steps = 0
     minutes_before = 0.0
@@ -161,7 +162,9 @@ def main() -> None:
     def save_state() -> None:
         torch.save({"policy": policy.state_dict(), "opt": opt.state_dict(), "update": update, "env_steps": env_steps, "league": snaps,
                     "minutes": minutes_before + (time.time() - start) / 60}, state_path)  # fmt: skip
-        save_option_policy(out / "latest.pt", policy, obs_dim=env.obs_dim, obs_fingerprint=fingerprint, update=update, env_steps=env_steps)
+        save_option_policy(
+            out / "latest.pt", policy, obs_dim=env.obs_dim, obs_fingerprint=fingerprint, update=update, env_steps=env_steps, executor_version=args.executor_version
+        )
 
     b, t = args.num_envs, args.rollout
     buf = {

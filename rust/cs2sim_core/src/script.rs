@@ -1,4 +1,4 @@
-//! Scripted sim teacher (versions 1-4) as used to drive players in training rollouts: a port
+//! Scripted sim teacher (versions 1-5) as used to drive players in training rollouts: a port
 //! of `scripted_action_arrays` and `enemies_in_view` in `src/cs2rl/sim/scripted_teacher.py`.
 //!
 //! The Python code stays the reference (tests compare the two). It mixes float32 and
@@ -27,6 +27,7 @@ const WALK_FACING_DEG: f32 = 45.0;
 const AIM_HEIGHT: f32 = 61.0;
 const FIRE_MAX_SPEED: f32 = 30.0;
 const FIRE_MAX_SPEED_V4: f32 = 73.0;
+const COUNTER_STRAFE_MIN_SPEED: f32 = 40.0;
 const FIRE_MAX_TURN_DEG: f64 = 8.0;
 const FOV_HALF_YAW: f64 = 53.13;
 const FOV_HALF_PITCH: f64 = 36.87;
@@ -332,6 +333,19 @@ pub fn act(players: &[f32], pmax: usize, slot: usize, version: u8, walk: V3, loo
         }
         if opts.hold_fire {
             buttons[BTN_FIRE] = false;
+        }
+        if version >= 5 && has_target && opts.mv == MOVE_SCRIPT && speed > FIRE_MAX_SPEED_V4 {
+            // Counter-strafe: the keys opposite to the horizontal velocity in the view frame (as
+            // the Python script computes it, in float32).
+            let yaw = me[PF_YAW].to_radians();
+            let (vx, vy) = (me[PF_VEL], me[PF_VEL + 1]);
+            let fwd = vx * yaw.cos() + vy * yaw.sin();
+            let left = -vx * yaw.sin() + vy * yaw.cos();
+            buttons[..4].fill(false);
+            buttons[BTN_BACK] = fwd > COUNTER_STRAFE_MIN_SPEED;
+            buttons[BTN_FORWARD] = fwd < -COUNTER_STRAFE_MIN_SPEED;
+            buttons[BTN_RIGHT] = left > COUNTER_STRAFE_MIN_SPEED;
+            buttons[BTN_LEFT] = left < -COUNTER_STRAFE_MIN_SPEED;
         }
     }
     if me[PF_ALIVE] == 0.0 {
