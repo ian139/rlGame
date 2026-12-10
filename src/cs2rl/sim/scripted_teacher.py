@@ -89,6 +89,10 @@ class ScriptedTeacherConfig:
     # Version 4: the game adds no movement inaccuracy below 34% of the weapon's top speed (73 u/s
     # for the AK-47, 76.5 for the M4A4), so there is nothing to gain from waiting longer.
     fire_max_speed_v4: float = 73.0
+    # Experiment (off): in a fight, while faster than the fire gate, press the keys opposite to the
+    # horizontal velocity to stop in about 2 steps instead of 4 (counter-strafing).
+    counter_strafe: bool = False
+    counter_strafe_min_speed: float = 40.0
     fire_max_turn_deg: float = 8.0  # no shot on the step of a larger turn: flick, then fire (version 2)
     # Half the rendered field of view (live: 106.26 x 73.74 degrees). Version 2 treats an enemy
     # as in sight only inside it.
@@ -270,6 +274,17 @@ def scripted_action_arrays(
         for key, on in ((FORWARD, np.cos(away) > 0.38), (BACK, np.cos(away) < -0.38), (LEFT, np.sin(away) > 0.38), (RIGHT, np.sin(away) < -0.38)):
             buttons[back & ~has_target & on, key] = 1.0
         buttons[np.asarray(options.get("hold_fire", np.zeros(b, dtype=bool))), FIRE] = 0.0
+    if v2 and cfg.counter_strafe:
+        yaw = np.radians(me[:, PF["yaw"]])
+        vx, vy = me[:, PF["vel"]], me[:, PF["vel"] + 1]
+        fwd, left = vx * np.cos(yaw) + vy * np.sin(yaw), -vx * np.sin(yaw) + vy * np.cos(yaw)
+        braking = has_target & (np.hypot(vx, vy) > cfg.fire_max_speed)
+        m = cfg.counter_strafe_min_speed
+        buttons[braking, :4] = 0.0
+        buttons[braking & (fwd > m), BACK] = 1.0
+        buttons[braking & (fwd < -m), FORWARD] = 1.0
+        buttons[braking & (left > m), RIGHT] = 1.0
+        buttons[braking & (left < -m), LEFT] = 1.0
     dead = me[:, PF["alive"]] == 0
     buttons[dead] = 0.0
     return {

@@ -64,6 +64,25 @@ class SliceCounter:
         return {"pitch_bin": self.space.quantize_pitch(act["delta_pitch"]), "yaw_bin": self.space.quantize_yaw(act["delta_yaw"]), "buttons": act["buttons"]}
 
 
+class CounterStrikeV4:
+    """Scripted v4 with counter-strafing in fights (`ScriptedTeacherConfig.counter_strafe`), as the ego."""
+
+    def __init__(self, env) -> None:
+        import dataclasses
+
+        from cs2rl.models.action_space import ActionSpace
+        from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig
+
+        self.env, self.space = env, ActionSpace()
+        self.cfg = dataclasses.replace(ScriptedTeacherConfig(aim_height=61.0, version=4), counter_strafe=True)
+
+    def __call__(self, obs: np.ndarray) -> dict[str, np.ndarray]:
+        from cs2rl.sim.scripted_teacher import scripted_action
+
+        act = scripted_action(self.env, self.cfg)
+        return {"pitch_bin": self.space.quantize_pitch(act["delta_pitch"]), "yaw_bin": self.space.quantize_yaw(act["delta_yaw"]), "buttons": act["buttons"]}
+
+
 COUNTERS = {"counter_slice2": (2, 2, 0), "counter_slice6": (6, 6, 0), "counter_slice2_late": (2, 2, 48), "counter_slice6_late": (6, 6, 48)}
 
 
@@ -91,7 +110,12 @@ def play(ego: str, opponent: str, n: int, steps: int, seed: int, route_cache: bo
         env = OpponentPoolEnv(cfg, {"league": 1.0}, seed=seed, teammates="scripted_v4")
         member = OptionMember(load_option_policy(opponent), torch.device("cpu"), greedy=True) if is_option_checkpoint(opponent) else es._trainer.greedy_actor(es._trainer.load_teacher(opponent, "cpu"), "cpu")
         env.set_league([member])
-    act = SliceCounter(env, *COUNTERS[ego]) if ego in COUNTERS else es.ego_actor(ego, env, torch.device("cpu"))
+    if ego == "scripted_v4_cs":
+        act = CounterStrikeV4(env)
+    elif ego in COUNTERS:
+        act = SliceCounter(env, *COUNTERS[ego])
+    else:
+        act = es.ego_actor(ego, env, torch.device("cpu"))
     obs, _ = env.reset(seed)
     p = env.max_players
     rec: list[dict] = []
