@@ -82,12 +82,17 @@ def main() -> None:
     ap.add_argument("--rust-executor", action="store_true",
                     help="scripted players and option execution in the Rust core (same actions; league members asked once per step)")
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
+    ap.add_argument("--league-device", default=None,
+                    help="device for league members (default --device); their batches are small, so cpu avoids the per-call cost of mps")
     args = ap.parse_args()
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
+    league_device = torch.device(args.league_device or args.device)
+    # Skip torch.distributions argument checks: each one syncs the GPU, and they never change a value.
+    torch.distributions.Distribution.set_default_validate_args(False)
     params = {
         ("sim", "obs_live_compat"): 1.0, ("sim", "obs_nav_hint"): 2.0, ("sim", "obs_aim_hint"): 2.0,
         ("sim", "spawn_jitter_pos"): 32.0, ("sim", "spawn_jitter_yaw"): 20.0, ("sim", "timeout_penalty"): args.timeout_reward,
@@ -120,22 +125,22 @@ def main() -> None:
 
     def load_fixed(path: str):
         try:
-            return OptionMember(load_option_policy(path, device), device)
+            return OptionMember(load_option_policy(path, league_device), league_device)
         except ValueError:
-            return _trainer.greedy_actor(_trainer.load_teacher(path, device), device)
+            return _trainer.greedy_actor(_trainer.load_teacher(path, league_device), league_device)
 
     fixed = [load_fixed(p) for p in args.fixed_league]
     snaps: list[dict] = []
 
     def frozen(state: dict) -> OptionPolicy:
-        net = copy.deepcopy(policy).eval()
+        net = copy.deepcopy(policy).to(league_device).eval()
         net.load_state_dict(state)
         for prm in net.parameters():
             prm.requires_grad_(False)
         return net
 
     def refresh_league() -> None:
-        env.set_league(fixed + [OptionMember(frozen(s), device) for s in snaps])
+        env.set_league(fixed + [OptionMember(frozen(s), league_device) for s in snaps])
 
     update = env_steps = 0
     minutes_before = 0.0
