@@ -284,6 +284,8 @@ Why: the policy pretraining used very little data. Observed on Unity 2026-12-08:
    - [x] Search sets (fast-sim `fe55f2e`, `cs2rl.sim.scenarios`): SEARCH_TRAIN (8 1v1s, enemy holds where it spawns) and SEARCH_HELDOUT (6 1v1s, only evaluated); no position shared between them or with the movement check. All 14 checked: walkable, out of sight at spawn. Scripted references on the held-out set (fitted bot holding at its spawn): 82.0% wins, 13.5% timeouts. Two training scenarios are hard for the script too (wins 42% and 30%, the rest timeouts).
    - [x] o1 seed 0 on the held-out search set: greedy 51.6% wins, 47.7% timeouts; sampled 20.3% / 78.9%. Confirms the movement-check failure on unseen positions.
    - [ ] Recipe o2 (one change, "more search pressure", coordinator agreed): holder share 20% -> 35% with half of the holders holding from the first step, plus SEARCH_TRAIN at about 12% of episodes (base scenarios weighted 4x). Movement check and SEARCH_HELDOUT stay out of training. Seed 0 started alongside o1 seeds 1-2 (`runs/sim_options_o2_s0`).
+   - [x] o2 seed 0 at 300M (`runs/sim_options_o2_s0`, Mac), greedy (sampled): vs scripted v4 68.5% (69.4); vs the holder 46.4% (45.6); acceptance all pass; movement check 71.1% wins / 28.9% timeouts (50.5 / 48.4); held-out search set 75.3% / 18.0% (68.8 / 24.0); option length 5.6-5.8. Against o1's three-seed means: fight unchanged (67.5 / 44.4), held-out search 39.2 -> 75.3 (scripted 82.0), movement check 56.5 -> 71.1 (scripted 98.4). The search pressure carries to unseen positions; the holder is still not beaten. Seeds 1-2 on Unity.
+   - [x] Path cache merged into fast-sim (no Mac run was active); crate rebuilt; 38 sim tests pass; v11 fingerprint unchanged.
 
 
 ## Sim thread: open fidelity issues
