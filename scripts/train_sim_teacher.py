@@ -469,7 +469,9 @@ def main() -> None:
         # Envs handed to a perturbed actor for this whole rollout (none while imitating).
         pert_env = torch.rand(b, device=device) < args.perturb_frac
         for i in range(t):
-            obs = torch.from_numpy(obs_np).to(device)
+            # A copy: on CPU `from_numpy(...).to("cpu")` would share memory with the env's observation
+            # buffer, which `env.step` overwrites in place before this step is stored.
+            obs = torch.tensor(obs_np, device=device)
             ego_team = env.globals[:, GF["ego_team"]].copy()
             cs = torch.from_numpy(critic_state(env)).to(device) if critic_dim else None
             with torch.no_grad():

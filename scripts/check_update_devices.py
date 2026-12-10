@@ -50,7 +50,7 @@ def collect(policy, n: int, t: int, seed: int) -> dict[str, torch.Tensor]:
         alive = env.players[:, 0, PF["alive"]] > 0
         due = ctrl.decision_points(env, 0, in_view_count(env, 0, executor)) & alive
         extra = ctrl.extras(0, due)
-        obs, ex = torch.from_numpy(obs_np), torch.from_numpy(extra)
+        obs, ex = torch.tensor(obs_np), torch.from_numpy(extra)  # a copy: env.step overwrites obs_np in place
         with torch.no_grad():
             m, e, tg, logp, val = policy.act(obs, ex)
         idx = np.flatnonzero(due)

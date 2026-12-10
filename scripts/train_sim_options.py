@@ -187,7 +187,9 @@ def main() -> None:
             alive = env.players[:, 0, PF["alive"]] > 0
             due = ctrl.decision_points(env, 0, ego_view()) & alive
             extra = ctrl.extras(0, due)
-            obs = torch.from_numpy(obs_np).to(device)
+            # A copy: on CPU `from_numpy(...).to("cpu")` would share memory with the env's observation
+            # buffer, which `env.step` overwrites in place before this step is stored.
+            obs = torch.tensor(obs_np, device=device)
             ex = torch.from_numpy(extra).to(device)
             with torch.no_grad():
                 m, e, tg, logp, val = policy.act(obs, ex)
