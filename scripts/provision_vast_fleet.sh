@@ -109,7 +109,13 @@ PYTHONPATH=src .venv/bin/python -m cs2rl.sim.fingerprint --show --max-players 6
 '
 
 echo "=== [4/6] Stream Steam auth backup over SSH stdin (no tarball saved on remote) ==="
-ssh "${SSH_OPTS[@]}" "root@${HOST}" 'mkdir -p /home/user && tar -xzf - -C /home/user && chown -R user:users /home/user/.steam /home/user/.local 2>/dev/null || true' < "${STEAM_AUTH_LOCAL}"
+# SKIP_STEAM_AUTH_RESTORE=1 when Steam is already signed in on the box (e.g. signed in by hand
+# because the saved session was refused): restoring would overwrite the live session's files.
+if [[ "${SKIP_STEAM_AUTH_RESTORE:-0}" == "1" ]]; then
+  echo "Skipping the Steam auth restore (SKIP_STEAM_AUTH_RESTORE=1)"
+else
+  ssh "${SSH_OPTS[@]}" "root@${HOST}" 'mkdir -p /home/user && tar -xzf - -C /home/user && chown -R user:users /home/user/.steam /home/user/.local 2>/dev/null || true' < "${STEAM_AUTH_LOCAL}"
+fi
 
 echo "=== [5/6] Install CS2 + Metamod + CounterStrikeSharp + CS2RLBridge (if missing), start Steam + HUD-free fleet ==="
 ssh "${SSH_OPTS[@]}" "root@${HOST}" "set -euo pipefail
