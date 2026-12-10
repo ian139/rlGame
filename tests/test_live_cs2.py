@@ -4576,4 +4576,7 @@ def test_eval_aim_behaviour_turn_toward_ang_red_and_ttfs(tmp_path: Path, monkeyp
     expected_red = 1.0 - abs(10.0 - float(yaw_c[toward_bin])) / 10.0
     assert ev["ang_red_vis"] == pytest.approx(expected_red, abs=1e-6)
     assert ev["ttfs_steps"] == [2]
+    # Fire sent on every step from the third (the scenario's own step limit sets the length).
+    n = int(ev["total_steps"])
+    assert n > 2 and ev["fire_rate_vis"] == pytest.approx((n - 2) / n)
     assert ev["vis_episodes_no_shot"] == 0

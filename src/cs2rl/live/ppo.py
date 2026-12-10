@@ -2654,6 +2654,8 @@ class OnlinePPOTrainer:
             first_vis_step: dict[int, int] = {}
             ttfs_steps: list[int] = []
             vis_eps_no_shot = 0
+            fired_vis: list[float] = []
+            fired_novis: list[float] = []
             fired_ep: dict[int, bool] = {}
             t0 = time.perf_counter()
 
@@ -2699,6 +2701,7 @@ class OnlinePPOTrainer:
                     turn_y = float(self.action_space.yaw_centers[int(actions[bi]["yaw_bin"])])
                     (vis_abs_dy if vis_t.enemy_los else novis_abs_dy).append(abs(turn_y))
                     fire_now = bool(float(np.asarray(actions[bi]["buttons"])[_FIRE_BTN_INDEX]) > 0.5)
+                    (fired_vis if vis_t.enemy_los else fired_novis).append(1.0 if fire_now else 0.0)
                     if vis_t.enemy_los:
                         first_vis_step.setdefault(w, step_i)
                         err_p = float(vis_t.target_delta_pitch)
@@ -2835,6 +2838,9 @@ class OnlinePPOTrainer:
                     float(np.mean(turn_toward)) if turn_toward else float("nan")
                 ),
                 "ang_red_vis": float(np.mean(ang_red)) if ang_red else float("nan"),
+                # Fraction of frames on which fire was actually sent (after the fire threshold).
+                "fire_rate_vis": float(np.mean(fired_vis)) if fired_vis else float("nan"),
+                "fire_rate_novis": float(np.mean(fired_novis)) if fired_novis else float("nan"),
                 "ttfs_steps_median": (
                     float(np.median(ttfs_steps)) if ttfs_steps else float("nan")
                 ),

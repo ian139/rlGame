@@ -889,6 +889,8 @@ def main() -> None:
                             "fire_p_teammate_only": float(
                                 res.get("fire_p_teammate_only", float("nan"))
                             ),
+                            "fire_rate_vis": float(res.get("fire_rate_vis", float("nan"))),
+                            "fire_rate_novis": float(res.get("fire_rate_novis", float("nan"))),
                         }
                     )
                     if "ttfs_steps" in res:
@@ -917,7 +919,14 @@ def main() -> None:
             ab["aux_means"] = {
                 arm: {
                     k: float(np.nanmean([row[k] for row in aux_stats[arm]]))
-                    for k in ("fire_p_vis", "fire_p_novis", "hm_loc_err_patches", "fire_p_teammate_only")
+                    for k in (
+                        "fire_p_vis",
+                        "fire_p_novis",
+                        "hm_loc_err_patches",
+                        "fire_p_teammate_only",
+                        "fire_rate_vis",
+                        "fire_rate_novis",
+                    )
                 }
                 for arm in ("A", "B")
             }
