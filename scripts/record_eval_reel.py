@@ -1323,21 +1323,32 @@ def _build_prev_action_single(
 
 
 def decode_reel_action(
-    last_out: Mapping[str, torch.Tensor], args: argparse.Namespace
+    last_out: Mapping[str, torch.Tensor],
+    args: argparse.Namespace,
+    pitch_centers: torch.Tensor | None = None,
+    yaw_centers: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Decode one action with the same functions as PPO/DAgger gate evals (`cs2rl.live.ppo`).
 
     Default path is `decode_eval_action` (greedy or sampled aim, buttons at 0.5, fire at
     `--fire-threshold`, combat heads masked). `--stochastic-buttons` or `--no-mask-combat-only`
     fall back to `sample_factorized_action`, so the masked-button set always comes from ppo.py.
+    `--aim-mode expected` (the bin nearest the expected angle, as `eval_ab --aim-mode-a expected`)
+    needs the action space's bin centres and the default path.
     """
+    aim_mode = str(getattr(args, "aim_mode", "argmax"))
     if not args.stochastic_buttons and args.mask_combat_only:
         act = decode_eval_action(
             last_out,
             aim_deterministic=bool(args.deterministic_aim),
             aim_temperature=float(args.aim_temperature),
             fire_threshold=float(args.fire_threshold),
+            aim_mode=aim_mode,
+            pitch_centers=pitch_centers,
+            yaw_centers=yaw_centers,
         )
+    elif aim_mode != "argmax":
+        raise ValueError("--aim-mode expected needs the default decoder (no --stochastic-buttons)")
     else:
         act, _ = sample_factorized_action(
             last_out,
@@ -1582,7 +1593,7 @@ def record_eval_reel(args: argparse.Namespace) -> Path:
                     )
 
                 last_out = {k: v[:, -1] for k, v in out.items()}
-                action = decode_reel_action(last_out, args)
+                action = decode_reel_action(last_out, args, pitch_centers_t, yaw_centers_t)
                 buttons_np = action["buttons"]
 
                 # Policy telemetry
@@ -1980,6 +1991,12 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=EVAL_AIM_TEMPERATURE,
         help="Aim sampling temperature with --no-deterministic-aim (default: ppo eval value).",
+    )
+    parser.add_argument(
+        "--aim-mode",
+        choices=["argmax", "expected"],
+        default="argmax",
+        help="Aim decoder: greedy bin (default) or the bin nearest the expected angle, as eval_ab.",
     )
     parser.add_argument(
         "--fire-threshold",
