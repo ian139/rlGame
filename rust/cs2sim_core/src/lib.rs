@@ -7,6 +7,7 @@ pub mod math;
 pub mod movement;
 pub mod nav;
 pub mod rng;
+pub mod script;
 pub mod world;
 
 #[cfg(feature = "python")]

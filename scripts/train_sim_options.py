@@ -42,11 +42,12 @@ from cs2rl.sim.options import (
     OptionMember,
     OptionPolicy,
     in_view_count,
+    in_view_counts,
     load_option_policy,
     save_option_policy,
 )
 from cs2rl.sim.scenarios import EVAL_V2_SCENARIOS, FULL_ROUND_SCENARIOS, SEARCH_TRAIN_SCENARIOS
-from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, scripted_action
+from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, scripted_action, scripted_action_rust
 
 _spec = importlib.util.spec_from_file_location("train_sim_teacher", Path(__file__).with_name("train_sim_teacher.py"))
 _trainer = importlib.util.module_from_spec(_spec)
@@ -78,13 +79,20 @@ def main() -> None:
     ap.add_argument("--ent-coef", type=float, default=0.01)
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--rust-executor", action="store_true",
+                    help="scripted players and option execution in the Rust core (same actions; league members asked once per step)")
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
+    ap.add_argument("--league-device", default=None,
+                    help="device for league members (default --device); their batches are small, so cpu avoids the per-call cost of mps")
     args = ap.parse_args()
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
+    league_device = torch.device(args.league_device or args.device)
+    # Skip torch.distributions argument checks: each one syncs the GPU, and they never change a value.
+    torch.distributions.Distribution.set_default_validate_args(False)
     params = {
         ("sim", "obs_live_compat"): 1.0, ("sim", "obs_nav_hint"): 2.0, ("sim", "obs_aim_hint"): 2.0,
         ("sim", "spawn_jitter_pos"): 32.0, ("sim", "spawn_jitter_yaw"): 20.0, ("sim", "timeout_penalty"): args.timeout_reward,
@@ -98,7 +106,7 @@ def main() -> None:
     shares = {k: float(v) for k, v in (item.split(":") for item in args.opponents.split(","))}
     env = OpponentPoolEnv(
         cfg, shares, teammates="scripted_v4", seed=args.seed, option_min_steps=args.min_steps,
-        hold_start_share=args.hold_start_share, search_scenarios=tuple(s.name for s in search),
+        hold_start_share=args.hold_start_share, search_scenarios=tuple(s.name for s in search), rust_executor=args.rust_executor,
     )  # fmt: skip
     if search:
         # Scenario weights by repetition: the base set `search_weight` times, each search scenario once.
@@ -106,27 +114,33 @@ def main() -> None:
     fingerprint = compute_fingerprint(env.max_players, "legal", True, nav_hint=2, aim_hint=2)
     executor = ScriptedTeacherConfig(aim_height=61.0, version=4)
 
+    def ego_view() -> np.ndarray:
+        return in_view_counts(env)[:, 0] if args.rust_executor else in_view_count(env, 0, executor)
+
+    def ego_action() -> dict[str, np.ndarray]:
+        return (scripted_action_rust if args.rust_executor else scripted_action)(env, executor, ctrl.options(0))
+
     policy = OptionPolicy().to(device)
     opt = torch.optim.Adam(policy.parameters(), lr=args.lr, eps=1e-5)
 
     def load_fixed(path: str):
         try:
-            return OptionMember(load_option_policy(path, device), device)
+            return OptionMember(load_option_policy(path, league_device), league_device)
         except ValueError:
-            return _trainer.greedy_actor(_trainer.load_teacher(path, device), device)
+            return _trainer.greedy_actor(_trainer.load_teacher(path, league_device), league_device)
 
     fixed = [load_fixed(p) for p in args.fixed_league]
     snaps: list[dict] = []
 
     def frozen(state: dict) -> OptionPolicy:
-        net = copy.deepcopy(policy).eval()
+        net = copy.deepcopy(policy).to(league_device).eval()
         net.load_state_dict(state)
         for prm in net.parameters():
             prm.requires_grad_(False)
         return net
 
     def refresh_league() -> None:
-        env.set_league(fixed + [OptionMember(frozen(s), device) for s in snaps])
+        env.set_league(fixed + [OptionMember(frozen(s), league_device) for s in snaps])
 
     update = env_steps = 0
     minutes_before = 0.0
@@ -168,7 +182,7 @@ def main() -> None:
         decisions = option_steps = 0
         for i in range(t):
             alive = env.players[:, 0, PF["alive"]] > 0
-            due = ctrl.decision_points(env, 0, in_view_count(env, 0, executor)) & alive
+            due = ctrl.decision_points(env, 0, ego_view()) & alive
             extra = ctrl.extras(0, due)
             obs = torch.from_numpy(obs_np).to(device)
             ex = torch.from_numpy(extra).to(device)
@@ -179,7 +193,7 @@ def main() -> None:
                 ctrl.choose(0, idx, m.cpu().numpy()[idx], e.cpu().numpy()[idx], tg.cpu().numpy()[idx])
             decisions += len(idx)
             option_steps += int(alive.sum())
-            action = scripted_action(env, executor, ctrl.options(0))
+            action = ego_action()
             ctrl.advance(0)
             ego_team = env.globals[:, GF["ego_team"]].copy()
             kind = env.kind.copy()
@@ -200,7 +214,7 @@ def main() -> None:
         env_steps += t * b
         with torch.no_grad():
             alive = env.players[:, 0, PF["alive"]] > 0
-            due_next = ctrl.decision_points(env, 0, in_view_count(env, 0, executor)) & alive
+            due_next = ctrl.decision_points(env, 0, ego_view()) & alive
             _, _, _, last_val = policy.dists(torch.from_numpy(obs_np).to(device), torch.from_numpy(ctrl.extras(0, due_next)).to(device))
             adv = torch.zeros((t, b), device=device)
             gae = torch.zeros(b, device=device)

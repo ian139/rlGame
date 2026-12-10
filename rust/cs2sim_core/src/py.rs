@@ -8,7 +8,10 @@ use numpy::{PyReadonlyArrayDyn, PyReadwriteArrayDyn};
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 
+use rayon::prelude::*;
+
 use crate::combat;
+use crate::script;
 use crate::env::{self, Actions, BatchEnv, Scenario, Spawn, StepOut};
 use crate::math::v3;
 use crate::world::World;
@@ -30,6 +33,8 @@ type RoU8<'py> = PyReadonlyArrayDyn<'py, u8>;
 type RwF<'py> = PyReadwriteArrayDyn<'py, f32>;
 type RwU8<'py> = PyReadwriteArrayDyn<'py, u8>;
 type RwI32<'py> = PyReadwriteArrayDyn<'py, i32>;
+type RoI64<'py> = PyReadonlyArrayDyn<'py, i64>;
+type RwI64<'py> = PyReadwriteArrayDyn<'py, i64>;
 
 #[pymethods]
 impl SimCore {
@@ -271,6 +276,51 @@ impl SimCore {
             return Err(PyValueError::new_err("slot out of range"));
         }
         py.detach(|| env.slot_aim_points(slot, first, o));
+        Ok(())
+    }
+
+    /// See `BatchEnv::scripted_actions`. `players` float32 `[B, P, PLAYER_FEATS]` (the buffer
+    /// this core wrote); `version`, `hold_fire` uint8 and `moves`, `target_rank` int64, all
+    /// `[B, P]`; `yaw_centers`, `pitch_centers` the action space's float32 bin centres.
+    /// Writes `d_pitch`, `d_yaw` float32 `[B, P]` and `buttons` uint8 `[B, P, 12]` where `version > 0`.
+    #[allow(clippy::too_many_arguments)]
+    fn scripted_actions(
+        &self, py: Python<'_>, players: RoF<'_>, version: RoU8<'_>, moves: RoI64<'_>, hold_fire: RoU8<'_>, target_rank: RoI64<'_>,
+        yaw_centers: RoF<'_>, pitch_centers: RoF<'_>, mut d_pitch: RwF<'_>, mut d_yaw: RwF<'_>, mut buttons: RwU8<'_>,
+    ) -> PyResult<()> {
+        let (b, p) = (self.env.num_envs(), self.env.pmax);
+        let (pl, ver, mv, hold, rank) = (players.as_slice()?, version.as_slice()?, moves.as_slice()?, hold_fire.as_slice()?, target_rank.as_slice()?);
+        want("players", pl.len(), b * p * env::PLAYER_FEATS)?;
+        for (name, n) in [("version", ver.len()), ("moves", mv.len()), ("hold_fire", hold.len()), ("target_rank", rank.len())] {
+            want(name, n, b * p)?;
+        }
+        let bins = script::Bins::new(yaw_centers.as_slice()?, pitch_centers.as_slice()?);
+        if bins.yaw.len() < 2 || bins.pitch.len() < 2 {
+            return Err(PyValueError::new_err("bin centres need at least two non-negative values"));
+        }
+        let (dp, dy, bt) = (d_pitch.as_slice_mut()?, d_yaw.as_slice_mut()?, buttons.as_slice_mut()?);
+        want("d_pitch", dp.len(), b * p)?;
+        want("d_yaw", dy.len(), b * p)?;
+        want("buttons", bt.len(), b * p * env::NUM_BUTTONS)?;
+        let env = &self.env;
+        py.detach(|| env.scripted_actions(pl, ver, mv, hold, rank, &bins, dp, dy, bt));
+        Ok(())
+    }
+
+    /// Per (env, slot): living enemies in that player's own view (`script::in_view_count`),
+    /// from `players` float32 `[B, P, PLAYER_FEATS]`, into int64 `out` `[B, P]`.
+    fn in_view_counts(&self, py: Python<'_>, players: RoF<'_>, mut out: RwI64<'_>) -> PyResult<()> {
+        let (b, p) = (self.env.num_envs(), self.env.pmax);
+        let (pl, o) = (players.as_slice()?, out.as_slice_mut()?);
+        want("players", pl.len(), b * p * env::PLAYER_FEATS)?;
+        want("out", o.len(), b * p)?;
+        py.detach(|| {
+            pl.par_chunks(p * env::PLAYER_FEATS).zip(o.par_chunks_mut(p)).for_each(|(rows, out)| {
+                for (s, c) in out.iter_mut().enumerate() {
+                    *c = script::in_view_count(rows, p, s);
+                }
+            })
+        });
         Ok(())
     }
 

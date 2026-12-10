@@ -352,6 +352,59 @@ def scripted_action_for_slot(
     return scripted_action_arrays(players, los, walk, cfg, look, aim, options)
 
 
+# The configurations the Rust executor (`SimCore.scripted_actions`, rust/cs2sim_core/src/script.rs)
+# implements: the ones training rollouts use. `scripted_action_arrays` stays the reference.
+RUST_VERSIONS = {ScriptedTeacherConfig(aim_height=61.0, version=v): v for v in (1, 2, 3, 4)}
+
+
+def rust_version(cfg: ScriptedTeacherConfig) -> int:
+    if cfg not in RUST_VERSIONS:
+        raise ValueError(f"the Rust executor implements ScriptedTeacherConfig(aim_height=61.0, version=1..4) only, got {cfg}")
+    return RUST_VERSIONS[cfg]
+
+
+def scripted_actions_rust(
+    env: FastSimVecEnv, version: np.ndarray, d_pitch: np.ndarray, d_yaw: np.ndarray, buttons: np.ndarray,
+    options: dict[str, np.ndarray] | None = None,
+) -> None:  # fmt: skip
+    """`scripted_action_for_slot` for every (env, slot) with `version[b, s]` above 0, in one Rust call.
+
+    `version` `[B, P]` is the script version per player (0 = not scripted); `options` holds
+    `move`, `hold_fire` and `target_rank` as `[B, P]` arrays (used from version 2 on; none =
+    the script's own). Writes `d_pitch`, `d_yaw` (float32 `[B, P]`) and `buttons` (uint8
+    `[B, P, 12]`, 0/1) for those players only.
+    """
+    shape = (env.num_envs, env.max_players)
+    options = options or {}
+    env.core.scripted_actions(
+        env.players, np.ascontiguousarray(version, dtype=np.uint8),
+        np.ascontiguousarray(options.get("move", np.zeros(shape, dtype=np.int64)), dtype=np.int64),
+        np.ascontiguousarray(options.get("hold_fire", np.zeros(shape, dtype=bool)), dtype=np.uint8),
+        np.ascontiguousarray(options.get("target_rank", np.zeros(shape, dtype=np.int64)), dtype=np.int64),
+        _SPACE.yaw_centers, _SPACE.pitch_centers, d_pitch, d_yaw, buttons,
+    )  # fmt: skip
+
+
+def scripted_action_rust(env: FastSimVecEnv, cfg: ScriptedTeacherConfig, options: dict[str, np.ndarray] | None = None) -> dict[str, np.ndarray]:
+    """`scripted_action` (the ego, version 2 on) through the Rust executor: the same delta and button arrays."""
+    if rust_version(cfg) < 2:
+        raise ValueError("the ego's version 1 walks by ego_waypoints; use scripted_action")
+    b, p = env.num_envs, env.max_players
+    version = np.zeros((b, p), dtype=np.uint8)
+    version[:, 0] = cfg.version
+    full = None
+    if options is not None:
+        full = {}
+        for key, dtype in (("move", np.int64), ("hold_fire", bool), ("target_rank", np.int64)):
+            if key in options:
+                full[key] = np.zeros((b, p), dtype=dtype)
+                full[key][:, 0] = options[key]
+    d_pitch, d_yaw = np.zeros((b, p), dtype=np.float32), np.zeros((b, p), dtype=np.float32)
+    buttons = np.zeros((b, p, 12), dtype=np.uint8)
+    scripted_actions_rust(env, version, d_pitch, d_yaw, buttons, full)
+    return {"delta_pitch": d_pitch[:, 0].copy(), "delta_yaw": d_yaw[:, 0].copy(), "buttons": buttons[:, 0].astype(np.float32)}
+
+
 class ScriptedOpponentEnv(FastSimVecEnv):
     """A duel env whose enemy (slot 1) is driven by scripted version 2 instead of the fitted bot."""
 
