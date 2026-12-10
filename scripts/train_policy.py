@@ -102,6 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--unmatched-weight", type=float, default=None)
     parser.add_argument("--use-batch-adv-stats", action="store_true")
     parser.add_argument("--aim-horizon-steps", type=int, default=None)
+    parser.add_argument("--recompress-prob", type=float, default=None)
     parser.add_argument("--outcome-weight-sidecar", default=None)
     parser.add_argument("--require-gpu-substr", default=None)
     return parser
@@ -146,6 +147,7 @@ def _collect_overrides(args: argparse.Namespace) -> dict[str, Any]:
         ("max_sample_weight", args.max_sample_weight),
         ("unmatched_weight", args.unmatched_weight),
         ("aim_horizon_steps", args.aim_horizon_steps),
+        ("recompress_prob", args.recompress_prob),
         ("outcome_weight_sidecar", args.outcome_weight_sidecar),
         ("require_gpu_substr", args.require_gpu_substr),
     )

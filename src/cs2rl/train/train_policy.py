@@ -82,6 +82,7 @@ _DEFAULT_POLICY_CONFIG: dict[str, Any] = {
         "crop_steps": None,
         "crop_mode": "event_jitter",
         "aim_horizon_steps": 1,
+        "recompress_prob": 0.0,
         "width": 448,
         "height": 252,
         "ring_shards": 2,
@@ -302,6 +303,7 @@ def resolve_policy_config(
         "ring_shards": ("sampler", "ring_shards"),
         "cache_shards": ("data", "cache_shards"),
         "aim_horizon_steps": ("data", "aim_horizon_steps"),
+        "recompress_prob": ("data", "recompress_prob"),
         "outcome_weight_sidecar": ("train", "outcome_weight_sidecar"),
         "backbone": ("model", "backbone"),
         "pretrained": ("model", "pretrained"),
@@ -2445,6 +2447,7 @@ def train_policy(
         crop_steps=crop_steps,
         crop_mode=crop_mode,
         aim_horizon_steps=aim_horizon_steps,
+        recompress_prob=float(data_cfg.get("recompress_prob", 0.0)),
     )
     val_ds = (
         PackedShardDataset(

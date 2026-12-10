@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import shutil
+import tempfile
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -25,6 +26,7 @@ import av
 import numpy as np
 import pandas as pd
 import torch
+from PIL import Image
 from torch.utils.data import Dataset, Sampler
 
 from cs2rl.data.dataset import CounterStrikeReader, WindowSpec
@@ -168,6 +170,35 @@ def _decode_mp4_frame_range(
     # Safe fallback to full decode if seek missed due to container quirk.
     all_rgb = _decode_all_mp4_rgb(mp4_path)
     return all_rgb[start_frame:end_frame].copy()
+
+
+RECOMPRESS_JPEG_Q = (30, 95)
+RECOMPRESS_H264_CRF = (18, 36)
+RECOMPRESS_H264_FRAC = 0.3
+
+
+def _recompress_clip(rgb: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Re-compress a `(T, 3, H, W)` uint8 clip with one random codec level for the whole clip.
+
+    JPEG at quality U[30, 95] per frame, or (30% of clips) an H.264 re-encode at CRF U[18, 36], so a
+    policy cannot rely on the artefacts of the single H.264 setting the shards were packed with.
+    """
+    if rng.random() < RECOMPRESS_H264_FRAC:
+        crf = int(rng.integers(RECOMPRESS_H264_CRF[0], RECOMPRESS_H264_CRF[1] + 1))
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = Path(tmp) / "clip.mp4"
+            _encode_h264_mp4(rgb, mp4, fps=16, crf=crf, preset="ultrafast", gop_size=int(rgb.shape[0]))
+            out = _decode_all_mp4_rgb(mp4)
+        if out.shape != rgb.shape:
+            raise RuntimeError(f"H.264 re-encode changed clip shape {rgb.shape} -> {out.shape}")
+        return out
+    q = int(rng.integers(RECOMPRESS_JPEG_Q[0], RECOMPRESS_JPEG_Q[1] + 1))
+    frames = []
+    for frame in rgb:
+        buf = io.BytesIO()
+        Image.fromarray(np.ascontiguousarray(frame.transpose(1, 2, 0))).save(buf, "JPEG", quality=q)
+        frames.append(np.asarray(Image.open(io.BytesIO(buf.getvalue())).convert("RGB")).transpose(2, 0, 1))
+    return np.stack(frames, axis=0)
 
 
 def _is_present_meta(val: Any) -> bool:
@@ -1034,6 +1065,7 @@ class PackedShardDataset(Dataset):
         crop_steps: int | None = None,
         crop_mode: str = "random",
         aim_horizon_steps: int = 1,
+        recompress_prob: float = 0.0,
     ):
         self.shard_root = Path(shard_dir).resolve()
         self.manifest = pd.read_parquet(self.shard_root / "manifest.parquet").reset_index(drop=True)
@@ -1043,6 +1075,9 @@ class PackedShardDataset(Dataset):
             raise ValueError(f"Unsupported crop_mode: {crop_mode!r}")
         self.crop_mode = crop_mode
         self.aim_horizon_steps = max(1, int(aim_horizon_steps))
+        self.recompress_prob = float(recompress_prob)
+        if not 0.0 <= self.recompress_prob <= 1.0:
+            raise ValueError(f"recompress_prob must be in [0, 1], got {recompress_prob}")
         self._action_space = None
         if self.aim_horizon_steps > 1:
             from cs2rl.models.action_space import ActionSpace
@@ -1160,6 +1195,13 @@ class PackedShardDataset(Dataset):
                 out["rgb"] = torch.from_numpy(crop_rgb[None, ...].copy())
         elif entry["rgb"] is not None:
             out["rgb"] = torch.from_numpy(entry["rgb"][local_i, :, tsl].copy())
+        if "rgb" in out and self.recompress_prob > 0.0:
+            rng = np.random.default_rng(int(torch.randint(0, 2**62, (1,)).item()))
+            if rng.random() < self.recompress_prob:
+                clip = out["rgb"].numpy()
+                out["rgb"] = torch.from_numpy(
+                    np.stack([_recompress_clip(clip[v], rng) for v in range(clip.shape[0])], axis=0)
+                )
         if entry["enemy_mask"] is not None:
             out["enemy_mask"] = torch.from_numpy(entry["enemy_mask"][local_i, :, tsl].copy())
         if "states" in labels:

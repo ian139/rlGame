@@ -213,6 +213,29 @@ def test_range_fetch_pack_and_lru_cache(tmp_path: Path, monkeypatch: pytest.Monk
     # 1.5 deg per 32Hz frame = 3.0 deg per 16Hz step -> 4-step sum = 12.0 deg
     assert float(h4_0["actions"]["delta_yaw"][0, 0].item()) == pytest.approx(12.0, abs=1e-3)
 
+    # Re-compression augmentation: off -> byte-identical frames; always on -> frames change, labels do not.
+    rc_off = PackedShardDataset(out_dir, crop_steps=8, crop_mode="center", recompress_prob=0.0)[0]
+    assert torch.equal(rc_off["rgb"], c0["rgb"])
+    from cs2rl.data import pack as pack_mod
+
+    calls: list[tuple[int, ...]] = []
+
+    def spy(clip: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        calls.append(clip.shape)
+        return (clip.astype(np.int16) + 1).clip(0, 255).astype(np.uint8)
+
+    monkeypatch.setattr(pack_mod, "_recompress_clip", spy)
+    rc_on = PackedShardDataset(out_dir, crop_steps=8, crop_mode="center", recompress_prob=1.0)[0]
+    assert calls == [(8, 3, 252, 448)]
+    assert rc_on["rgb"].shape == c0["rgb"].shape and rc_on["rgb"].dtype == torch.uint8
+    assert not torch.equal(rc_on["rgb"], c0["rgb"])
+    assert torch.equal(rc_on["actions"]["yaw_bin"], c0["actions"]["yaw_bin"])
+    calls.clear()
+    PackedShardDataset(out_dir, crop_steps=8, crop_mode="center", recompress_prob=0.0)[0]
+    assert calls == []
+    with pytest.raises(ValueError):
+        PackedShardDataset(out_dir, recompress_prob=1.5)
+
 
 def test_visibility_box_aux_heatmap_loss() -> None:
     cfg = VisualActionPolicyConfig(
@@ -348,3 +371,18 @@ def test_keyframe_seek_crop_exact_and_ddp_sampler(tmp_path: Path) -> None:
     # Verify balanced full stream equals union of rank slices
     full_order = list(ShardGroupedSampler(df, seed=11, ring_shards=2, balanced=True, rank=0, world_size=1))
     assert sorted(combined) == sorted(full_order)
+
+
+@pytest.mark.parametrize("h264_frac", [0.0, 1.0])
+def test_recompress_clip_codecs(monkeypatch: pytest.MonkeyPatch, h264_frac: float) -> None:
+    from cs2rl.data import pack
+
+    monkeypatch.setattr(pack, "RECOMPRESS_H264_FRAC", h264_frac)
+    rng = np.random.default_rng(3)
+    yy, xx = np.mgrid[0:64, 0:96]
+    base = np.stack([(xx * 2 + yy + 7 * t) % 256 for t in range(8)]).astype(np.uint8)
+    clip = np.repeat(base[:, None], 3, axis=1)  # (T, 3, H, W) smooth gradients
+    out = pack._recompress_clip(clip, rng)
+    assert out.shape == clip.shape and out.dtype == np.uint8
+    err = np.abs(out.astype(np.int16) - clip.astype(np.int16)).mean()
+    assert 0.0 < err < 20.0, err
