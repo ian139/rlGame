@@ -91,3 +91,35 @@ EVAL_V2_SCENARIOS: tuple[CombatScenario, ...] = (
         max_steps=320,
     ),
 )  # fmt: skip
+
+
+def _search(name: str, ego: tuple[float, float, float], enemy: tuple[float, float, float]) -> CombatScenario:
+    """A 1v1 where the ego (T) must go and find an enemy (CT) that starts out of its sight."""
+    import math
+
+    yaw = math.degrees(math.atan2(enemy[1] - ego[1], enemy[0] - ego[0]))
+    return CombatScenario(name, "duel", "de_dust2", "T", (_t(ego, yaw), _ct(enemy, yaw + 180.0)), max_steps=960)
+
+
+# Search scenarios: the enemy holds where it spawns and the ego has to find it. The two sets
+# share no position with each other or with the movement check
+# (`scripts/eval_human_prior_movement.py`): training uses SEARCH_TRAIN, SEARCH_HELDOUT is
+# only ever evaluated.
+SEARCH_TRAIN_SCENARIOS: tuple[CombatScenario, ...] = (
+    _search("search_t_spawn_to_a_site", (-1181.0, -754.0, 124.0), (1120.0, 2600.0, 102.0)),
+    _search("search_t_spawn_to_b_back", (-332.0, -754.0, 83.0), (-1958.0, 2913.0, 40.0)),
+    _search("search_ct_spawn_to_long", (258.0, 2480.0, -117.0), (1460.0, 540.0, -80.0)),
+    _search("search_ct_spawn_to_cat", (455.0, 2099.0, -122.0), (-180.0, 1460.0, 8.0)),
+    _search("search_a_ramp_to_b_window", (1323.0, 2152.0, 8.0), (-1260.0, 2280.0, 14.0)),
+    _search("search_b_doors_to_a_long", (-950.0, 2380.0, -38.0), (1393.0, 1515.0, 2.0)),
+    _search("search_ct_mid_to_b_tunnels", (600.0, 2120.0, -86.0), (-1820.0, 1880.0, 6.0)),
+    _search("search_long_doors_to_b_site", (1120.0, 560.0, 14.0), (-1634.0, 2400.0, 12.0)),
+)
+SEARCH_HELDOUT_SCENARIOS: tuple[CombatScenario, ...] = (
+    _search("heldout_upper_b_to_a_plat", (-1720.0, 1980.0, 6.0), (1180.0, 2900.0, 134.0)),
+    _search("heldout_long_corner_to_upper_b", (1420.0, 1280.0, -4.0), (-1720.0, 1980.0, 6.0)),
+    _search("heldout_short_to_long_pit", (460.0, 2100.0, 102.0), (1220.0, 920.0, 2.0)),
+    _search("heldout_short_stairs_to_a_plat", (325.0, 1630.0, 22.0), (1180.0, 2900.0, 134.0)),
+    _search("heldout_long_pit_to_upper_b", (1220.0, 920.0, 2.0), (-1720.0, 1980.0, 6.0)),
+    _search("heldout_a_plat_to_short_stairs", (1180.0, 2900.0, 134.0), (325.0, 1630.0, 22.0)),
+)

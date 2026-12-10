@@ -107,6 +107,8 @@ def table(res: dict) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--policy", action="append", default=[], metavar="NAME=CHECKPOINT")
+    ap.add_argument("--agent", action="append", default=[], metavar="NAME=CHECKPOINT", help="a sim agent (option policy or low-level policy from train_sim_teacher.py), schema 5 observation")
+    ap.add_argument("--set", choices=("check", "heldout"), default="check", help="check = the movement check's scenarios; heldout = SEARCH_HELDOUT_SCENARIOS")
     ap.add_argument("--decoder", action="append", default=[], choices=("greedy", "mean", "sampled"), help="default: mean and sampled")
     ap.add_argument(
         "--extra", action="append", default=[], choices=("keys", "start", "keys+start"),
@@ -125,10 +127,17 @@ def main() -> None:
     from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, scripted_labels
 
     device = torch.device(args.device)
-    scenarios = search_scenarios()
+    if args.set == "heldout":
+        from cs2rl.sim.scenarios import SEARCH_HELDOUT_SCENARIOS
+
+        scenarios = SEARCH_HELDOUT_SCENARIOS
+    else:
+        scenarios = search_scenarios()
     if not scenarios:
         raise SystemExit("no scenario hides the enemy at spawn")
     params = {("sim", "obs_live_compat"): 1, ("bot", "move_mode"): 0}
+    if args.agent:  # sim agents read the schema-5 observation
+        params.update({("sim", "obs_nav_hint"): 2, ("sim", "obs_aim_hint"): 2})
     env = FastSimVecEnv(FastSimConfig(num_envs=args.num_envs, scenarios=scenarios, seed=args.seed, obs_mode="legal", auto_reset=False, params=params))
     space, n = ActionSpace(), args.num_envs
     res: dict = {"scenarios": [s.name for s in scenarios], "bot": "fitted bot holding its spawn (move_mode 0)", "num_envs": n, "seed": args.seed, "closed_loop": {}}
@@ -162,6 +171,32 @@ def main() -> None:
         for extra in args.extra:
             kw = {"sample_keys": "keys" in extra, "force_forward_steps": args.start_steps if "start" in extra else 0}
             go(f"{name}/mean {extra}", ev.policy_actor(policy, history, "mean", device, n, env.obs_dim, args.seed, **kw))
+    for name, path in (p.split("=", 1) for p in args.agent):
+        from cs2rl.sim.options import EgoOptionDriver, is_option_checkpoint, load_option_policy
+
+        for greedy in (True, False):
+            if is_option_checkpoint(path):
+                drive = EgoOptionDriver(env, load_option_policy(path, device), device, greedy=greedy)
+            elif greedy:
+                import importlib.util as _u
+
+                spec = _u.spec_from_file_location("train_sim_teacher", Path(__file__).with_name("train_sim_teacher.py"))
+                tr = _u.module_from_spec(spec)
+                spec.loader.exec_module(tr)
+                net = tr.load_teacher(path, device)
+
+                def drive(obs, net=net, tr=tr):
+                    with torch.no_grad():
+                        p_, y_, b_, _, _ = net.act(torch.from_numpy(obs).to(device), greedy=True)
+                    return tr.to_env_action(p_, y_, b_)
+            else:
+                continue
+
+            def agent(obs: np.ndarray, done: np.ndarray, drive=drive):
+                a = drive(obs)
+                return space.dequantize_pitch(a["pitch_bin"]), space.dequantize_yaw(a["yaw_bin"]), a["buttons"][:, TRAINABLE_BUTTONS] > 0.5
+
+            go(f"{name}/{'greedy' if greedy else 'sampled'}", agent)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{args.name}.json").write_text(json.dumps(res, indent=1))

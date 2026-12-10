@@ -45,7 +45,7 @@ from cs2rl.sim.options import (
     load_option_policy,
     save_option_policy,
 )
-from cs2rl.sim.scenarios import EVAL_V2_SCENARIOS, FULL_ROUND_SCENARIOS
+from cs2rl.sim.scenarios import EVAL_V2_SCENARIOS, FULL_ROUND_SCENARIOS, SEARCH_TRAIN_SCENARIOS
 from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, scripted_action
 
 _spec = importlib.util.spec_from_file_location("train_sim_teacher", Path(__file__).with_name("train_sim_teacher.py"))
@@ -63,6 +63,8 @@ def main() -> None:
     ap.add_argument("--max-env-steps", type=float, default=300e6)
     ap.add_argument("--min-steps", type=int, default=6, help="an option holds at least this many steps unless an event ends it")
     ap.add_argument("--opponents", default="scripted_v4:0.25,scripted_v4_hold:0.2,scripted_v2:0.05,fitted:0.05,league:0.45")
+    ap.add_argument("--hold-start-share", type=float, default=0.0, help="share of holding opponents that hold from the first step")
+    ap.add_argument("--search-weight", type=int, default=0, help="add SEARCH_TRAIN_SCENARIOS (enemy holds from the start) once each, with every other scenario repeated this many times; 0 = off")
     ap.add_argument("--fixed-league", action="append", default=[], help="checkpoints always in the league (option or low-level policies)")
     ap.add_argument("--league-every", type=int, default=25)
     ap.add_argument("--league-size", type=int, default=8)
@@ -86,10 +88,18 @@ def main() -> None:
         ("sim", "obs_live_compat"): 1.0, ("sim", "obs_nav_hint"): 2.0, ("sim", "obs_aim_hint"): 2.0,
         ("sim", "spawn_jitter_pos"): 32.0, ("sim", "spawn_jitter_yaw"): 20.0, ("sim", "timeout_penalty"): args.timeout_reward,
     }  # fmt: skip
-    scenarios = (*FULL_ROUND_SCENARIOS, *EVAL_V2_SCENARIOS)
+    base = (*FULL_ROUND_SCENARIOS, *EVAL_V2_SCENARIOS)
+    search = SEARCH_TRAIN_SCENARIOS if args.search_weight else ()
+    scenarios = (*base, *search)
     cfg = FastSimConfig(num_envs=args.num_envs, scenarios=scenarios, seed=args.seed, obs_mode="legal", params=params, retakes_as_elimination=True)
     shares = {k: float(v) for k, v in (item.split(":") for item in args.opponents.split(","))}
-    env = OpponentPoolEnv(cfg, shares, teammates="scripted_v4", seed=args.seed, option_min_steps=args.min_steps)
+    env = OpponentPoolEnv(
+        cfg, shares, teammates="scripted_v4", seed=args.seed, option_min_steps=args.min_steps,
+        hold_start_share=args.hold_start_share, search_scenarios=tuple(s.name for s in search),
+    )  # fmt: skip
+    if search:
+        # Scenario weights by repetition: the base set `search_weight` times, each search scenario once.
+        env.core.set_allowed_scenarios(list(range(len(base))) * args.search_weight + list(range(len(base), len(scenarios))))
     fingerprint = compute_fingerprint(env.max_players, "legal", True, nav_hint=2, aim_hint=2)
     executor = ScriptedTeacherConfig(aim_height=61.0, version=4)
 

@@ -37,7 +37,7 @@ LeagueActor = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]
 
 class OpponentPoolEnv(FastSimVecEnv):
     def __init__(self, cfg: FastSimConfig, shares: Mapping[str, float], *, teammates: str = "scripted_v2", seed: int = 0,
-                 option_min_steps: int = 6) -> None:  # fmt: skip
+                 option_min_steps: int = 6, hold_start_share: float = 0.0, search_scenarios: tuple[str, ...] = ()) -> None:  # fmt: skip
         super().__init__(cfg)
         if teammates not in ("fitted", "scripted_v2", "scripted_v1", "scripted_v3", "scripted_v4"):
             raise ValueError(f"teammates: {teammates}")
@@ -54,6 +54,10 @@ class OpponentPoolEnv(FastSimVecEnv):
         self.member = np.zeros(self.num_envs, dtype=np.int64)
         self.hold_after = np.zeros(self.num_envs, dtype=np.int64)
         self.ctrl = OptionController(self.num_envs, self.max_players, min_steps=option_min_steps)
+        # Holders that hold from the first step; and scenarios whose enemy always holds from the first step.
+        self.hold_start_share = float(hold_start_share)
+        names = [s.name for s in self.scenarios]
+        self.search_ids = np.array([names.index(n) for n in search_scenarios], dtype=np.int64)
         self.set_shares(shares)
 
     def set_shares(self, shares: Mapping[str, float]) -> None:
@@ -74,13 +78,20 @@ class OpponentPoolEnv(FastSimVecEnv):
             p[KINDS.index("scripted_v4")] += p[KINDS.index("league")]
             p[KINDS.index("league")] = 0.0
         self.kind[idx] = self._rng.choice(len(KINDS), size=len(idx), p=p / p.sum())
-        self.hold_after[idx] = self._rng.integers(0, HOLD_AFTER_MAX + 1, size=len(idx))
+        self.hold_after[idx] = np.where(
+            self._rng.random(len(idx)) < self.hold_start_share, 0, self._rng.integers(0, HOLD_AFTER_MAX + 1, size=len(idx))
+        )
+        if len(self.search_ids):
+            search = np.isin(self.globals[idx, GF["scenario"]].astype(np.int64), self.search_ids)
+            self.kind[idx[search]] = KINDS.index("scripted_v4_hold")
+            self.hold_after[idx[search]] = 0
         if self.league:
             self.member[idx] = self._rng.integers(0, len(self.league), size=len(idx))
 
     def reset(self, seed: int | None = None):
-        self._draw(np.arange(self.num_envs))
-        return super().reset(seed)
+        out = super().reset(seed)
+        self._draw(np.arange(self.num_envs))  # after the reset, so each env's scenario is known
+        return out
 
     def step(self, action: Mapping[str, Any]):
         if np.asarray(action["buttons"]).ndim != 2:
