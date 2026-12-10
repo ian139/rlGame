@@ -159,7 +159,9 @@ if [[ ! -f /opt/cs2/game/csgo/addons/counterstrikesharp/plugins/CS2RLBridge/CS2R
   rm -rf /tmp/cs2_addons
   chown -R user:users /opt/cs2/game/csgo/cfg 2>/dev/null || true
 fi
-pgrep -f 'Xvfb :99' >/dev/null || (nohup Xvfb :99 -screen 0 1280x800x24 -ac >/tmp/xvfb99.log 2>&1 < /dev/null &)
+# Match the Xvfb process itself: \`pgrep -f 'Xvfb :99'\` also matches this shell's own command line,
+# which contains that text, so it never started Xvfb and Steam exited with no display (2026-12-09/10).
+pgrep -x Xvfb -a | grep -q ' :99 ' || (setsid nohup Xvfb :99 -screen 0 1280x800x24 -ac >/tmp/xvfb99.log 2>&1 < /dev/null &)
 sleep 2
 if ! pgrep -u user -f 'steamwebhelper|ubuntu12_32/steam' >/dev/null; then
   su - user -c 'DISPLAY=:99 nohup dbus-run-session -- /home/user/.local/share/Steam/steam.sh -no-cef-sandbox >/tmp/steam99.log 2>&1 < /dev/null &'
