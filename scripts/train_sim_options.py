@@ -63,6 +63,7 @@ def main() -> None:
     ap.add_argument("--max-env-steps", type=float, default=300e6)
     ap.add_argument("--min-steps", type=int, default=6, help="an option holds at least this many steps unless an event ends it")
     ap.add_argument("--opponents", default="scripted_v4:0.25,scripted_v4_hold:0.2,scripted_v2:0.05,fitted:0.05,league:0.45")
+    ap.add_argument("--route-cache", action="store_true", help="reuse each player's A* path while its end nodes are unchanged (exact, about 2x faster steps; needs a crate built with it)")
     ap.add_argument("--hold-start-share", type=float, default=0.0, help="share of holding opponents that hold from the first step")
     ap.add_argument("--search-weight", type=int, default=0, help="add SEARCH_TRAIN_SCENARIOS (enemy holds from the start) once each, with every other scenario repeated this many times; 0 = off")
     ap.add_argument("--fixed-league", action="append", default=[], help="checkpoints always in the league (option or low-level policies)")
@@ -88,6 +89,8 @@ def main() -> None:
         ("sim", "obs_live_compat"): 1.0, ("sim", "obs_nav_hint"): 2.0, ("sim", "obs_aim_hint"): 2.0,
         ("sim", "spawn_jitter_pos"): 32.0, ("sim", "spawn_jitter_yaw"): 20.0, ("sim", "timeout_penalty"): args.timeout_reward,
     }  # fmt: skip
+    if args.route_cache:
+        params[("sim", "route_cache")] = 1.0
     base = (*FULL_ROUND_SCENARIOS, *EVAL_V2_SCENARIOS)
     search = SEARCH_TRAIN_SCENARIOS if args.search_weight else ()
     scenarios = (*base, *search)

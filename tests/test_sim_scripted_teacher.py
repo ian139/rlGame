@@ -309,3 +309,20 @@ def test_option_defaults_are_scripted_v4_and_options_commit() -> None:
     alive = env.players[:, 0, PF["alive"]] > 0
     assert act["buttons"][alive, 2].all() and not act["buttons"][alive][:, [0, 1, 3]].any()
     assert MOVE_SCRIPT == 0
+
+
+def test_route_cache_is_exact() -> None:
+    """The A* path cache changes nothing: two short rollouts, cache off and on, match bit for bit."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("parity", Path(__file__).parents[1] / "scripts" / "check_route_cache_parity.py")
+    parity = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(parity)
+    import sys
+
+    argv, sys.argv = sys.argv, ["parity", "--envs", "64", "--steps", "120", "--seed", "3"]
+    try:
+        parity.main()  # raises SystemExit("MISMATCH ...") on any difference
+    finally:
+        sys.argv = argv

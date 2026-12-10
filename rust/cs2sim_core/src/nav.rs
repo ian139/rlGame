@@ -23,6 +23,9 @@ const EYE: f32 = 64.0;
 const DIRS: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
 const MAX_NODES: usize = 200_000;
 
+/// The last A* chain a caller asked for: (start node, goal node, chain or None if no path).
+pub type ChainCache = Option<(u32, u32, Option<Vec<u32>>)>;
+
 pub struct Nav {
     pub nodes: Vec<V3>,
     edges: Vec<[u32; 8]>,
@@ -346,11 +349,24 @@ impl Nav {
     /// it follows the direction of travel and does not aim at whoever stands at the goal.
     /// Both are feet positions.
     pub fn route(&self, world: &World, from: V3, to: V3, lookahead: usize, look_nodes: usize) -> Option<(V3, V3)> {
+        self.route_cached(world, from, to, lookahead, look_nodes, &mut None)
+    }
+
+    /// `route`, reusing the A* chain in `cache` when the start and goal nodes are the ones it
+    /// was found for. A* is deterministic given (start node, goal node), so the result is
+    /// identical to `route`'s; only the search is skipped.
+    pub fn route_cached(
+        &self, world: &World, from: V3, to: V3, lookahead: usize, look_nodes: usize, cache: &mut ChainCache,
+    ) -> Option<(V3, V3)> {
         let (s, g) = (self.nearest(from)?, self.nearest(to)?);
         if s == g {
             return Some((to, self.nodes[s as usize]));
         }
-        let chain = self.chain(s, g)?;
+        let hit = matches!(cache, Some((cs, cg, _)) if *cs == s && *cg == g);
+        if !hit {
+            *cache = Some((s, g, self.chain(s, g)));
+        }
+        let chain = cache.as_ref().and_then(|(_, _, c)| c.as_ref())?;
         let last = chain.len() - 1;
         let at = |k: usize| self.nodes[chain[last - k.min(last)] as usize];
         let walk = self.walk_index(&chain, from, lookahead);
