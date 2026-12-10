@@ -21,6 +21,7 @@ from cs2rl.sim.scripted_teacher import (  # noqa: E402
     FIRE,
     FORWARD,
     LEFT,
+    MOVE_LEFT,
     MOVE_SCRIPT,
     RIGHT,
     ScriptedTeacherConfig,
@@ -37,8 +38,8 @@ PARAMS = {
     ("sim", "obs_live_compat"): 1.0, ("sim", "obs_nav_hint"): 2.0, ("sim", "obs_aim_hint"): 2.0,
     ("sim", "spawn_jitter_pos"): 32.0, ("sim", "spawn_jitter_yaw"): 20.0, ("sim", "timeout_penalty"): -1.5,
 }  # fmt: skip
-ALL_KINDS = {"scripted_v4": 0.2, "scripted_v4_hold": 0.2, "scripted_v3": 0.1, "scripted_v2": 0.1, "scripted_v1": 0.1, "fitted": 0.1, "league": 0.2}
-CFG = {v: ScriptedTeacherConfig(aim_height=61.0, version=v) for v in (1, 2, 3, 4)}
+ALL_KINDS = {"scripted_v4": 0.2, "scripted_v4_hold": 0.2, "scripted_v3": 0.1, "scripted_v2": 0.1, "scripted_v1": 0.1, "fitted": 0.1, "league": 0.2, "scripted_v5": 0.1}
+CFG = {v: ScriptedTeacherConfig(aim_height=61.0, version=v) for v in (1, 2, 3, 4, 5)}
 
 
 def _env(n: int, seed: int, rust: bool, route_cache: bool) -> OpponentPoolEnv:
@@ -109,7 +110,7 @@ def test_rust_actions_equal_the_python_script_for_every_version_and_option() -> 
     cov: Counter[str] = Counter()
     for _ in range(steps):
         active = env.players[:, :, PF["active"]] > 0
-        version = np.where(active, rng.integers(1, 5, size=(b, p)), 0).astype(np.uint8)
+        version = np.where(active, rng.integers(1, 6, size=(b, p)), 0).astype(np.uint8)
         opts = _random_options(rng, (b, p))
         d_pitch, d_yaw = np.full((b, p), 7.0, np.float32), np.full((b, p), 7.0, np.float32)
         buttons = np.full((b, p, 12), 9, np.uint8)
@@ -139,7 +140,7 @@ def test_rust_actions_equal_the_python_script_for_every_version_and_option() -> 
         v2 = alive & (version >= 2)
         cov["compared"] += int(on.sum())
         cov["dead"] += int((on & ~alive).sum())
-        for v in (1, 2, 3, 4):
+        for v in (1, 2, 3, 4, 5):
             cov[f"v{v}"] += int((alive & (version == v)).sum())
             cov[f"fire_v{v}"] += int((alive & (version == v) & (buttons[:, :, FIRE] > 0)).sum())
         cov["has_target"] += int((alive & has_target).sum())
@@ -150,6 +151,10 @@ def test_rust_actions_equal_the_python_script_for_every_version_and_option() -> 
         for name, key in (("forward", FORWARD), ("back", BACK), ("left", LEFT), ("right", RIGHT)):
             cov[f"walk_{name}"] += int((walking & (buttons[:, :, key] > 0)).sum())
         cov["walk_held_up"] += int((walking & buttons[:, :, :4].any(axis=2) & (speed < 100.0)).sum())
+        # Version 5 braking: in a fight, faster than the gate, movement left to the script.
+        braking = alive & (version == 5) & has_target & (opts["move"] == MOVE_SCRIPT) & (speed > 73.0)
+        cov["v5_brake"] += int((braking & buttons[:, :, :4].any(axis=2)).sum())
+        cov["v5_fight_sidestep_kept"] += int((alive & (version == 5) & has_target & (opts["move"] == MOVE_LEFT) & (buttons[:, :, LEFT] > 0)).sum())
         cov["v1_forward"] += int((alive & (version == 1) & (buttons[:, :, FORWARD] > 0)).sum())
         for m in (1, 2, 3, 4):
             cov[f"move{m}_target"] += int((v2 & has_target & (opts["move"] == m)).sum())
@@ -170,7 +175,7 @@ def test_rust_actions_equal_the_python_script_for_every_version_and_option() -> 
         ego = scripted_action_rust(env, CFG[4], ego_opts)
         env.step(ego)
     assert cov["compared"] > 400_000, cov
-    for key in ("v1", "v2", "v3", "v4"):
+    for key in ("v1", "v2", "v3", "v4", "v5"):
         assert cov[key] > 50_000, (key, cov)
     rare = [k for k in cov if k not in ("compared",) and cov[k] < 20]
     assert not rare, f"branches exercised fewer than 20 times: {rare}\n{cov}"
