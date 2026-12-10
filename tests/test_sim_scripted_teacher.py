@@ -275,3 +275,37 @@ def test_aim_hint_reports_the_enemy_in_the_egos_own_view_with_a_fine_error() -> 
         # Without the hint the same slots are the old ones: team-spotted flag, zero health, constant 1.
         assert obs[0][0, 24 + 13] == 0.0 and obs[0][0, 19] == 1.0
         np.testing.assert_array_equal(np.delete(obs[0][0], [19, 24 + 3, 24 + 13]), np.delete(obs[1][0], [19, 24 + 3, 24 + 13]))
+
+
+def test_option_defaults_are_scripted_v4_and_options_commit() -> None:
+    """With every option at its default the executor is scripted v4; a choice holds until its minimum length or an event."""
+    from cs2rl.sim.options import OptionController, in_view_count
+    from cs2rl.sim.scripted_teacher import MOVE_LEFT, MOVE_SCRIPT, MOVE_STOP
+
+    n = 16
+    names = ("dust2_a_long_skirmish_2v2_t", "dust2_mid_doors_duel_ct")
+    env = FastSimVecEnv(FastSimConfig(num_envs=n, scenario_names=names, obs_mode="legal", seed=3, params={("sim", "obs_live_compat"): 1}))
+    env.reset(3)
+    v4 = ScriptedTeacherConfig(aim_height=61.0, version=4)
+    ctrl = OptionController(n, env.max_players, min_steps=6)
+    gaps, last = [], np.zeros(n, dtype=np.int64)
+    for step in range(60):
+        due = ctrl.decision_points(env, 0, in_view_count(env, 0, v4))
+        for b in np.flatnonzero(due):
+            gaps.append(step - last[b])
+            last[b] = step
+        ctrl.choose(0, np.flatnonzero(due), np.zeros(int(due.sum()), np.int64), np.zeros(int(due.sum()), np.int64), np.zeros(int(due.sum()), np.int64))
+        plain, opt = scripted_action(env, v4), scripted_action(env, v4, ctrl.options(0))
+        for k in ("delta_yaw", "delta_pitch", "buttons"):
+            np.testing.assert_array_equal(plain[k], opt[k])
+        ctrl.advance(0)
+        env.step({k: plain[k] for k in ("delta_yaw", "delta_pitch", "buttons")})
+    gaps = np.array(gaps[n:])  # after each env's first decision
+    assert (gaps <= 6).all() and (gaps == 6).any() and (gaps < 6).any(), np.bincount(gaps)
+    # Options change what the script does: stop holds still, a side-step presses that key, hold-fire never fires.
+    act = scripted_action(env, v4, {"move": np.full(n, MOVE_STOP), "hold_fire": np.ones(n, bool), "target_rank": np.zeros(n, np.int64)})
+    assert not act["buttons"][:, :4].any() and not act["buttons"][:, 7].any()
+    act = scripted_action(env, v4, {"move": np.full(n, MOVE_LEFT)})
+    alive = env.players[:, 0, PF["alive"]] > 0
+    assert act["buttons"][alive, 2].all() and not act["buttons"][alive][:, [0, 1, 3]].any()
+    assert MOVE_SCRIPT == 0

@@ -6,8 +6,12 @@ driven from outside the Rust bot code. Per env and per episode the enemy team is
 - `fitted`: the simulator's scripted bot, fitted to stock CS2 bots (weak: it lands 11-20%
   of its shots);
 - `scripted_v4` / `scripted_v3` / `scripted_v2` / `scripted_v1`: the scripted sim teacher (`cs2rl.sim.scripted_teacher`);
-- `league`: a frozen earlier checkpoint of the learner, acting greedily on each enemy's own
-  legal observation (self-play).
+- `scripted_v4_hold`: scripted v4 that walks toward its goal for a while (a random 0 to
+  `HOLD_AFTER_MAX` steps, drawn per episode) and then stands and holds the angle, so walking
+  into a held angle is something a learner meets;
+- `league`: a frozen earlier checkpoint of the learner, acting on each enemy's own legal
+  observation (self-play). A member is either a low-level actor (`LeagueActor`) or an
+  `OptionMember` from `cs2rl.sim.options`, whose choices scripted v4 executes.
 
 The ego's teammates are driven by `teammates` (scripted v2 by default), the same for every
 enemy kind, so two egos compared in the same seat have the same team around them.
@@ -22,15 +26,18 @@ from typing import Any
 import numpy as np
 
 from cs2rl.sim.env import GF, PF, FastSimConfig, FastSimVecEnv
-from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig, scripted_action_for_slot
+from cs2rl.sim.options import OptionController, OptionMember, in_view_count
+from cs2rl.sim.scripted_teacher import MOVE_STOP, ScriptedTeacherConfig, scripted_action_for_slot
 
-KINDS = ("fitted", "scripted_v2", "scripted_v1", "league", "scripted_v3", "scripted_v4")
+HOLD_AFTER_MAX = 96  # steps (6 s)
+KINDS = ("fitted", "scripted_v2", "scripted_v1", "league", "scripted_v3", "scripted_v4", "scripted_v4_hold")
 # (pitch degrees [N], yaw degrees [N], buttons [N, 12]) for observations [N, D]
 LeagueActor = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]
 
 
 class OpponentPoolEnv(FastSimVecEnv):
-    def __init__(self, cfg: FastSimConfig, shares: Mapping[str, float], *, teammates: str = "scripted_v2", seed: int = 0) -> None:
+    def __init__(self, cfg: FastSimConfig, shares: Mapping[str, float], *, teammates: str = "scripted_v2", seed: int = 0,
+                 option_min_steps: int = 6) -> None:  # fmt: skip
         super().__init__(cfg)
         if teammates not in ("fitted", "scripted_v2", "scripted_v1", "scripted_v3", "scripted_v4"):
             raise ValueError(f"teammates: {teammates}")
@@ -42,9 +49,11 @@ class OpponentPoolEnv(FastSimVecEnv):
             "scripted_v3": ScriptedTeacherConfig(aim_height=61.0, version=3),
             "scripted_v4": ScriptedTeacherConfig(aim_height=61.0, version=4),
         }
-        self.league: list[LeagueActor] = []
+        self.league: list[LeagueActor | OptionMember] = []
         self.kind = np.zeros(self.num_envs, dtype=np.int64)
         self.member = np.zeros(self.num_envs, dtype=np.int64)
+        self.hold_after = np.zeros(self.num_envs, dtype=np.int64)
+        self.ctrl = OptionController(self.num_envs, self.max_players, min_steps=option_min_steps)
         self.set_shares(shares)
 
     def set_shares(self, shares: Mapping[str, float]) -> None:
@@ -55,16 +64,17 @@ class OpponentPoolEnv(FastSimVecEnv):
         p = np.array([float(shares.get(k, 0.0)) for k in KINDS])
         self.shares = dict(zip(KINDS, (p / p.sum()).tolist()))
 
-    def set_league(self, actors: list[LeagueActor]) -> None:
+    def set_league(self, actors: list[LeagueActor | OptionMember]) -> None:
         self.league = list(actors)
 
     def _draw(self, idx: np.ndarray) -> None:
         """New enemy kind for the envs in `idx` (their episode is starting)."""
         p = np.array([self.shares[k] for k in KINDS])
-        if not self.league:  # no checkpoint yet: its share goes to scripted v2
-            p[KINDS.index("scripted_v2")] += p[KINDS.index("league")]
+        if not self.league:  # no checkpoint yet: its share goes to scripted v4
+            p[KINDS.index("scripted_v4")] += p[KINDS.index("league")]
             p[KINDS.index("league")] = 0.0
         self.kind[idx] = self._rng.choice(len(KINDS), size=len(idx), p=p / p.sum())
+        self.hold_after[idx] = self._rng.integers(0, HOLD_AFTER_MAX + 1, size=len(idx))
         if self.league:
             self.member[idx] = self._rng.integers(0, len(self.league), size=len(idx))
 
@@ -90,17 +100,42 @@ class OpponentPoolEnv(FastSimVecEnv):
         driver[driver == KINDS.index("fitted")] = -1
         self.controlled[:] = driver >= 0
         self.controlled[:, 0] = 1
+        v4, hold, lg_kind = KINDS.index("scripted_v4"), KINDS.index("scripted_v4_hold"), KINDS.index("league")
+        option_member = np.array([isinstance(m, OptionMember) for m in self.league], dtype=bool)
+        step_now = self.globals[:, GF["step"]]
         for j in range(1, self.max_players):
+            drv = driver[:, j]
+            # Players whose choices scripted v4 executes: plain v4, the holder, and option-policy league members.
+            by_option = (drv == lg_kind) & (option_member[self.member] if len(option_member) else False)
+            executed = (drv == v4) | (drv == hold) | by_option
+            if executed.any():
+                if by_option.any():
+                    view = in_view_count(self, j, self._cfgs["scripted_v4"])
+                    due = self.ctrl.decision_points(self, j, view)
+                    for k in np.flatnonzero(option_member):
+                        idx = np.flatnonzero(by_option & (self.member == k) & due)
+                        if len(idx):
+                            self.ctrl.choose(j, idx, *self.league[k].choose(self.obs_all[idx, j], self.ctrl.extras(j, due, idx)))
+                self.ctrl.reset_slot(j, np.flatnonzero(~by_option))
+                options = self.ctrl.options(j)
+                options["move"][(drv == hold) & (step_now >= self.hold_after)] = MOVE_STOP
+                act = scripted_action_for_slot(self, j, self._cfgs["scripted_v4"], options)
+                self._d_pitch[executed, j] = act["delta_pitch"][executed]
+                self._d_yaw[executed, j] = act["delta_yaw"][executed]
+                self._buttons[executed, j] = act["buttons"][executed] >= 0.5
+                self.ctrl.advance(j)
             for name, cfg in self._cfgs.items():
-                m = driver[:, j] == KINDS.index(name)
+                m = (drv == KINDS.index(name)) & ~executed
                 if m.any():
                     act = scripted_action_for_slot(self, j, cfg)
                     self._d_pitch[m, j] = act["delta_pitch"][m]
                     self._d_yaw[m, j] = act["delta_yaw"][m]
                     self._buttons[m, j] = act["buttons"][m] >= 0.5
-        lg = driver == KINDS.index("league")
+        lg = driver == lg_kind
         if lg.any():
             for k, actor in enumerate(self.league):
+                if isinstance(actor, OptionMember):
+                    continue
                 b, j = np.nonzero(lg & (self.member[:, None] == k))
                 if len(b):
                     dp, dy, btn = actor(self.obs_all[b, j])

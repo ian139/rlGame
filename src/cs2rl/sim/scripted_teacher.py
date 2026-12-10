@@ -53,6 +53,9 @@ from cs2rl.models.action_space import ActionSpace
 from cs2rl.sim.env import GF, PF, FastSimVecEnv
 
 FORWARD, BACK, LEFT, RIGHT, FIRE = 0, 1, 2, 3, 7
+# Movement options a policy can choose in place of the script's own (`options["move"]`):
+# the script's movement, stand still, side-step left or right of the view, back off along the path.
+MOVE_SCRIPT, MOVE_STOP, MOVE_LEFT, MOVE_RIGHT, MOVE_BACK = range(5)
 _SPACE = ActionSpace()
 _YAW_STEPS = np.asarray(_SPACE.yaw_centers, dtype=np.float64)
 _PITCH_STEPS = np.asarray(_SPACE.pitch_centers, dtype=np.float64)
@@ -123,7 +126,9 @@ def enemies_in_view(players: np.ndarray, los_bits: np.ndarray, cfg: ScriptedTeac
     return enemy & clear & _inside_view(chest - eye[:, None, :], me, cfg) & (me[:, None, PF["alive"]] > 0)
 
 
-def scripted_action(env: FastSimVecEnv, cfg: ScriptedTeacherConfig | None = None) -> dict[str, np.ndarray]:
+def scripted_action(
+    env: FastSimVecEnv, cfg: ScriptedTeacherConfig | None = None, options: dict[str, np.ndarray] | None = None
+) -> dict[str, np.ndarray]:
     """Ego actions `[B]` (continuous view deltas, 12 buttons) for the env's current state."""
     cfg = cfg or ScriptedTeacherConfig()
     waypoint = np.zeros((env.num_envs, 3), dtype=np.float32)
@@ -135,7 +140,7 @@ def scripted_action(env: FastSimVecEnv, cfg: ScriptedTeacherConfig | None = None
         env.core.ego_aim_points(aim, cfg.aim_first)
     else:
         env.core.ego_waypoints(waypoint)
-    return scripted_action_arrays(env.players, env.players[:, 0, PF["los_mask"]].astype(np.int64), waypoint, cfg, look, aim)
+    return scripted_action_arrays(env.players, env.players[:, 0, PF["los_mask"]].astype(np.int64), waypoint, cfg, look, aim, options)
 
 
 def scripted_action_arrays(
@@ -145,6 +150,7 @@ def scripted_action_arrays(
     cfg: ScriptedTeacherConfig | None = None,
     look: np.ndarray | None = None,
     aim: np.ndarray | None = None,
+    options: dict[str, np.ndarray] | None = None,
 ) -> dict[str, np.ndarray]:
     """The scripted action from raw arrays (sim state or a live snapshot through the bridge).
 
@@ -152,6 +158,11 @@ def scripted_action_arrays(
     line-of-sight mask over slots, `waypoint` `[B, 3]` the point to walk toward when no
     enemy is in sight, `look` `[B, 3]` the point to rest the view on meanwhile and `aim`
     `[B, P, 3]` the point of each enemy the ego can see (`ego_aim_points`; both version 2).
+
+    `options` (version 2 on) replaces three of the script's own decisions with choices made
+    elsewhere, per env: `move` (`MOVE_*`), `hold_fire` (bool: never fire this step) and
+    `target_rank` (0 = the nearest enemy in view, 1 = the second nearest when there is one).
+    Aim, the fire rule and its gates, and the key presses stay the script's.
     """
     cfg = cfg or ScriptedTeacherConfig()
     v2 = cfg.version >= 2
@@ -174,6 +185,9 @@ def scripted_action_arrays(
     dist = np.linalg.norm(to, axis=2)
     dist_vis = np.where(visible, dist, np.inf)
     j = dist_vis.argmin(axis=1)
+    if options is not None and "target_rank" in options:
+        ranked = np.argsort(dist_vis, axis=1)[np.arange(b), np.clip(options["target_rank"], 0, p - 1)]
+        j = np.where(np.isfinite(dist_vis[np.arange(b), ranked]), ranked, j)  # only among enemies in view
     has_target = np.isfinite(dist_vis[np.arange(b), j])
     t = to[np.arange(b), j]
     err_yaw = (np.degrees(np.arctan2(t[:, 1], t[:, 0])) - me[:, PF["yaw"]] + 180.0) % 360.0 - 180.0
@@ -241,9 +255,25 @@ def scripted_action_arrays(
         buttons[:, RIGHT] = moving & (np.sin(key) < -0.38)
     else:
         buttons[:, FORWARD] = moving & (np.abs(walk_err - walk_dy) <= cfg.walk_facing_deg)
+    if options is not None:
+        if not v2:
+            raise ValueError("options need scripted teacher version 2 or later")
+        move = np.asarray(options.get("move", np.zeros(b, dtype=np.int64)))
+        chosen = move != MOVE_SCRIPT
+        buttons[chosen, :4] = 0.0
+        buttons[move == MOVE_LEFT, LEFT] = 1.0
+        buttons[move == MOVE_RIGHT, RIGHT] = 1.0
+        # Back off: straight back in a fight, else the key direction away from the walk point.
+        away = np.radians(45.0 * np.round((walk_err - walk_dy + 180.0) / 45.0))
+        back = move == MOVE_BACK
+        buttons[back & has_target, BACK] = 1.0
+        for key, on in ((FORWARD, np.cos(away) > 0.38), (BACK, np.cos(away) < -0.38), (LEFT, np.sin(away) > 0.38), (RIGHT, np.sin(away) < -0.38)):
+            buttons[back & ~has_target & on, key] = 1.0
+        buttons[np.asarray(options.get("hold_fire", np.zeros(b, dtype=bool))), FIRE] = 0.0
     dead = me[:, PF["alive"]] == 0
     buttons[dead] = 0.0
     return {
+        "has_target": has_target & ~dead,
         "delta_yaw": np.where(dead, 0.0, np.where(has_target, aim_dy, walk_dy)).astype(np.float32),
         "delta_pitch": np.where(dead, 0.0, np.where(has_target, aim_dp, walk_dp)).astype(np.float32),
         "buttons": buttons,
@@ -299,7 +329,9 @@ def hybrid_labels(
     }
 
 
-def scripted_action_for_slot(env: FastSimVecEnv, slot: int, cfg: ScriptedTeacherConfig | None = None) -> dict[str, np.ndarray]:
+def scripted_action_for_slot(
+    env: FastSimVecEnv, slot: int, cfg: ScriptedTeacherConfig | None = None, options: dict[str, np.ndarray] | None = None
+) -> dict[str, np.ndarray]:
     """The scripted teacher's action for the player in `slot`, as if it were the ego (an opponent or a teammate driven by the script)."""
     cfg = cfg or ScriptedTeacherConfig(aim_height=61.0, version=2)
     n, p = env.num_envs, env.max_players
@@ -317,7 +349,7 @@ def scripted_action_for_slot(env: FastSimVecEnv, slot: int, cfg: ScriptedTeacher
         aim = np.zeros((n, p, 3), dtype=np.float32)
         env.core.ego_aim_points(aim, cfg.aim_first, slot)
         aim = aim[:, order]
-    return scripted_action_arrays(players, los, walk, cfg, look, aim)
+    return scripted_action_arrays(players, los, walk, cfg, look, aim, options)
 
 
 class ScriptedOpponentEnv(FastSimVecEnv):

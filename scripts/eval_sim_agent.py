@@ -43,9 +43,19 @@ SCRIPTED = {
 }
 
 
+OPTION_GREEDY = True  # option policies: greedy choices (set False by --option-sampled)
+
+
 def ego_actor(spec: str, env, device: torch.device):
     """`obs -> action dict` for the ego seat."""
+    from cs2rl.sim.opponents import HOLD_AFTER_MAX
+    from cs2rl.sim.options import EgoOptionDriver, is_option_checkpoint, load_option_policy
+
     space = ActionSpace()
+    if spec == "scripted_v4_hold":
+        return EgoOptionDriver(env, None, device, hold_after_max=HOLD_AFTER_MAX)
+    if spec not in SCRIPTED and is_option_checkpoint(spec):
+        return EgoOptionDriver(env, load_option_policy(spec, device), device, greedy=OPTION_GREEDY)
     if spec in SCRIPTED:
         return lambda obs: {k: v for k, v in scripted_labels(env, space, SCRIPTED[spec]).items() if k in ("pitch_bin", "yaw_bin", "buttons")}
     policy = _trainer.load_teacher(spec, device)
@@ -63,11 +73,16 @@ def run(ego: str, opponent: str, scenarios, n: int, steps: int, seed: int, devic
     params = {("sim", "obs_live_compat"): 1, ("sim", "obs_nav_hint"): nav_hint, ("sim", "obs_aim_hint"): aim_hint}
     params.update({("sim", "spawn_jitter_pos"): jitter[0], ("sim", "spawn_jitter_yaw"): jitter[1]})
     cfg = FastSimConfig(num_envs=n, scenarios=scenarios, obs_mode="legal", seed=seed, retakes_as_elimination=True, params=params)
-    if opponent in (*SCRIPTED, "fitted"):
+    if opponent in (*SCRIPTED, "fitted", "scripted_v4_hold"):
         env = OpponentPoolEnv(cfg, {opponent: 1.0}, seed=seed, teammates=teammates)
     else:
+        from cs2rl.sim.options import OptionMember, is_option_checkpoint, load_option_policy
+
         env = OpponentPoolEnv(cfg, {"league": 1.0}, seed=seed, teammates=teammates)
-        env.set_league([_trainer.greedy_actor(_trainer.load_teacher(opponent, device), device)])
+        if is_option_checkpoint(opponent):
+            env.set_league([OptionMember(load_option_policy(opponent, device), device, greedy=OPTION_GREEDY)])
+        else:
+            env.set_league([_trainer.greedy_actor(_trainer.load_teacher(opponent, device), device)])
     space = ActionSpace()
     act = ego_actor(ego, env, device)
     obs, _ = env.reset(seed)
@@ -108,6 +123,8 @@ def run(ego: str, opponent: str, scenarios, n: int, steps: int, seed: int, devic
         "win_rate": float(total[0] / total.sum()), "loss_rate": float(total[1] / total.sum()), "timeout_rate": float(total[2] / total.sum()),
         # Scenarios finish at different speeds; the unweighted mean over scenarios is the fair summary.
         "win_rate_scenario_mean": float(np.mean(tally[:, 0] / np.maximum(tally.sum(axis=1), 1))),
+        # The enemy team's wins (the ego's losses); a timeout is a win for neither side.
+        "loss_rate_scenario_mean": float(np.mean(tally[:, 1] / np.maximum(tally.sum(axis=1), 1))),
         "per_scenario": {
             s.name: {"episodes": int(t.sum()), "win": float(t[0] / max(t.sum(), 1)), "timeout": float(t[2] / max(t.sum(), 1)), "mean_steps": float(ln / max(t.sum(), 1))}
             for s, t, ln in zip(scenarios, tally, length)
@@ -119,6 +136,8 @@ def run(ego: str, opponent: str, scenarios, n: int, steps: int, seed: int, devic
         # Where the ego's legal goal comes from on steps with no enemy in view: remembered sighting or sound, scenario enemy spawn, fixed map point.
         "legal_goal_source_no_view": {k: float((r["goal"] == i).mean()) for i, k in ((1, "memory"), (2, "enemy_spawn"), (3, "map_point"))},
     }  # fmt: skip
+    if getattr(act, "policy", None) is not None:
+        out["mean_option_steps"] = act.mean_option_steps()
     if min(t.sum() for t in tally) == 0:
         raise RuntimeError("a scenario finished no episode; raise --steps")
     return out
@@ -133,12 +152,15 @@ def main() -> None:
     ap.add_argument("--jitter-pos", type=float, default=32.0, help="random spawn offset, units (+-); 0 with --jitter-yaw 0 = the scenarios exactly as written")
     ap.add_argument("--jitter-yaw", type=float, default=20.0, help="random spawn yaw offset, degrees (+-)")
     ap.add_argument("--teammates", default="scripted_v2")
+    ap.add_argument("--option-sampled", action="store_true", help="option policies sample their choices instead of taking the most likely one")
     ap.add_argument("--envs", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=10_000)
     ap.add_argument("--json", default=None)
     ap.add_argument("--device", default="cpu")
     args = ap.parse_args()
+    global OPTION_GREEDY
+    OPTION_GREEDY = not args.option_sampled
     scenarios = (*EVAL_V2_SCENARIOS, *FULL_ROUND_SCENARIOS)
     device = torch.device(args.device)
     rows = []
@@ -152,6 +174,8 @@ def main() -> None:
                 f"timeouts {100 * r['timeout_rate']:.1f}%\n  move key {r['move_key_share']:.2f}, median speed {r['speed_median']:.0f} u/s, fire key {r['fire_key_share']:.2f}; "
                 f"yaw in view {y[0]:.2f}/{y[1]:.2f}/{y[2]:.1f}, no enemy in view {z[0]:.2f}/{z[1]:.2f}/{z[2]:.1f}, near-maximum turns with no enemy in view {100 * r['spin_share_no_view']:.1f}%"
             )
+            if "mean_option_steps" in r:
+                print(f"  mean option length {r['mean_option_steps']:.1f} steps")
             g = r["legal_goal_source_no_view"]
             print(f"  legal goal source with no enemy in view: memory {g['memory']:.2f}, enemy spawn {g['enemy_spawn']:.2f}, map point {g['map_point']:.2f}")
             print("  " + "  ".join(f"{k.replace('dust2_', '').replace('sim_', '')} {100 * v['win']:.0f}" for k, v in r["per_scenario"].items()), flush=True)
