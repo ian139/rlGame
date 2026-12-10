@@ -2750,6 +2750,10 @@ def test_win_rate_counts_ego_death_before_round_end_as_loss(tmp_path) -> None:
     assert "fire_p_teammate_only" in ev and ev["teammate_only_frames"] >= 0
     for key in ("fire_p_vis", "fire_p_novis", "hm_loc_err_patches", "damage_se"):
         assert key in ev
+    for key in ("turn_toward_enemy_frac", "ang_red_vis", "ttfs_steps_median", "vis_episodes_no_shot"):
+        assert key in ev
+    assert isinstance(ev["ttfs_steps"], list) and isinstance(ev["vis_abs_dy"], list)
+    assert len(ev["vis_abs_dy"]) + len(ev["novis_abs_dy"]) > 0
     assert ev["damage_se"] == 0.0  # both episodes deal no damage
     assert math.isnan(ev["duel_1v1_win_rate"])
 
@@ -4526,3 +4530,50 @@ def test_dagger_update_on_fixed_chunks_trains_without_persisting(tmp_path: Path)
     # The default path still persists what it trained on.
     trainer.dagger_update(chunks=chunks[2:])
     assert len(list(store_dir.glob("chunk_*.npz"))) == 2
+
+
+def test_eval_aim_behaviour_turn_toward_ang_red_and_ttfs(tmp_path: Path, monkeypatch: Any) -> None:
+    """Enemy 10 deg off to one side, the policy turns 5 deg toward it and shoots on its 3rd step."""
+    import cs2rl.live.live_env as live_env_mod
+
+    def _fake_vis(*_a: Any, **_k: Any) -> LiveVisibilityTargets:
+        return LiveVisibilityTargets(
+            heatmap=np.zeros((18, 32), dtype=np.float32),
+            enemy_los=True,
+            crosshair_on_enemy=False,
+            target_delta_pitch=0.0,
+            target_delta_yaw=10.0,
+            target_dx_norm=0.0,
+            target_dy_norm=0.0,
+            nearest_visible_dist=500.0,
+            visible_enemy_count=1,
+        )
+
+    monkeypatch.setattr(live_env_mod, "project_visible_enemies", _fake_vis)
+    trainer = _parity_trainer(tmp_path, steps_per_round=200, max_episode_steps=6)
+    yaw_c = np.asarray(trainer.action_space.yaw_centers)
+    pitch_c = np.asarray(trainer.action_space.pitch_centers)
+    toward_bin = int(np.argmin(np.abs(yaw_c - 5.0)))
+    zero_pitch = int(np.argmin(np.abs(pitch_c)))
+    real_act = trainer._act_batched
+    calls = {"n": 0}
+
+    def _act(*a: Any, **k: Any) -> Any:
+        actions, glp, cached, hidden = real_act(*a, **k)
+        for act in actions:
+            act["yaw_bin"] = toward_bin
+            act["pitch_bin"] = zero_pitch
+            act["buttons"] = np.zeros((12,), dtype=np.float32)
+            if calls["n"] >= 2:
+                act["buttons"][7] = 1.0
+        calls["n"] += 1
+        return actions, glp, cached, hidden
+
+    trainer._act_batched = _act  # type: ignore[method-assign]
+    scs = resolve_scenarios(FAST_EVAL_SCENARIO_NAMES)[:1]
+    ev = trainer.evaluate_fast_slice(scenarios=scs, repeats=1, host_timescale=1.0)
+    assert ev["turn_toward_enemy_frac"] == 1.0
+    expected_red = 1.0 - abs(10.0 - float(yaw_c[toward_bin])) / 10.0
+    assert ev["ang_red_vis"] == pytest.approx(expected_red, abs=1e-6)
+    assert ev["ttfs_steps"] == [2]
+    assert ev["vis_episodes_no_shot"] == 0
