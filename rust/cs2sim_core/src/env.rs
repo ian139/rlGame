@@ -18,6 +18,7 @@ use crate::math::{angle_vectors, v3, wrap_deg, V3};
 use crate::movement::{self, MoveCmd, MoveParams, MoveState};
 use crate::nav::Nav;
 use crate::rng;
+use crate::script;
 use crate::world::{World, BLOCK_BULLET, BLOCK_VISION};
 
 pub const MAXP: usize = 10;
@@ -606,22 +607,63 @@ impl BatchEnv {
     pub fn slot_routes(&self, slot: usize, legal: bool, lookahead: usize, look_nodes: usize, walk: &mut [f32], look: &mut [f32]) {
         let nav = self.nav();
         self.envs.par_iter().zip(walk.par_chunks_mut(3)).zip(look.par_chunks_mut(3)).for_each(|((e, w), l)| {
-            let me = &e.players[slot.min(e.players.len() - 1)];
-            let goal = if legal {
-                self.legal_goal(e, slot)
-            } else {
-                (0..e.n)
-                    .map(|j| &e.players[j])
-                    .filter(|q| slot < e.n && me.alive && q.alive && q.team != me.team)
-                    .map(|q| q.mv.pos)
-                    .min_by(|a, b| (*a - me.mv.pos).len().total_cmp(&(*b - me.mv.pos).len()))
-            };
-            let (wp, lp) = match goal {
-                Some(g) => nav.route(&self.world, me.mv.pos, g, lookahead, look_nodes).unwrap_or((g, g)),
-                None => (me.mv.pos, me.mv.pos),
-            };
+            let (wp, lp) = self.route_of(nav, e, slot, legal, lookahead, look_nodes);
             w.copy_from_slice(&wp.to_array());
             l.copy_from_slice(&lp.to_array());
+        });
+    }
+
+    /// `slot_routes` for one env.
+    fn route_of(&self, nav: &Nav, e: &Env, slot: usize, legal: bool, lookahead: usize, look_nodes: usize) -> (V3, V3) {
+        let me = &e.players[slot.min(e.players.len() - 1)];
+        let goal = if legal {
+            self.legal_goal(e, slot)
+        } else {
+            (0..e.n)
+                .map(|j| &e.players[j])
+                .filter(|q| slot < e.n && me.alive && q.alive && q.team != me.team)
+                .map(|q| q.mv.pos)
+                .min_by(|a, b| (*a - me.mv.pos).len().total_cmp(&(*b - me.mv.pos).len()))
+        };
+        match goal {
+            Some(g) => nav.route(&self.world, me.mv.pos, g, lookahead, look_nodes).unwrap_or((g, g)),
+            None => (me.mv.pos, me.mv.pos),
+        }
+    }
+
+    /// Scripted teacher actions (`script::act`, versions 1-4) for every (env, slot) whose
+    /// `version` (`[B, P]`) is above 0, from the `players` buffer this env last wrote, with
+    /// routes and aim points as `scripted_action_for_slot` gets them (`slot_routes` with 3
+    /// edges of lookahead, 48 look nodes, `legal` from version 3; `slot_aim_points` from the
+    /// head). `moves`, `hold_fire` and `target_rank` (`[B, P]`) are the options. Writes
+    /// `d_pitch`, `d_yaw` (`[B, P]`) and `buttons` (`[B, P, NUM_BUTTONS]`, 0/1) for those
+    /// entries only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scripted_actions(
+        &self, players: &[f32], version: &[u8], moves: &[i64], hold_fire: &[u8], target_rank: &[i64], bins: &script::Bins,
+        d_pitch: &mut [f32], d_yaw: &mut [f32], buttons: &mut [u8],
+    ) {
+        let (nav, p) = (self.nav(), self.pmax);
+        let rows = players.par_chunks(p * PLAYER_FEATS).zip(d_pitch.par_chunks_mut(p)).zip(d_yaw.par_chunks_mut(p)).zip(buttons.par_chunks_mut(p * NUM_BUTTONS));
+        self.envs.par_iter().zip(rows).enumerate().for_each(|(b, (e, (((pl, dp), dy), bt)))| {
+            let mut aim = [f32::NAN; MAXP * 3];
+            for s in 0..p {
+                let v = version[b * p + s];
+                if v == 0 {
+                    continue;
+                }
+                let (walk, look) = self.route_of(nav, e, s, v >= 3, 3, 48);
+                if v >= 2 {
+                    self.aim_points_of(e, s, 0, &mut aim[..p * 3]);
+                }
+                let opts = script::Opts { mv: moves[b * p + s], hold_fire: hold_fire[b * p + s] != 0, target_rank: target_rank[b * p + s] };
+                let (pitch, yaw, keys) = script::act(pl, p, s, v, walk, look, &aim[..p * 3], opts, bins);
+                dp[s] = pitch;
+                dy[s] = yaw;
+                for (o, k) in bt[s * NUM_BUTTONS..(s + 1) * NUM_BUTTONS].iter_mut().zip(keys) {
+                    *o = k as u8;
+                }
+            }
         });
     }
 
@@ -1258,25 +1300,28 @@ impl BatchEnv {
     /// 1 chest, 2 knees) when it is in clear sight, else the first one that is
     /// (`visible_point`), flat `[B, P, 3]`; NaN for a slot that is not a living enemy in sight.
     pub fn slot_aim_points(&self, slot: usize, first: usize, out: &mut [f32]) {
-        self.envs.par_iter().zip(out.par_chunks_mut(self.pmax * 3)).for_each(|(e, o)| {
-            o.fill(f32::NAN);
-            if slot >= e.n || !e.players[slot].alive {
-                return;
-            }
-            let me = &e.players[slot];
-            let eye = self.eye(me);
-            for j in 0..e.n {
-                let q = &e.players[j];
-                if j != slot && q.alive && q.team != me.team && (self.body_points(q)[1] - eye).len() <= self.sp.spot_max_dist {
-                    let pts = self.body_points(q);
-                    let want = pts[first.min(2)];
-                    let seen = if self.world.occluded(eye, want, BLOCK_VISION) { self.visible_point(eye, &pts) } else { Some(want) };
-                    if let Some(pt) = seen {
-                        o[j * 3..j * 3 + 3].copy_from_slice(&pt.to_array());
-                    }
+        self.envs.par_iter().zip(out.par_chunks_mut(self.pmax * 3)).for_each(|(e, o)| self.aim_points_of(e, slot, first, o));
+    }
+
+    /// `slot_aim_points` for one env.
+    fn aim_points_of(&self, e: &Env, slot: usize, first: usize, o: &mut [f32]) {
+        o.fill(f32::NAN);
+        if slot >= e.n || !e.players[slot].alive {
+            return;
+        }
+        let me = &e.players[slot];
+        let eye = self.eye(me);
+        for j in 0..e.n {
+            let q = &e.players[j];
+            if j != slot && q.alive && q.team != me.team && (self.body_points(q)[1] - eye).len() <= self.sp.spot_max_dist {
+                let pts = self.body_points(q);
+                let want = pts[first.min(2)];
+                let seen = if self.world.occluded(eye, want, BLOCK_VISION) { self.visible_point(eye, &pts) } else { Some(want) };
+                if let Some(pt) = seen {
+                    o[j * 3..j * 3 + 3].copy_from_slice(&pt.to_array());
                 }
             }
-        });
+        }
     }
 
     /// Recompute line of sight between enemies, the `spotted_by` masks and team memory.

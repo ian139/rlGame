@@ -48,6 +48,13 @@ def in_view_count(env, slot: int, cfg: ScriptedTeacherConfig | None = None) -> n
     return enemies_in_view(env.players[:, order], los, cfg).sum(axis=1)
 
 
+def in_view_counts(env) -> np.ndarray:
+    """`in_view_count` for every slot at once, `[B, P]` int64, from the Rust core (same field of view)."""
+    out = np.zeros((env.num_envs, env.max_players), dtype=np.int64)
+    env.core.in_view_counts(env.players, out)
+    return out
+
+
 class OptionController:
     """The option in force for every (env, slot), and when a new one is due."""
 

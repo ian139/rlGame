@@ -13,6 +13,10 @@ driven from outside the Rust bot code. Per env and per episode the enemy team is
   observation (self-play). A member is either a low-level actor (`LeagueActor`) or an
   `OptionMember` from `cs2rl.sim.options`, whose choices scripted v4 executes.
 
+With `rust_executor` every scripted player is computed in one call to the Rust core
+(`scripted_actions_rust`; the same actions as the Python script) and each option-policy
+league member is asked once per step for all its players (`_ask_league`).
+
 The ego's teammates are driven by `teammates` (scripted v2 by default), the same for every
 enemy kind, so two egos compared in the same seat have the same team around them.
 `step` takes the ego's action only and returns the ego's observation, as the plain env does.
@@ -26,8 +30,13 @@ from typing import Any
 import numpy as np
 
 from cs2rl.sim.env import GF, PF, FastSimConfig, FastSimVecEnv
-from cs2rl.sim.options import OptionController, OptionMember, in_view_count
-from cs2rl.sim.scripted_teacher import MOVE_STOP, ScriptedTeacherConfig, scripted_action_for_slot
+from cs2rl.sim.options import OptionController, OptionMember, in_view_count, in_view_counts
+from cs2rl.sim.scripted_teacher import (
+    MOVE_STOP,
+    ScriptedTeacherConfig,
+    scripted_action_for_slot,
+    scripted_actions_rust,
+)
 
 HOLD_AFTER_MAX = 96  # steps (6 s)
 KINDS = ("fitted", "scripted_v2", "scripted_v1", "league", "scripted_v3", "scripted_v4", "scripted_v4_hold")
@@ -37,11 +46,13 @@ LeagueActor = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]
 
 class OpponentPoolEnv(FastSimVecEnv):
     def __init__(self, cfg: FastSimConfig, shares: Mapping[str, float], *, teammates: str = "scripted_v2", seed: int = 0,
-                 option_min_steps: int = 6, hold_start_share: float = 0.0, search_scenarios: tuple[str, ...] = ()) -> None:  # fmt: skip
+                 option_min_steps: int = 6, hold_start_share: float = 0.0, search_scenarios: tuple[str, ...] = (),
+                 rust_executor: bool = False) -> None:  # fmt: skip
         super().__init__(cfg)
         if teammates not in ("fitted", "scripted_v2", "scripted_v1", "scripted_v3", "scripted_v4"):
             raise ValueError(f"teammates: {teammates}")
         self.teammates = teammates
+        self.rust_executor = bool(rust_executor)
         self._rng = np.random.default_rng(seed)
         self._cfgs = {
             "scripted_v2": ScriptedTeacherConfig(aim_height=61.0, version=2),
@@ -114,34 +125,59 @@ class OpponentPoolEnv(FastSimVecEnv):
         v4, hold, lg_kind = KINDS.index("scripted_v4"), KINDS.index("scripted_v4_hold"), KINDS.index("league")
         option_member = np.array([isinstance(m, OptionMember) for m in self.league], dtype=bool)
         step_now = self.globals[:, GF["step"]]
+        counts = in_view_counts(self) if self.rust_executor and option_member.any() else None
+        # Option-policy league members choose where their player is at a decision point.
+        asks, executed_slots = [], []
         for j in range(1, self.max_players):
             drv = driver[:, j]
             # Players whose choices scripted v4 executes: plain v4, the holder, and option-policy league members.
             by_option = (drv == lg_kind) & (option_member[self.member] if len(option_member) else False)
             executed = (drv == v4) | (drv == hold) | by_option
-            if executed.any():
-                if by_option.any():
-                    view = in_view_count(self, j, self._cfgs["scripted_v4"])
-                    due = self.ctrl.decision_points(self, j, view)
-                    for k in np.flatnonzero(option_member):
-                        idx = np.flatnonzero(by_option & (self.member == k) & due)
-                        if len(idx):
-                            self.ctrl.choose(j, idx, *self.league[k].choose(self.obs_all[idx, j], self.ctrl.extras(j, due, idx)))
-                self.ctrl.reset_slot(j, np.flatnonzero(~by_option))
-                options = self.ctrl.options(j)
-                options["move"][(drv == hold) & (step_now >= self.hold_after)] = MOVE_STOP
+            if not executed.any():
+                continue
+            executed_slots.append((j, by_option, executed))
+            if by_option.any():
+                view = counts[:, j] if counts is not None else in_view_count(self, j, self._cfgs["scripted_v4"])
+                due = self.ctrl.decision_points(self, j, view)
+                for k in np.flatnonzero(option_member):
+                    idx = np.flatnonzero(by_option & (self.member == k) & due)
+                    if len(idx):
+                        asks.append((k, j, idx, self.ctrl.extras(j, due, idx)))
+        self._ask_league(asks)
+        if self.rust_executor:
+            version = np.zeros((self.num_envs, self.max_players), dtype=np.uint8)
+            opts = {"move": np.zeros(version.shape, dtype=np.int64), "hold_fire": np.zeros(version.shape, dtype=bool),
+                    "target_rank": np.zeros(version.shape, dtype=np.int64)}  # fmt: skip
+        for j, by_option, executed in executed_slots:
+            self.ctrl.reset_slot(j, np.flatnonzero(~by_option))
+            options = self.ctrl.options(j)
+            options["move"][(driver[:, j] == hold) & (step_now >= self.hold_after)] = MOVE_STOP
+            if self.rust_executor:
+                version[executed, j] = 4
+                for key in opts:
+                    opts[key][:, j] = options[key]
+            else:
                 act = scripted_action_for_slot(self, j, self._cfgs["scripted_v4"], options)
                 self._d_pitch[executed, j] = act["delta_pitch"][executed]
                 self._d_yaw[executed, j] = act["delta_yaw"][executed]
                 self._buttons[executed, j] = act["buttons"][executed] >= 0.5
-                self.ctrl.advance(j)
-            for name, cfg in self._cfgs.items():
-                m = (drv == KINDS.index(name)) & ~executed
-                if m.any():
-                    act = scripted_action_for_slot(self, j, cfg)
-                    self._d_pitch[m, j] = act["delta_pitch"][m]
-                    self._d_yaw[m, j] = act["delta_yaw"][m]
-                    self._buttons[m, j] = act["buttons"][m] >= 0.5
+            self.ctrl.advance(j)
+        executed_any = np.zeros(driver.shape, dtype=bool)
+        for j, _, executed in executed_slots:
+            executed_any[:, j] = executed
+        for name, cfg in self._cfgs.items():
+            m = (driver == KINDS.index(name)) & ~executed_any
+            m[:, 0] = False
+            if self.rust_executor:
+                version[m] = cfg.version
+                continue
+            for j in np.flatnonzero(m.any(axis=0)):
+                act = scripted_action_for_slot(self, j, cfg)
+                self._d_pitch[m[:, j], j] = act["delta_pitch"][m[:, j]]
+                self._d_yaw[m[:, j], j] = act["delta_yaw"][m[:, j]]
+                self._buttons[m[:, j], j] = act["buttons"][m[:, j]] >= 0.5
+        if self.rust_executor:
+            scripted_actions_rust(self, version, self._d_pitch, self._d_yaw, self._buttons, opts)
         lg = driver == lg_kind
         if lg.any():
             for k, actor in enumerate(self.league):
@@ -156,6 +192,27 @@ class OpponentPoolEnv(FastSimVecEnv):
         if len(done) and self.cfg.auto_reset:
             self._draw(done)
         return out
+
+    def _ask_league(self, asks: list[tuple[int, int, np.ndarray, np.ndarray]]) -> None:
+        """New options from league members, for each (member, slot, envs, policy extras).
+
+        The Python path asks once per (slot, member) in that order. The Rust path asks each
+        member once for all its slots: the same choices for a greedy member, the same
+        distribution but a different order of random draws for a sampling one.
+        """
+        if not self.rust_executor:
+            for k, j, idx, extra in asks:
+                self.ctrl.choose(j, idx, *self.league[k].choose(self.obs_all[idx, j], extra))
+            return
+        for k in sorted({a[0] for a in asks}):
+            mine = [a for a in asks if a[0] == k]
+            obs = np.concatenate([self.obs_all[idx, j] for _, j, idx, _ in mine])
+            m, e, t = self.league[k].choose(obs, np.concatenate([extra for *_, extra in mine]))
+            at = 0
+            for _, j, idx, _ in mine:
+                n = len(idx)
+                self.ctrl.choose(j, idx, m[at : at + n], e[at : at + n], t[at : at + n])
+                at += n
 
     def enemy_kind_names(self) -> np.ndarray:
         return np.array(KINDS)[self.kind]
