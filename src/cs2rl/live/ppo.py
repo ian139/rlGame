@@ -2643,6 +2643,20 @@ class OnlinePPOTrainer:
             fire_p_vis: list[float] = []
             fire_p_novis: list[float] = []
             hm_loc_errs: list[float] = []
+            # Aim behaviour on frames with an enemy in view, from the action actually sent: whether
+            # the turn points toward the enemy, how much of the angular error it removes, and per
+            # episode the steps from the enemy first being visible to the first shot.
+            vis_abs_dy: list[float] = []
+            novis_abs_dy: list[float] = []
+            turn_toward: list[float] = []
+            ang_red: list[float] = []
+            ep_step: dict[int, int] = {}
+            first_vis_step: dict[int, int] = {}
+            ttfs_steps: list[int] = []
+            vis_eps_no_shot = 0
+            fired_vis: list[float] = []
+            fired_novis: list[float] = []
+            fired_ep: dict[int, bool] = {}
             t0 = time.perf_counter()
 
             while obs_map or pending_eval_resets:
@@ -2654,6 +2668,9 @@ class OnlinePPOTrainer:
                         obs_map[w] = obs_w
                         assigned[w] = sc
                         self._reset_stream_context(w)
+                        ep_step[w] = 0
+                        first_vis_step.pop(w, None)
+                        fired_ep[w] = False
 
                 if not obs_map:
                     time.sleep(0.01)
@@ -2678,6 +2695,24 @@ class OnlinePPOTrainer:
                     (fire_p_vis if vis_t.enemy_los else fire_p_novis).append(
                         float(self._last_fire_prob[bi])
                     )
+                    step_i = ep_step.get(w, 0)
+                    ep_step[w] = step_i + 1
+                    turn_p = float(self.action_space.pitch_centers[int(actions[bi]["pitch_bin"])])
+                    turn_y = float(self.action_space.yaw_centers[int(actions[bi]["yaw_bin"])])
+                    (vis_abs_dy if vis_t.enemy_los else novis_abs_dy).append(abs(turn_y))
+                    fire_now = bool(float(np.asarray(actions[bi]["buttons"])[_FIRE_BTN_INDEX]) > 0.5)
+                    (fired_vis if vis_t.enemy_los else fired_novis).append(1.0 if fire_now else 0.0)
+                    if vis_t.enemy_los:
+                        first_vis_step.setdefault(w, step_i)
+                        err_p = float(vis_t.target_delta_pitch)
+                        err_y = float(vis_t.target_delta_yaw)
+                        err = math.hypot(err_p, err_y)
+                        if err >= 1.0:
+                            turn_toward.append(1.0 if turn_p * err_p + turn_y * err_y > 0.0 else 0.0)
+                            ang_red.append(1.0 - math.hypot(err_p - turn_p, err_y - turn_y) / err)
+                    if fire_now and w in first_vis_step and not fired_ep.get(w, False):
+                        fired_ep[w] = True
+                        ttfs_steps.append(step_i - first_vis_step[w])
                     if hm_pred is not None and vis_t.enemy_los and float(vis_t.heatmap.max()) > 0.5:
                         pr, pc = np.unravel_index(int(hm_pred[bi].argmax()), hm_pred[bi].shape)
                         gt_rows, gt_cols = np.nonzero(vis_t.heatmap > 0.5)
@@ -2716,6 +2751,15 @@ class OnlinePPOTrainer:
                     )
                     if terminated or truncated:
                         view_flags.pop(w, None)
+                        if (
+                            not info.get("client_dropped")
+                            and w in first_vis_step
+                            and not fired_ep.get(w, False)
+                        ):
+                            vis_eps_no_shot += 1
+                        first_vis_step.pop(w, None)
+                        fired_ep[w] = False
+                        ep_step[w] = 0
                         sc_done = assigned.pop(w)
                         del obs_map[w]
                         self._reset_stream_context(w)
@@ -2790,6 +2834,20 @@ class OnlinePPOTrainer:
                 ),
                 "teammate_only_frames": len(teammate_only_fire_p),
                 "fire_p_vis": float(np.mean(fire_p_vis)) if fire_p_vis else float("nan"),
+                "turn_toward_enemy_frac": (
+                    float(np.mean(turn_toward)) if turn_toward else float("nan")
+                ),
+                "ang_red_vis": float(np.mean(ang_red)) if ang_red else float("nan"),
+                # Fraction of frames on which fire was actually sent (after the fire threshold).
+                "fire_rate_vis": float(np.mean(fired_vis)) if fired_vis else float("nan"),
+                "fire_rate_novis": float(np.mean(fired_novis)) if fired_novis else float("nan"),
+                "ttfs_steps_median": (
+                    float(np.median(ttfs_steps)) if ttfs_steps else float("nan")
+                ),
+                "ttfs_steps": list(ttfs_steps),
+                "vis_episodes_no_shot": int(vis_eps_no_shot),
+                "vis_abs_dy": vis_abs_dy,
+                "novis_abs_dy": novis_abs_dy,
                 "fire_p_novis": float(np.mean(fire_p_novis)) if fire_p_novis else float("nan"),
                 "hm_loc_err_patches": (
                     float(np.mean(hm_loc_errs)) if hm_loc_errs else float("nan")

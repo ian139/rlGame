@@ -856,6 +856,10 @@ def main() -> None:
                 "B": {"vis": [], "novis": []},
             }
             total_dropped: dict[str, int] = {"A": 0, "B": 0}
+            # Aim behaviour on enemy-visible frames (policy arms): weighted by frame/episode counts.
+            aim_stats: dict[str, dict[str, list[float]]] = {
+                arm: {"turn_toward": [], "ang_red": [], "ttfs": [], "no_shot": []} for arm in ("A", "B")
+            }
 
             t0 = time.monotonic()
             for blk in schedule:
@@ -885,8 +889,18 @@ def main() -> None:
                             "fire_p_teammate_only": float(
                                 res.get("fire_p_teammate_only", float("nan"))
                             ),
+                            "fire_rate_vis": float(res.get("fire_rate_vis", float("nan"))),
+                            "fire_rate_novis": float(res.get("fire_rate_novis", float("nan"))),
                         }
                     )
+                    if "ttfs_steps" in res:
+                        aim_stats[arm]["ttfs"].extend(float(x) for x in res["ttfs_steps"])
+                        aim_stats[arm]["no_shot"].append(float(res.get("vis_episodes_no_shot", 0)))
+                        n_vis = len(res.get("vis_abs_dy", []))
+                        for key, src in (("turn_toward", "turn_toward_enemy_frac"), ("ang_red", "ang_red_vis")):
+                            val = float(res.get(src, float("nan")))
+                            if val == val and n_vis > 0:
+                                aim_stats[arm][key].extend([val] * n_vis)
                     for ep in res.get("episodes", []):
                         ep_copy = dict(ep)
                         ep_copy["block_idx"] = b_idx
@@ -905,7 +919,14 @@ def main() -> None:
             ab["aux_means"] = {
                 arm: {
                     k: float(np.nanmean([row[k] for row in aux_stats[arm]]))
-                    for k in ("fire_p_vis", "fire_p_novis", "hm_loc_err_patches", "fire_p_teammate_only")
+                    for k in (
+                        "fire_p_vis",
+                        "fire_p_novis",
+                        "hm_loc_err_patches",
+                        "fire_p_teammate_only",
+                        "fire_rate_vis",
+                        "fire_rate_novis",
+                    )
                 }
                 for arm in ("A", "B")
             }
@@ -932,6 +953,25 @@ def main() -> None:
             }
             if any(turn_q[arm]["vis"] or turn_q[arm]["novis"] for arm in ("A", "B")):
                 ab["turn_yaw_quantiles"] = turn_q
+            aim_report: dict[str, Any] = {}
+            for arm in ("A", "B"):
+                st = aim_stats[arm]
+                if not st["ttfs"] and not st["no_shot"]:
+                    continue
+                n_shot = len(st["ttfs"])
+                n_vis_eps = n_shot + int(sum(st["no_shot"]))
+                aim_report[arm] = {
+                    "turn_toward_enemy_frac": float(np.mean(st["turn_toward"])) if st["turn_toward"] else None,
+                    "ang_red_vis": float(np.mean(st["ang_red"])) if st["ang_red"] else None,
+                    # Game seconds assume the nominal 16 steps per game second; check the timing report.
+                    "ttfs_sec_quantiles": _quantiles([x / 16.0 for x in st["ttfs"]]),
+                    "episodes_enemy_seen": n_vis_eps,
+                    "frac_enemy_seen_without_shot": (
+                        float(sum(st["no_shot"])) / n_vis_eps if n_vis_eps else None
+                    ),
+                }
+            if aim_report:
+                ab["aim_behaviour"] = aim_report
             report["difficulties"][f"d{diff}"] = ab
 
             oa = ab["a"]["overall"]
