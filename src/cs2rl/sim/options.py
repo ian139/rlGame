@@ -178,7 +178,8 @@ class EgoOptionDriver:
 
         self.env, self.policy, self.device, self.greedy = env, policy, device, greedy
         self.cfg = ScriptedTeacherConfig(aim_height=61.0, version=4)
-        self.ctrl = OptionController(env.num_envs, env.max_players, min_steps=env.ctrl.min_steps)
+        min_steps = env.ctrl.min_steps if hasattr(env, "ctrl") else 6
+        self.ctrl = OptionController(env.num_envs, env.max_players, min_steps=min_steps)
         self.hold_after_max = hold_after_max
         self.hold_after = np.zeros(env.num_envs, dtype=np.int64)
         self._rng = np.random.default_rng(0)

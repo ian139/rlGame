@@ -93,6 +93,9 @@ def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = F
     pad = 0 if policy is None or not hasattr(policy, "trunk") else policy.trunk[0].in_features - env.obs_dim
     obs, _ = env.reset(seed)
     p = env.max_players
+    from cs2rl.sim.options import EgoOptionDriver, OptionPolicy
+
+    driver = EgoOptionDriver(env, policy, torch.device("cpu")) if isinstance(policy, OptionPolicy) else None
     switch = HybridSwitch(n) if hybrid else None
     c = dict(novis=0, fire_novis=0, far=0, far_lands=0, mate=0, fire_mate=0, big=0, reduces=0, vis=0, fire_on=0, on=0)
     for _ in range(steps):
@@ -100,7 +103,12 @@ def measure(policy, scenarios, n: int, steps: int, seed: int, *, probe: bool = F
         if pad:
             # Insert absent other-player blocks before the sound features.
             o = np.concatenate([obs[:, :-48], np.zeros((n, pad), np.float32), obs[:, -48:]], axis=1)
-        if policy is None:  # calibration: judge the scripted teacher's own labels
+        if driver is not None:  # an option policy: its label is what scripted v4 executes under the chosen option
+            act = driver(obs)
+            dy = space.dequantize_yaw(act["yaw_bin"])
+            dp = space.dequantize_pitch(act["pitch_bin"])
+            fire = act["buttons"][:, 7] > 0.5
+        elif policy is None:  # calibration: judge the scripted teacher's own labels
             ref = scripted_labels(env, space, ScriptedTeacherConfig(aim_height=61.0, version=teacher_version))
             dy = space.dequantize_yaw(ref["yaw_bin"])
             dp = space.dequantize_pitch(ref["pitch_bin"])
@@ -237,7 +245,9 @@ def main() -> int:
         raise SystemExit("give exactly one of --ckpt and --scripted")
     policy = None
     if args.ckpt:
-        policy = _trainer.load_teacher(args.ckpt)
+        from cs2rl.sim.options import is_option_checkpoint, load_option_policy
+
+        policy = load_option_policy(args.ckpt) if is_option_checkpoint(args.ckpt) else _trainer.load_teacher(args.ckpt)
     hints = {("sim", "obs_nav_hint"): args.nav_hint, ("sim", "obs_aim_hint"): args.aim_hint}
     extra = {**hints, ("sim", "spawn_jitter_pos"): args.jitter_pos, ("sim", "spawn_jitter_yaw"): args.jitter_yaw}
     groups = {
