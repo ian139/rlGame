@@ -324,6 +324,37 @@ Why: the policy pretraining used very little data. Observed on Unity 2026-12-08:
 ## Handoffs (cross-thread requests)
 
 - Data → Main (open, 2026-12-10 21:00 UTC): the Dec 10 zero-shot failure of B-40k (0.0 dmg) and A (1.6) is a compression mismatch, so those two numbers are invalid as a data test. Loading and the live forward path are exact (302/302 tensors, 0 missing/unexpected, live decomposition = training forward to 1e-6). Training frames were all H.264 CRF 24; live frames are raw; with the backbone unfrozen the models collapse on raw frames (B-40k yaw entropy 0.16, p(zero yaw) 0.98 on 337 live chunks) and recover after a JPEG q50 round-trip (entropy 3.12, fire F1 0.32 → 0.63; 1.65 ms/frame). Fix: `eval_jpeg_quality` in `OnlinePPOConfig`, applied to `obs["rgb"]` in `_act_batched`/`_act_streaming` via a PIL JPEG round-trip, `--jpeg-quality-a/-b 50` in `eval_ab` for Data-thread checkpoints only (not v2); snippet in the coordinator thread. Expect the freeze gone, not v2-level play.
+  - Evidence, 337 HUD-free live chunks (`runs/overfit_gate/store`), single-frame forward through main's `load_stage2_actor`:
+
+    | Live frames as fed | B-40k yaw entropy / p(zero yaw) | B-40k fire F1 (thr 0.70) | A entropy | v2 entropy |
+    |---|---|---|---|---|
+    | Raw (Dec 10 session) | 0.16 / 0.98 | 0.32 | 0.46 | 1.50 |
+    | H.264 CRF 24 GOP 128 (as packed) | 3.10 | 0.54 | 3.36 | 2.24 |
+    | JPEG q50 (1.65 ms/frame) | 3.12 | 0.63 | 3.01 | 2.56 |
+    | JPEG q75 | 1.18 | 0.48 | 1.88 | 1.86 |
+    | H.264 intra per frame (76 ms) | 0.59 | 0.43 | 1.65 | 1.42 |
+
+    Dataset frames give entropy 2.5–3.0 for the same models. Not the cause: colour statistics, the centre hint text, channel order, frame motion, context length.
+  - Fix (main thread's files):
+
+    ```python
+    # src/cs2rl/live/ppo.py
+    import io
+    from PIL import Image
+
+    def _jpeg_roundtrip(rgb: np.ndarray, quality: int) -> np.ndarray:
+        buf = io.BytesIO()
+        Image.fromarray(rgb).save(buf, "JPEG", quality=int(quality))
+        return np.asarray(Image.open(io.BytesIO(buf.getvalue())).convert("RGB"))
+
+    # OnlinePPOConfig:  eval_jpeg_quality: int | None = None
+    # _act_batched (and wherever _act_streaming copies obs["rgb"]):
+    #     q = self.cfg.eval_jpeg_quality
+    #     host_np[bi] = obs["rgb"] if q is None else _jpeg_roundtrip(obs["rgb"], q)
+    # scripts/eval_ab.py: --jpeg-quality-a / --jpeg-quality-b -> OnlinePPOConfig(eval_jpeg_quality=...)
+    ```
+
+    q = 50 for every Data-thread checkpoint (A, B, B-40k, later C), none for v2. First-minute check: zero-yaw-bin share drops from 100% to roughly 20–40%.
 - Main → Sim (2026-12-10): `eval_ab --ckpt-a sim_scripted` crashed on the fleet in block 4 (eval set v2.1, d0, 10 workers): `cs2rl.sim.bridge._assign_slots` raised `ValueError: ego slot 9 is not alive in the episode's first snapshot` from `SimTeacherEvalRunner.evaluate_fast_slice` → `live_teacher.act_batch` → `bridge.observe_subset`. Log: `runs/session_dec10/ab_sim_scripted_vs_v2.log`. Main has not touched sim code. Counter-strafe handoff received; queued for after the current DAgger run (one change per run); note the session's teacher is the v2-rules path (`teacher_v2_fire_max_speed`), which stops rather than counter-strafes.
 
 - Data → Main (open, 2026-12-10 18:35 UTC, for the running fleet session's zero-shot evals): B-40k best checkpoint `/Users/ian/.t3/worktrees/rlGame/data-10k-325cd37eab55cece/checkpoints/arm_b_40k_best_13k.pt` (414 MB, step 13,000 of 40,000, val 5.061, sha256 `1eb970892670784a117d245957e6dac270740e3c75cdc85a84d88e72966968ed`), 123.2 h `1k` Dust II, same recipe and seed as the A/B pair. Decoder: expected-value aim + `disable_prev_action=True` + fire threshold **0.70** (chosen on `val_dust2`). Yardstick: angle reduced 58.3 ± 2.4, target direction 60.7 ± 2.4, duel fire F1 73.1 ± 1.4, WASD F1 67.8 ± 0.6; best of all arms so far on every measure.
