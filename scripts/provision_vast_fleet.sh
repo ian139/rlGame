@@ -43,6 +43,12 @@ if [[ ! -f "${LOCAL_REPO}/data/cs2_extract/de_dust2_collision_v2.npz" ]]; then
   exit 1
 fi
 
+# Point the local live dashboard (scripts/live_dashboard.py, :8910) at this box. It re-reads the
+# file before every poll, so no restart is needed when boxes change.
+BOX_FILE="${HOME}/.config/cs2rl/current_box.json"
+mkdir -p "$(dirname "${BOX_FILE}")"
+printf '{"ssh_host": "root@%s", "ssh_port": %s, "updated": "%s"}\n' "${HOST}" "${PORT}" "$(date -u +%FT%TZ)" > "${BOX_FILE}"
+
 T0=$(date +%s)
 echo "=== [1/6] Base packages, swap, and user groups on ${HOST}:${PORT} ==="
 ssh "${SSH_OPTS[@]}" "root@${HOST}" 'set -euo pipefail

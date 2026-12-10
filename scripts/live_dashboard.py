@@ -29,6 +29,11 @@ DEFAULT_SSH_KEY = str(Path.home() / ".ssh" / "id_ed25519_vast")
 DEFAULT_REMOTE_RUNS_DIR = "/root/rlGame/runs"
 DEFAULT_RUN_NAME = ""
 DEFAULT_REPLAYS_DIR = str(Path(__file__).resolve().parents[1] / "runs" / "replays")
+# Written by scripts/provision_vast_fleet.sh (and editable by hand): {"ssh_host", "ssh_port", "run"?}.
+# Re-read before every poll, so a new rented box needs no dashboard restart.
+DEFAULT_BOX_FILE = str(Path.home() / ".config" / "cs2rl" / "current_box.json")
+# Rented boxes come and go and IPs get reused: never touch the user's known_hosts.
+SSH_HOSTKEY_OPTS = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"]
 
 REMOTE_PROBE_TEMPLATE = r"""
 RUNS_DIR=__RUNS_DIR__
@@ -255,9 +260,12 @@ class RemotePoller:
         remote_runs_dir: str,
         default_run: str,
         poll_interval: float,
+        box_file: str | None = None,
     ) -> None:
         self.ssh_host = ssh_host
         self.ssh_port = ssh_port
+        self.box_file = Path(box_file) if box_file else None
+        self._box_mtime: float | None = None
         self.ssh_key = ssh_key
         self.remote_runs_dir = remote_runs_dir
         self.poll_interval = max(2.0, poll_interval)
@@ -277,6 +285,48 @@ class RemotePoller:
 
     def start(self) -> None:
         self._thread.start()
+
+    def refresh_target(self) -> bool:
+        """Re-read the box file; switch host, port and run when it changed. Returns True on a switch."""
+        if self.box_file is None:
+            return False
+        try:
+            mtime = self.box_file.stat().st_mtime
+        except OSError:
+            return False
+        if mtime == self._box_mtime:
+            return False
+        self._box_mtime = mtime
+        try:
+            box = json.loads(self.box_file.read_text(encoding="utf-8"))
+            host, port = str(box["ssh_host"]), int(box["ssh_port"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            with self._lock:
+                self._last_error = f"unreadable box file {self.box_file}: {exc}"
+            return False
+        run = box.get("run")
+        changed = (host, port) != (self.ssh_host, self.ssh_port)
+        if changed:
+            self._close_master()
+            with self._lock:
+                self.ssh_host, self.ssh_port = host, port
+                self._cache.clear()
+                self._resolved.clear()
+                self._last_error = None
+        if isinstance(run, str) and run:
+            with self._lock:
+                if run != self._selected_run:
+                    self._selected_run = run
+                    changed = True
+        return changed
+
+    def _close_master(self) -> None:
+        subprocess.run(
+            ["ssh", "-O", "exit", "-o", f"ControlPath={self.control_path}", "-p", str(self.ssh_port), self.ssh_host],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
 
     def stop(self) -> None:
         self._stop.set()
@@ -322,6 +372,9 @@ class RemotePoller:
             }
 
     def _poll_once(self, run_name: str) -> None:
+        if self.refresh_target():
+            with self._lock:
+                run_name = run_name or self._selected_run
         remote_script = (
             REMOTE_PROBE_TEMPLATE.replace("__RUNS_DIR__", shlex.quote(self.remote_runs_dir))
             .replace("__SEL_RUN__", shlex.quote(run_name))
@@ -330,6 +383,7 @@ class RemotePoller:
             "ssh",
             "-o",
             "BatchMode=yes",
+            *SSH_HOSTKEY_OPTS,
             "-o",
             "ConnectTimeout=8",
             "-o",
@@ -2761,6 +2815,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run", default=DEFAULT_RUN_NAME, help="Default run folder name.")
     parser.add_argument("--replays-dir", default=DEFAULT_REPLAYS_DIR, help="Local directory containing .mp4 replays.")
     parser.add_argument("--poll-interval", type=float, default=5.0, help="Background poll interval in seconds.")
+    parser.add_argument(
+        "--box-file",
+        default=DEFAULT_BOX_FILE,
+        help="JSON {ssh_host, ssh_port, run?} re-read before every poll; overrides --ssh-host/--ssh-port "
+        "when present ('' to disable). Written by scripts/provision_vast_fleet.sh.",
+    )
     return parser.parse_args()
 
 
@@ -2773,11 +2833,17 @@ def main() -> None:
         remote_runs_dir=args.remote_runs_dir,
         default_run=args.run,
         poll_interval=args.poll_interval,
+        box_file=args.box_file or None,
     )
+    poller.refresh_target()
     poller.start()
     replays_dir = Path(args.replays_dir)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(poller, replays_dir))
-    print(f"CS2 Live Dashboard listening on http://{args.host}:{args.port} (polling {args.ssh_host}:{args.ssh_port})", flush=True)
+    print(
+        f"CS2 Live Dashboard listening on http://{args.host}:{args.port} "
+        f"(polling {poller.ssh_host}:{poller.ssh_port}; box file {args.box_file or 'off'})",
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
