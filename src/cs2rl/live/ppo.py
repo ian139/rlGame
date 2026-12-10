@@ -7,6 +7,7 @@ Stage 2b KL anchoring, frozen-backbone fastpath, and fixed-seed combat scenario 
 from __future__ import annotations
 
 import copy
+import io
 import json
 import logging
 import math
@@ -135,6 +136,9 @@ class OnlinePPOConfig:
     eval_aim_temperature: float = EVAL_AIM_TEMPERATURE
     eval_fire_threshold: float = EVAL_FIRE_THRESHOLD
     eval_aim_mode: str = "argmax"  # "expected": nearest bin to the expected aim angle
+    # JPEG round trip of the policy's RGB input at this quality (None: raw frames). For checkpoints
+    # whose backbone trained on compressed video frames and collapses on raw live frames.
+    eval_jpeg_quality: int | None = None
     eval_seed: int = 12345
     seed: int = 42
 
@@ -301,6 +305,18 @@ def _group_log_probs(
     move_lp = b_lp[..., list(_MOVEMENT_BTN_INDICES)].sum(dim=-1)
     other_lp = b_lp[..., list(_OTHER_BTN_INDICES)].sum(dim=-1)
     return torch.stack((p_lp, y_lp, fire_lp, move_lp, other_lp, w_lp), dim=-1)
+
+
+def jpeg_round_trip(rgb: np.ndarray, quality: int | None) -> np.ndarray:
+    """Encode `(H, W, 3)` uint8 RGB as JPEG at `quality` and decode it; `None` returns `rgb` itself."""
+    if quality is None:
+        return rgb
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(rgb, dtype=np.uint8)).save(buf, format="JPEG", quality=int(quality))
+    buf.seek(0)
+    return np.asarray(Image.open(buf).convert("RGB"), dtype=np.uint8)
 
 
 def decode_eval_action(
@@ -1472,7 +1488,7 @@ class OnlinePPOTrainer:
         host_slice = self._rgb_host_buf[:enc_bsz]
         host_np = host_slice.numpy()
         for bi, obs in enumerate(obs_list):
-            host_np[bi] = obs["rgb"]
+            host_np[bi] = jpeg_round_trip(obs["rgb"], self.cfg.eval_jpeg_quality)
         rgb_t = (
             host_slice.to(device=self.device, non_blocking=True)
             .permute(0, 3, 1, 2)

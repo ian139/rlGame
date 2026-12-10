@@ -4580,3 +4580,17 @@ def test_eval_aim_behaviour_turn_toward_ang_red_and_ttfs(tmp_path: Path, monkeyp
     n = int(ev["total_steps"])
     assert n > 2 and ev["fire_rate_vis"] == pytest.approx((n - 2) / n)
     assert ev["vis_episodes_no_shot"] == 0
+
+
+def test_jpeg_round_trip_none_is_identity_and_quality_changes_frames() -> None:
+    from cs2rl.live.ppo import jpeg_round_trip
+
+    rng = np.random.default_rng(0)
+    frame = rng.integers(0, 256, size=(252, 448, 3), dtype=np.uint8)
+    assert jpeg_round_trip(frame, None) is frame  # untouched: same object, no copy, no codec
+    out = jpeg_round_trip(frame, 50)
+    assert out.shape == frame.shape and out.dtype == np.uint8
+    assert not np.array_equal(out, frame)
+    smooth = np.tile(np.linspace(0, 255, 448, dtype=np.uint8)[None, :, None], (252, 1, 3))
+    assert np.abs(jpeg_round_trip(smooth, 50).astype(int) - smooth.astype(int)).mean() < 3.0
+    assert OnlinePPOConfig().eval_jpeg_quality is None
