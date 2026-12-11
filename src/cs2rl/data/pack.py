@@ -1087,6 +1087,10 @@ class PackedShardDataset(Dataset):
     def __len__(self) -> int:
         return len(self.manifest)
 
+    def _adjust_crop_t0(self, row: Any, local_i: int, t0: int, max_off: int) -> int:
+        """Hook for subclasses to move the crop start (e.g. onto frames with a target); identity here."""
+        return t0
+
     def _load_shard_labels_only(self, shard_name: str) -> dict[str, Any]:
         if shard_name in self._cache:
             self._cache.move_to_end(shard_name)
@@ -1172,6 +1176,7 @@ class PackedShardDataset(Dataset):
                     t0 = int(torch.randint(0, max_off + 1, (1,)).item())
             else:
                 t0 = int(torch.randint(0, max_off + 1, (1,)).item())
+            t0 = int(min(max(self._adjust_crop_t0(row, local_i, t0, max_off), 0), max_off))
             tsl = slice(t0, t0 + self.crop_steps)
         else:
             t0 = 0

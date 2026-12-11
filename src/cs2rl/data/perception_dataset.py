@@ -22,10 +22,22 @@ class PerceptionShardDataset(PackedShardDataset):
     (T,10)`; `p00, p11 (T,)`; `frame_ok (T,)` camera, valid frame and annotation present.
     """
 
-    def __init__(self, *args: Any, perception_cache: int = 8, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, perception_cache: int = 8, enemy_crop_prob: float = 0.0, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._pcache: OrderedDict[str, dict[str, np.ndarray]] = OrderedDict()
         self._pcache_n = int(perception_cache)
+        self.enemy_crop_prob = float(enemy_crop_prob)
+
+    def _adjust_crop_t0(self, row: Any, local_i: int, t0: int, max_off: int) -> int:
+        """With `enemy_crop_prob`, place the crop over a frame with an enemy in view, if the window has one."""
+        if self.enemy_crop_prob <= 0.0 or float(torch.rand(1)) >= self.enemy_crop_prob:
+            return t0
+        p = self._perception(str(row["shard_dir"]))
+        steps = np.nonzero((p["in_view"][local_i] & p["is_enemy"][local_i]).any(axis=-1))[0]
+        if len(steps) == 0:
+            return t0
+        s = int(steps[int(torch.randint(len(steps), (1,)))])
+        return s - int(torch.randint(int(self.crop_steps), (1,)))
 
     def _perception(self, shard: str) -> dict[str, np.ndarray]:
         if shard in self._pcache:

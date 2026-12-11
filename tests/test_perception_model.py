@@ -81,3 +81,25 @@ def test_forward_and_loss_backprop() -> None:
     assert torch.isfinite(losses["loss"])
     losses["loss"].backward()
     assert net.head_score.weight.grad is not None and net.head_score.weight.grad.abs().sum() > 0
+
+
+def test_enemy_centred_crop_covers_the_enemy_frame() -> None:
+    from collections import OrderedDict
+
+    from cs2rl.data.perception_dataset import PerceptionShardDataset
+
+    ds = object.__new__(PerceptionShardDataset)
+    ds.crop_steps, ds.enemy_crop_prob, ds._pcache_n = 8, 1.0, 4
+    t_len, enemy_step = 128, 77
+    in_view = np.zeros((2, t_len, 10), bool)
+    is_enemy = np.zeros((2, t_len, 10), bool)
+    in_view[0, enemy_step, 3] = is_enemy[0, enemy_step, 3] = True
+    in_view[1, 10, 4] = True  # a teammate only: not a reason to move the crop
+    ds._pcache = OrderedDict(s0={"in_view": in_view, "is_enemy": is_enemy})
+    max_off = t_len - ds.crop_steps
+    for _ in range(50):
+        t0 = min(max(ds._adjust_crop_t0({"shard_dir": "s0"}, 0, 5, max_off), 0), max_off)
+        assert t0 <= enemy_step < t0 + ds.crop_steps
+    assert ds._adjust_crop_t0({"shard_dir": "s0"}, 1, 5, max_off) == 5
+    ds.enemy_crop_prob = 0.0
+    assert ds._adjust_crop_t0({"shard_dir": "s0"}, 0, 5, max_off) == 5
