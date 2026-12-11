@@ -9,7 +9,10 @@ steps it controlled.
 Round end: a team wins by eliminating the other. A round that hits its step limit is a loss
 for the ego (reward -1.5, the same as a lost round): without the bomb there is nothing to
 defend, and a team that hides must not come out ahead. Evaluations count a timeout as a win
-for neither side.
+for neither side. With gamma 0.995 that charge is nearly invisible early in a long round
+(-1.5 at step 960 is worth about -0.01 at spawn), so `--time-charge X` also charges the ego
+X / (the scenario's step limit) on every step: a round that runs out costs X more, paid as
+the clock runs rather than at the end.
 
 Opponents per episode (`--opponents`): scripted v4, a v4 that walks for a random 0-6 s and
 then holds its angle (`scripted_v4_hold`), older scripts, the fitted bot, and the league:
@@ -72,6 +75,7 @@ def main() -> None:
     ap.add_argument("--league-every", type=int, default=25)
     ap.add_argument("--league-size", type=int, default=8)
     ap.add_argument("--timeout-reward", type=float, default=-1.5)
+    ap.add_argument("--time-charge", type=float, default=0.0, help="total charged per full round, spread evenly over its steps (0 = off)")
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--gamma", type=float, default=0.995)
     ap.add_argument("--lam", type=float, default=0.95)
@@ -114,6 +118,7 @@ def main() -> None:
         env.core.set_allowed_scenarios(list(range(len(base))) * args.search_weight + list(range(len(base), len(scenarios))))
     fingerprint = compute_fingerprint(env.max_players, "legal", True, nav_hint=2, aim_hint=2)
     executor = ScriptedTeacherConfig(aim_height=61.0, version=args.executor_version)
+    step_charge = np.array([args.time_charge / max(s.max_steps, 1) for s in scenarios], dtype=np.float32)
 
     def ego_view() -> np.ndarray:
         return in_view_counts(env)[:, 0] if args.rust_executor else in_view_count(env, 0, executor)
@@ -202,6 +207,7 @@ def main() -> None:
             ctrl.advance(0)
             ego_team = env.globals[:, GF["ego_team"]].copy()
             kind = env.kind.copy()
+            charge = step_charge[env.globals[:, GF["scenario"]].astype(np.int64)]
             obs_np, reward, term, trunc, _ = env.step({k: action[k] for k in ("delta_pitch", "delta_yaw", "buttons")})
             stats.update(env, ego_team, reward, term, trunc)
             for bb in np.flatnonzero(term | trunc):
@@ -213,7 +219,7 @@ def main() -> None:
             for k, v in (("obs", obs), ("extra", ex), ("m", m), ("e", e), ("tg", tg), ("logp", logp), ("val", val)):
                 buf[k][i] = v
             buf["due"][i] = torch.from_numpy(due.astype(np.float32)).to(device)
-            buf["rew"][i] = torch.from_numpy(reward.astype(np.float32)).to(device)
+            buf["rew"][i] = torch.from_numpy(reward.astype(np.float32) - charge).to(device)
             buf["term"][i] = torch.from_numpy(term.astype(np.float32)).to(device)
             buf["trunc"][i] = torch.from_numpy(trunc.astype(np.float32)).to(device)
         env_steps += t * b
