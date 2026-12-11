@@ -79,6 +79,8 @@ class LivePlayerState:
     spotted: bool = False
     spotted_by_slots: tuple[int, ...] = ()
     fov: int = 90
+    plant_progress: float = 0.0  # 0-1 while planting (C4 in hand, arming)
+    defuse_progress: float = 0.0  # 0-1 while defusing
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> LivePlayerState:
@@ -126,6 +128,8 @@ class LivePlayerState:
             spotted=bool(raw.get("spotted", False)),
             spotted_by_slots=spotted_by_tuple,
             fov=fov_val,
+            plant_progress=float(raw.get("plant_progress", 0.0)),
+            defuse_progress=float(raw.get("defuse_progress", 0.0)),
         )
 
 
@@ -145,6 +149,8 @@ class LiveServerSnapshot:
     time_since_plant_sec: float = 0.0
     bomb_pos: tuple[float, float, float] = (0.0, 0.0, 0.0)
     bomb_site: str = ""
+    bomb_state: int = 0  # 0 absent, 1 carried, 2 dropped, 3 planted, 4 defused, 5 exploded
+    bomb_carrier_slot: int = -1
     round_winner: str = ""
     round_end_reason: str = ""
     scenario_applied: bool = True
@@ -178,6 +184,8 @@ class LiveServerSnapshot:
             time_since_plant_sec=float(state.get("time_since_plant_sec", 0.0)),
             bomb_pos=bpos,
             bomb_site=str(state.get("bomb_site", "")),
+            bomb_state=int(state.get("bomb_state", 0)),
+            bomb_carrier_slot=int(state.get("bomb_carrier_slot", -1)),
             round_winner=str(state.get("round_winner", "")),
             round_end_reason=str(state.get("round_end_reason", "")),
             scenario_applied=bool(state.get("scenario_applied", True)),
