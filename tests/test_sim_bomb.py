@@ -302,3 +302,4 @@ def test_plant_rewards_follow_the_live_coefficients() -> None:
     step(env, {0: (USE,)})
     assert env.reward_all[0, 0] == pytest.approx(0.75), "the planter: ego_plant"
     assert env.reward_all[0, 1] == pytest.approx(-0.25), "the CT: opp_plant"
+

@@ -570,6 +570,12 @@ fn blank_player() -> Player {
     }
 }
 
+/// A player's aim points from its feet and duck amount: head, chest (the live protocol.py aim
+/// points), knees.
+fn body_points_at(pos: V3, d: f32) -> [V3; 3] {
+    [pos + v3(0.0, 0.0, 61.0 - 17.0 * d), pos + v3(0.0, 0.0, 46.0 - 12.0 * d), pos + v3(0.0, 0.0, 16.0)]
+}
+
 fn team_idx(team: u8) -> usize {
     if team == TEAM_CT {
         1
@@ -1511,12 +1517,19 @@ impl BatchEnv {
 
     /// Body points of `p` that a viewer can see: head, chest, knees.
     fn body_points(&self, p: &Player) -> [V3; 3] {
-        let d = p.mv.duck_amount;
-        [
-            p.mv.pos + v3(0.0, 0.0, 61.0 - 17.0 * d), // live protocol.py head aim point
-            p.mv.pos + v3(0.0, 0.0, 46.0 - 12.0 * d), // live protocol.py chest aim point
-            p.mv.pos + v3(0.0, 0.0, 16.0),
-        ]
+        body_points_at(p.mv.pos, p.mv.duck_amount)
+    }
+
+    /// `visible_point` for a batch of (eye, player) pairs: `eyes` and `feet` are flat `[N, 3]`,
+    /// `duck` is `[N]`; writes the aim point (head, chest, knees, then the edge points) or NaN
+    /// to `out` `[N, 3]`. For the perception model's labels, so eyes and brain share one rule.
+    pub fn visible_points(&self, eyes: &[f32], feet: &[f32], duck: &[f32], out: &mut [f32]) {
+        out.par_chunks_mut(3).enumerate().for_each(|(i, o)| {
+            let eye = v3(eyes[3 * i], eyes[3 * i + 1], eyes[3 * i + 2]);
+            let pts = body_points_at(v3(feet[3 * i], feet[3 * i + 1], feet[3 * i + 2]), duck[i]);
+            let p = self.visible_point(eye, &pts);
+            o.copy_from_slice(&p.map_or([f32::NAN; 3], |p| [p.x, p.y, p.z]));
+        });
     }
 
     /// The first of a player's body points (`body_points`) in clear sight from `eye`: head,

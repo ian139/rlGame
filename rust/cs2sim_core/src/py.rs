@@ -319,6 +319,19 @@ impl SimCore {
         Ok(())
     }
 
+    /// `BatchEnv::visible_points`: `eyes`, `feet` float32 `[N, 3]`, `duck` `[N]`, `out` `[N, 3]`
+    /// (the aim point in clear sight, or NaN).
+    fn visible_points(&self, py: Python<'_>, eyes: RoF<'_>, feet: RoF<'_>, duck: RoF<'_>, mut out: RwF<'_>) -> PyResult<()> {
+        let (e, f, d, o) = (eyes.as_slice()?, feet.as_slice()?, duck.as_slice()?, out.as_slice_mut()?);
+        let n = d.len();
+        want("eyes", e.len(), n * 3)?;
+        want("feet", f.len(), n * 3)?;
+        want("out", o.len(), n * 3)?;
+        let env = &self.env;
+        py.detach(|| env.visible_points(e, f, d, o));
+        Ok(())
+    }
+
     /// Per env: can the player in `slot` plant or defuse right now (bomb rules on, alive, on
     /// the ground, the carrier inside a plant zone or a CT within reach of the planted bomb)?
     /// `out` is uint8 `[B]`.

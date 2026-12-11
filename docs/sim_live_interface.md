@@ -118,20 +118,27 @@ Essential:
 
 | field | unit | target precision (1σ) | used for |
 |---|---|---|---|
-| yaw offset of the aim point from the crosshair | degrees, signed | ≤ 0.5° within 1,000 u (≤ 1° beyond) | executor aim and fire gate (fires within 1.5°; a head at 600 u is about 0.7° wide, a chest about 3°), features 13 and 19 |
+| yaw offset of the aim point from the crosshair | degrees, signed | target ≤ 0.5° within 1,000 u (≤ 1° beyond); a target, not a pass line: the label noise floor is about 0.07° p50 / 0.6° p90, and stage 3 uses the measured error | executor aim and fire gate (fires within 1.5°; a head at 600 u is about 0.7° wide, a chest about 3°), features 13 and 19 |
 | pitch offset of the aim point | degrees, signed | ≤ 0.5° | as above |
-| distance to the enemy | units | ±10% (±20% still usable) | projection to a world position: memory (4-7), nav goal, association |
+| distance to the enemy | units | ±10% (±20% still usable; a size cue, so expect more beyond ~1,500 u; reported per distance band) | projection to a world position: memory (4-7), nav goal, association |
 | confidence | 0-1 | calibrated | detection threshold, chosen on held-out frames |
+
+Inputs the perception model needs besides the frame: the zoom level (`is_scoped` /
+`zoom_level`, game vector): offsets in degrees depend on the field of view, which narrows when
+scoped. The sim's agents carry rifles that do not scope, so for them the field of view is fixed.
 
 Nice to have (the core can do without them; add only if they fit the budget): height of the aim
 point relative to the eye (else derived from pitch, distance and the floor below), which body
 part the aim point is (head / chest / pelvis), the enemy's facing, radar red dots and the bomb
 from pixels (both come from the game vector in v1).
 
-"Aim point" = the point the executor shoots at: the first of head, chest, pelvis in clear sight
-(the sim's `visible_point`). An enemy is "in view" when that point is inside the rendered field
-of view (±53.13° yaw, ±36.87° pitch) with a clear line; partly hidden enemies count when any of
-the three points shows.
+"Aim point" = the point the executor shoots at: the first of head (feet + 61 − 17·duck u), chest
+(+46 − 12·duck) and knees (+16) in clear sight, then points 8-12 u to either side of them at a
+wall edge (the sim's `visible_point`). Labels use the core's own implementation, so eyes and brain
+share one rule: `SimCore.visible_points(eyes [N,3], feet [N,3], duck [N], out [N,3])` gives the
+aim point or NaN (tested against the executor's aim points, `tests/test_sim_interface.py`). An
+enemy is "in view" when its aim point is inside the rendered field of view (±53.13° yaw, ±36.87°
+pitch unscoped) with a clear line.
 
 Timing: the main thread's budget is **≤ 15 ms for one batched forward pass over all workers**
 (9-10 frames at 448×252), inside a 62.5 ms step that already runs at 71.5 ms median in eval. The
@@ -141,7 +148,9 @@ fallback carries the precision (the pixel model's offset drives the executor's t
 directly; the brain still decides), so precision and speed are traded in the review between the
 Data and main threads, not assumed here.
 
-Accuracy report (stage 2) on held-out live frames against the live teacher's ground truth: per
+Accuracy report (stage 2) on held-out live frames against the live teacher's ground truth (needs
+per-player truth logged in the live chunks: aim-point offsets, distance, height, team, alive,
+clear sight; the Data thread asked the main thread for it): per
 distance band, yaw/pitch error (median and 90th percentile), distance error, miss rate, false
 positives per frame on no-enemy frames and on frames with only teammates. These numbers are the
 error model of stage 3.
