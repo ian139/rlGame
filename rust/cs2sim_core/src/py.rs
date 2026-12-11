@@ -270,7 +270,7 @@ impl SimCore {
     }
 
     /// Per env, the source of the ego's legal goal: 0 none, 1 remembered sighting or sound,
-    /// 2 scenario enemy spawn, 3 fixed map point. `out` is uint8 `[B]`.
+    /// 2 scenario enemy spawn, 3 fixed map point, 4 the bomb objective. `out` is uint8 `[B]`.
     fn ego_goal_kinds(&self, mut out: RwU8<'_>) -> PyResult<()> {
         let o = out.as_slice_mut()?;
         want("out", o.len(), self.env.num_envs())?;
@@ -316,6 +316,16 @@ impl SimCore {
         want("buttons", bt.len(), b * p * env::NUM_BUTTONS)?;
         let env = &self.env;
         py.detach(|| env.scripted_actions(pl, ver, mv, hold, rank, &bins, dp, dy, bt));
+        Ok(())
+    }
+
+    /// Per env: can the player in `slot` plant or defuse right now (bomb rules on, alive, on
+    /// the ground, the carrier inside a plant zone or a CT within reach of the planted bomb)?
+    /// `out` is uint8 `[B]`.
+    fn slot_bomb_ready(&self, mut out: RwU8<'_>, slot: usize) -> PyResult<()> {
+        let o = out.as_slice_mut()?;
+        want("out", o.len(), self.env.num_envs())?;
+        self.env.slot_bomb_ready(slot, o);
         Ok(())
     }
 

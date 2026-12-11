@@ -477,6 +477,9 @@ pub struct Env {
     bomb: Bomb,
     /// A CT has seen the bomb where it now lies (dropped or planted); reset when it moves.
     bomb_seen_ct: bool,
+    /// With the bomb: the site each team plays for this round (index `team_idx`): the Ts
+    /// attack it, the CTs hold it. Drawn at reset; the Ts take the site the carrier spawns in.
+    team_site: [u8; 2],
 }
 
 /// Action inputs for one `step`, flat row-major `[B, P, ..]`.
@@ -621,6 +624,7 @@ impl BatchEnv {
                 ext_max_steps: 0,
                 bomb: Bomb::Absent,
                 bomb_seen_ct: false,
+                team_site: [bomb::SITE_A; 2],
             })
             .collect();
         let allowed = (0..scenarios.len()).collect();
@@ -727,7 +731,13 @@ impl BatchEnv {
                     self.aim_points_of(e, s, 0, &mut aim[..p * 3]);
                 }
                 let opts = script::Opts { mv: moves[b * p + s], hold_fire: hold_fire[b * p + s] != 0, target_rank: target_rank[b * p + s] };
-                let (pitch, yaw, keys) = script::act(pl, p, s, v, walk, look, &aim[..p * 3], opts, bins);
+                let (pitch, yaw, mut keys) = script::act(pl, p, s, v, walk, look, &aim[..p * 3], opts, bins);
+                if self.bomb_can_use(e, s) && opts.mv <= script::MOVE_STOP && script::in_view_count(pl, p, s) == 0 {
+                    // Plant or defuse: stand still and hold `use` (`scripted_action_for_slot`).
+                    keys[..4].fill(false);
+                    keys[BTN_FIRE] = false;
+                    keys[BTN_USE] = true;
+                }
                 dp[s] = pitch;
                 dy[s] = yaw;
                 for (o, k) in bt[s * NUM_BUTTONS..(s + 1) * NUM_BUTTONS].iter_mut().zip(keys) {
@@ -1069,6 +1079,17 @@ impl BatchEnv {
             p.has_defuser = sc.defusers & (1 << i) != 0;
         }
         e.bomb_seen_ct = false;
+        if self.sp.bomb {
+            for t in 0..2 {
+                e.team_site[t] = if self.uniform(e, STREAM_RESET) < 0.5 { bomb::SITE_A } else { bomb::SITE_B };
+            }
+            if sc.bomb_carrier >= 0 && (sc.bomb_carrier as usize) < e.n {
+                let here = bomb::site_at(e.players[sc.bomb_carrier as usize].mv.pos);
+                if here != bomb::SITE_NONE {
+                    e.team_site[0] = here;
+                }
+            }
+        }
         e.bomb = if self.sp.bomb && sc.bomb_carrier >= 0 && (sc.bomb_carrier as usize) < e.n {
             Bomb::Carried(sc.bomb_carrier as usize)
         } else {
@@ -1307,7 +1328,8 @@ impl BatchEnv {
             }
         }
         e.step += 1;
-        if self.sp.bomb && !e.round_over && !e.bomb.is_planted() && e.step >= self.scenarios[e.scenario].max_steps {
+        let has_bomb = !matches!(e.bomb, Bomb::Absent);
+        if has_bomb && !e.round_over && !e.bomb.is_planted() && e.step >= self.scenarios[e.scenario].max_steps {
             // Round time ran out with no bomb planted: the CTs win.
             e.round_over = true;
             e.winner = TEAM_CT;
@@ -1340,15 +1362,7 @@ impl BatchEnv {
     /// Is the player in slot `i` planting or defusing this tick (holding `use` on the ground
     /// where it counts)?
     fn bomb_pinned(&self, e: &Env, i: usize) -> bool {
-        let p = &e.players[i];
-        if !p.alive || !p.buttons[BTN_USE] || !p.mv.on_ground {
-            return false;
-        }
-        match e.bomb {
-            Bomb::Carried(k) => k == i && bomb::site_at(p.mv.pos) != bomb::SITE_NONE,
-            Bomb::Planted { pos, .. } => p.team == TEAM_CT && bomb::in_defuse_reach(p.mv.pos, pos, self.sp.defuse_range),
-            _ => false,
-        }
+        e.players[i].buttons[BTN_USE] && self.bomb_can_use(e, i)
     }
 
     /// One tick of the bomb: drop and pickup, plant and defuse progress, the explosion.
@@ -1639,6 +1653,12 @@ impl BatchEnv {
         }
         let me = &e.players[k];
         let t = team_idx(me.team);
+        // With the bomb, the objective comes first for the carrier and for CTs once it is
+        // planted; everyone else chases fresh sightings and sounds and otherwise plays for it.
+        let objective = if self.sp.bomb { self.objective_goal(e, k) } else { None };
+        if let Some((pos, true)) = objective {
+            return Some((pos, 4));
+        }
         let mut best: Option<(f32, V3)> = None;
         for j in 0..e.n {
             if !e.players[j].alive || e.players[j].team == me.team {
@@ -1653,10 +1673,60 @@ impl BatchEnv {
         if let Some((_, pos)) = best {
             return Some((pos, 1));
         }
+        if let Some((pos, _)) = objective {
+            return Some((pos, 4));
+        }
         let sc = &self.scenarios[e.scenario];
         let spawns: Vec<V3> = sc.spawns.iter().filter(|sp| sp.team != me.team).map(|sp| sp.pos).collect();
         let stage = e.goal_stage[k] as usize % (spawns.len() + MAP_POINTS.len());
         Some(if stage < spawns.len() { (spawns[stage], 2) } else { (MAP_POINTS[stage - spawns.len()], 3) })
+    }
+
+    /// The bomb objective for player `k` from what it knows, and whether it overrides fresh
+    /// sightings: the carrier walks to its team's site; other Ts go to a dropped bomb, else
+    /// the site, and after the plant stay by the bomb; CTs hold their site, and after the plant
+    /// go to the bomb if a CT has seen it, else to the planted site (overriding).
+    fn objective_goal(&self, e: &Env, k: usize) -> Option<(V3, bool)> {
+        let me = &e.players[k];
+        let site = |t: usize| bomb::site_centre(e.team_site[t]);
+        if me.team == TEAM_T {
+            match e.bomb {
+                Bomb::Carried(c) if c == k => site(0).map(|p| (p, true)),
+                Bomb::Carried(_) => site(0).map(|p| (p, false)),
+                Bomb::Dropped(p) => Some((p, false)),
+                Bomb::Planted { pos, .. } => Some((pos, false)),
+                _ => None,
+            }
+        } else {
+            match e.bomb {
+                Bomb::Planted { pos, site: s, .. } => {
+                    if e.bomb_seen_ct { Some((pos, true)) } else { bomb::site_centre(s).map(|p| (p, true)) }
+                }
+                Bomb::Carried(_) | Bomb::Dropped(_) => site(1).map(|p| (p, false)),
+                _ => None,
+            }
+        }
+    }
+
+    /// Can the player in slot `i` plant or defuse right now if it holds `use` (alive, on the
+    /// ground, the carrier inside a plant zone or a CT within reach of the planted bomb)?
+    fn bomb_can_use(&self, e: &Env, i: usize) -> bool {
+        let p = &e.players[i];
+        if !self.sp.bomb || i >= e.n || !p.alive || !p.mv.on_ground {
+            return false;
+        }
+        match e.bomb {
+            Bomb::Carried(k) => k == i && bomb::site_at(p.mv.pos) != bomb::SITE_NONE,
+            Bomb::Planted { pos, .. } => p.team == TEAM_CT && bomb::in_defuse_reach(p.mv.pos, pos, self.sp.defuse_range),
+            _ => false,
+        }
+    }
+
+    /// Per env: can the player in `slot` plant or defuse right now (`bomb_can_use`)?
+    pub fn slot_bomb_ready(&self, slot: usize, out: &mut [u8]) {
+        for (e, o) in self.envs.iter().zip(out.iter_mut()) {
+            *o = self.bomb_can_use(e, slot) as u8;
+        }
     }
 
     /// Per env, where the ego's legal goal comes from (`legal_goal_kind`; 0 = no goal).
@@ -1671,7 +1741,10 @@ impl BatchEnv {
     fn update_goals(&self, e: &mut Env) {
         let now = e.tick as f32 * self.sp.tick_dt;
         for k in 0..e.n {
-            let Some(goal) = self.legal_goal(e, k) else { continue };
+            let Some((goal, kind)) = self.legal_goal_kind(e, k) else { continue };
+            if kind == 4 {
+                continue; // the objective is held, not ticked off
+            }
             let me = &e.players[k];
             // Reached: close to it and with a clear line to the spot at standing eye height (or
             // standing on it), so a goal round a corner is not ticked off through the wall.

@@ -57,7 +57,7 @@ import numpy as np
 from cs2rl.models.action_space import ActionSpace
 from cs2rl.sim.env import GF, PF, FastSimVecEnv
 
-FORWARD, BACK, LEFT, RIGHT, FIRE = 0, 1, 2, 3, 7
+FORWARD, BACK, LEFT, RIGHT, FIRE, USE = 0, 1, 2, 3, 7, 11
 # Movement options a policy can choose in place of the script's own (`options["move"]`):
 # the script's movement, stand still, side-step left or right of the view, back off along the path.
 MOVE_SCRIPT, MOVE_STOP, MOVE_LEFT, MOVE_RIGHT, MOVE_BACK = range(5)
@@ -150,7 +150,25 @@ def scripted_action(
         env.core.ego_aim_points(aim, cfg.aim_first)
     else:
         env.core.ego_waypoints(waypoint)
-    return scripted_action_arrays(env.players, env.players[:, 0, PF["los_mask"]].astype(np.int64), waypoint, cfg, look, aim, options)
+    los = env.players[:, 0, PF["los_mask"]].astype(np.int64)
+    act = scripted_action_arrays(env.players, los, waypoint, cfg, look, aim, options)
+    return _bomb_use(env, 0, env.players, los, act, options)
+
+
+def _bomb_use(env: FastSimVecEnv, slot: int, players: np.ndarray, los: np.ndarray, act: dict, options: dict | None) -> dict:
+    """With the bomb rules on: a player that can plant or defuse right now, with no enemy in its
+    own view and movement left to the script (or stopped), stands still and holds `use`. Same
+    rule as the Rust executor (`BatchEnv::scripted_actions`)."""
+    ready = np.zeros(env.num_envs, dtype=np.uint8)
+    env.core.slot_bomb_ready(ready, slot)
+    if not ready.any():
+        return act
+    move = np.asarray(options["move"]) if options is not None and "move" in options else np.zeros(env.num_envs, dtype=np.int64)
+    use = (ready > 0) & (move <= MOVE_STOP) & ~enemies_in_view(players, los).any(axis=1)
+    act["buttons"][use, :4] = 0.0
+    act["buttons"][use, FIRE] = 0.0
+    act["buttons"][use, USE] = 1.0
+    return act
 
 
 def scripted_action_arrays(
@@ -373,7 +391,7 @@ def scripted_action_for_slot(
         aim = np.zeros((n, p, 3), dtype=np.float32)
         env.core.ego_aim_points(aim, cfg.aim_first, slot)
         aim = aim[:, order]
-    return scripted_action_arrays(players, los, walk, cfg, look, aim, options)
+    return _bomb_use(env, slot, players, los, scripted_action_arrays(players, los, walk, cfg, look, aim, options), options)
 
 
 # The configurations the Rust executor (`SimCore.scripted_actions`, rust/cs2sim_core/src/script.rs)

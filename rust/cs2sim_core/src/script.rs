@@ -42,6 +42,7 @@ const FLICK_PITCH_STEP: f64 = 30.0;
 
 /// `MOVE_*` in scripted_teacher.py.
 pub const MOVE_SCRIPT: i64 = 0;
+pub const MOVE_STOP: i64 = 1;
 pub const MOVE_LEFT: i64 = 2;
 pub const MOVE_RIGHT: i64 = 3;
 pub const MOVE_BACK: i64 = 4;

@@ -149,8 +149,9 @@ class FastSimVecEnv:
             if self.cfg.scenario_names
             else default_sim_scenarios()
         )
+        bomb_rules = bool(self.cfg.params.get(("sim", "bomb"), 0.0))
         unsupported = [s.name for s in self.scenarios if s.kind == "retake"]
-        if unsupported and not self.cfg.retakes_as_elimination:
+        if unsupported and not (self.cfg.retakes_as_elimination or bomb_rules):
             raise ValueError(f"retake scenarios need bomb rules, which the simulator lacks: {unsupported}")
         self.action_space = ActionSpace()
         self.num_envs = int(self.cfg.num_envs)
@@ -171,13 +172,16 @@ class FastSimVecEnv:
             mesh.triangles, mesh.flags, meta, spawns, self.num_envs, self.max_players, int(self.cfg.seed)
         )
         # Bomb carrier per scenario (used with the ("sim", "bomb") param): the spawn marked
-        # `has_bomb`, else the first T in slot order; -1 when the scenario has no T.
+        # `has_bomb`, else the first T in slot order. Only retakes, scenarios with a marked
+        # spawn and rounds of 40 s or more get a bomb; shorter duels and skirmishes stay
+        # elimination only (too short to reach a site), and so does a scenario with no T.
         carriers = []
         for sc in self.scenarios:
             ordered = self._slot_order(sc)
             marked = [k for k, sp in enumerate(ordered) if getattr(sp, "has_bomb", False)]
             ts = [k for k, sp in enumerate(ordered) if sp.team == "T"]
-            carriers.append(marked[0] if marked else ts[0] if ts else -1)
+            bomb_round = bool(marked) or sc.kind == "retake" or sc.max_steps >= 640
+            carriers.append(-1 if not bomb_round else marked[0] if marked else ts[0] if ts else -1)
         self.core.set_scenario_bomb(carriers, [0] * len(self.scenarios))
 
         r = self.cfg.rewards

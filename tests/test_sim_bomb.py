@@ -24,10 +24,10 @@ STEPS_TO_DEFUSE = 161
 STEPS_PER_SECOND = 16
 
 
-def make_env(t_pos, ct_pos, ego="T", max_steps=2000, bomb=True, obs_bomb=False) -> FastSimVecEnv:
+def make_env(t_pos, ct_pos, ego="T", max_steps=2000, bomb=True, obs_bomb=False, carrier=True) -> FastSimVecEnv:
     sc = CombatScenario(
         name="bomb_test", kind="duel", map_name="de_dust2", ego_team=ego, max_steps=max_steps,
-        spawns=(SpawnPoint("T", t_pos, yaw=0.0, weapon="weapon_ak47"), SpawnPoint("CT", ct_pos, yaw=0.0, weapon="weapon_m4a1")),
+        spawns=(SpawnPoint("T", t_pos, yaw=0.0, weapon="weapon_ak47", has_bomb=carrier), SpawnPoint("CT", ct_pos, yaw=0.0, weapon="weapon_m4a1")),
     )  # fmt: skip
     params = {("sim", "bomb"): float(bomb), ("sim", "terminate_on_ego_death"): 0.0, ("sim", "obs_bomb"): float(obs_bomb)}
     env = FastSimVecEnv(FastSimConfig(num_envs=1, scenarios=(sc,), obs_mode="legal", seed=0, auto_reset=False, params=params))
@@ -246,3 +246,50 @@ def test_option_policy_reads_the_objective_block_and_round_trips(tmp_path) -> No
     again = load_option_policy(tmp_path / "p.pt")
     assert again.net.objective == OBS_BOMB
     assert torch.allclose(again.dists(obs, extra)[3], policy.eval().dists(obs, extra)[3])
+
+
+def test_short_duels_keep_elimination_rules_with_bomb_rules_on() -> None:
+    env = make_env(MID, B_SITE, max_steps=20, carrier=False)  # under 40 s and no marked carrier: no bomb
+    assert bomb_state(env) == 0
+    for _ in range(19):
+        step(env)
+    term, trunc, _ = step(env)
+    assert trunc and not term, "no bomb: running out the clock is a timeout, not a CT win"
+
+
+def test_scripted_executors_plant_and_agree_on_bomb_rounds() -> None:
+    from cs2rl.sim.scenarios import FULL_ROUND_SCENARIOS
+    from cs2rl.sim.scripted_teacher import (
+        ScriptedTeacherConfig,
+        scripted_action_for_slot,
+        scripted_actions_rust,
+    )
+
+    scenarios = tuple(s for s in FULL_ROUND_SCENARIOS if len(s.spawns) == 2)
+    params = {("sim", "obs_live_compat"): 1.0, ("sim", "obs_nav_hint"): 2.0, ("sim", "obs_aim_hint"): 2.0, ("sim", "bomb"): 1.0,
+              ("sim", "terminate_on_ego_death"): 0.0}  # fmt: skip
+    n = 64
+    env = FastSimVecEnv(FastSimConfig(num_envs=n, scenarios=scenarios, seed=3, obs_mode="legal", auto_reset=False, params=params))
+    env.set_controlled_slots([0, 1])
+    env.reset(3)
+    cfg = ScriptedTeacherConfig(aim_height=61.0, version=5)
+    version = np.full((n, 2), 5, np.uint8)
+    live = np.ones(n, dtype=bool)
+    planted = used = 0
+    for t in range(1000):
+        dp, dy = np.zeros((n, 2), np.float32), np.zeros((n, 2), np.float32)
+        bt = np.zeros((n, 2, 12), np.uint8)
+        scripted_actions_rust(env, version, dp, dy, bt)
+        used += int(bt[live, :, 11].sum())
+        if t % 20 == 0:
+            for s in (0, 1):
+                ref = scripted_action_for_slot(env, s, cfg)["buttons"] > 0.5
+                assert np.array_equal(ref[live], bt[live, s] > 0), f"step {t} slot {s}"
+        _, _, term, trunc, _ = env.step({"delta_pitch": dp, "delta_yaw": dy, "buttons": bt.astype(np.float32)})
+        done = live & (term | trunc).astype(bool)
+        planted += int((env.globals[done, GF["bomb_state"]] >= 3).sum())
+        live &= ~done
+        if not live.any():
+            break
+    assert not live.any(), "every round ends (by elimination, the bomb or the clock)"
+    assert used > 0 and planted >= n // 4, f"scripted Ts plant in a good share of 1v1 rounds ({planted} of {n})"
