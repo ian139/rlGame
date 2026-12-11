@@ -132,6 +132,7 @@ Revised order:
 - [ ] Root cause of the client stall at `/reset` (NETWORK_DISCONNECT_OVERFLOW from TerminateRound). Mitigated by core pinning and auto-rejoin; not fixed.
 - [ ] Step-rate headroom: lower `fps_max` for clients, consider putting clients on one GPU, reserve trainer cores.
 - [ ] The roadmap's "Verify before relying on" list (`docs/gamesense_roadmap.md`): recoil cvars, server-side player_footstep, smoke/flash spotted state, multi-client sv_lan join, DreamedCS2Env review.
+- [ ] HUD information for the pixel policy (coordinator, 2026-12-11). Live clients run HUD-off to match the dataset, so the student cannot see round time, bomb status (planted/site/timer), its own health, armour or ammo, all of which a human reads off the HUD. Before objective play matters, add them as a small legal state vector input alongside the frames: the dataset's states carry them for pretraining, and the live bridge has them. Map the sim's bomb/timer features one-to-one onto the same vector. Not started; needs a design note before any code.
 - [ ] Roadmap stages 2–5 (game-sense features, utility, 2v2 retakes) after v7/v8.
 - [ ] Candidate after v7 (coordinate with the Data thread): mix CounterStrike-1K human full-round chunks into DAgger as a small-weight BC term.
   - Today the 1K data only reaches live training indirectly: it pretrained the Stage 2b start checkpoint, and DAgger's replay buffer holds only live chunks.
