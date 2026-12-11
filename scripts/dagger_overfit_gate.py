@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import time
@@ -214,6 +215,10 @@ def main() -> None:
     ap.add_argument("--teacher", choices=sorted(TEACHER_PRESETS), required=True)
     ap.add_argument("--frames", type=int, default=5000)
     ap.add_argument("--num-workers", type=int, default=10)
+    ap.add_argument("--workers", type=int, nargs="+", default=None,
+                    help="Worker indices to use instead of 0..num-workers-1 (e.g. clients relaunched at another render setting)")
+    ap.add_argument("--capture-resample", choices=["bilinear", "box"], default=None,
+                    help="Downscale filter when the client renders larger than 448x252 (box = area)")
     ap.add_argument("--bot-difficulty", type=int, default=0)
     ap.add_argument("--host-timescale", type=float, default=0.9)
     ap.add_argument("--held-out-frac", type=float, default=0.10)
@@ -231,6 +236,8 @@ def main() -> None:
         env_sec["scenario_names"] = tuple(env_sec["scenario_names"])
     env_cfg = LiveCS2EnvConfig(**env_sec)
     bridge_cfg = X11BridgeConfig(**{k: v for k, v in raw["bridge"].items() if hasattr(X11BridgeConfig, k)})
+    if args.capture_resample is not None:
+        bridge_cfg = dataclasses.replace(bridge_cfg, capture_resample=args.capture_resample)
     # Same teacher as the matching eval_ab arm: defaults plus the named preset, nothing from yaml.
     d_sec = teacher_config_overrides(raw["dagger"], args.teacher)
     d_sec.update(
@@ -255,6 +262,9 @@ def main() -> None:
     cfg = LiveDAggerConfig(**{k: v for k, v in d_sec.items() if hasattr(LiveDAggerConfig, k)})
 
     specs = default_worker_specs(args.num_workers, base_bridge_port=27099, base_display_num=10)
+    if args.workers is not None:
+        all_specs = default_worker_specs(max(args.workers) + 1, base_bridge_port=27099, base_display_num=10)
+        specs = [all_specs[i] for i in args.workers]
     vec_env = VectorizedLiveCS2Env.from_worker_specs(specs, env_cfg_template=env_cfg, bridge_cfg_template=bridge_cfg)
     trainer = LiveDAggerTrainer(vec_env, cfg, device=torch.device("cuda"))
     t0 = time.perf_counter()

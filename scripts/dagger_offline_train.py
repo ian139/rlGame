@@ -31,6 +31,7 @@ import torch
 
 from cs2rl.live.dagger import LiveDAggerConfig, LiveDAggerTrainer
 from cs2rl.live.live_env import LiveCS2Env, LiveCS2EnvConfig
+from cs2rl.live.ppo import jpeg_round_trip
 from cs2rl.live.vec_live_env import VectorizedLiveCS2Env
 from cs2rl.live.x11_bridge import X11BridgeConfig
 
@@ -87,6 +88,12 @@ def main() -> None:
     ap.add_argument("--chunks-per-update", type=int, default=128)
     ap.add_argument("--holdout-min-update", type=int, default=70)
     ap.add_argument("--fire-on-target", type=float, default=None)
+    ap.add_argument(
+        "--jpeg-quality",
+        type=int,
+        default=None,
+        help="JPEG round trip of every stored frame (for bases trained on compressed video)",
+    )
     ap.add_argument("--output-dir", required=True)
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
     ap.add_argument("--seed", type=int, default=0)
@@ -143,6 +150,8 @@ def main() -> None:
                     ch = {k: z[k] for k in z.files}
                 if args.fire_on_target is not None:
                     ch = relabel_fire_on_target(ch, args.fire_on_target)
+                if args.jpeg_quality is not None:
+                    ch["rgb"] = np.stack([jpeg_round_trip(f, args.jpeg_quality) for f in ch["rgb"]])
                 batch.append(ch)
             s = trainer.dagger_update(chunks=batch, persist=False)
             u += 1

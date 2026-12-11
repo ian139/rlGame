@@ -674,12 +674,12 @@ def main() -> None:
     ap.add_argument(
         "--ckpt-a",
         required=True,
-        help="Checkpoint A path, 'teacher', 'teacher:occluded', 'teacher:v2', 'teacher:v2:occluded', 'teacher:v2:fire73', 'sim_scripted', 'sim_scripted:v2', or 'sim_teacher:<path>'",
+        help="Checkpoint A path, 'teacher', 'teacher:occluded', 'teacher:v2', 'teacher:v2:occluded', 'teacher:v2:fire73', 'teacher:v2:fire73:ontarget', 'sim_scripted', 'sim_scripted:v2', or 'sim_teacher:<path>'",
     )
     ap.add_argument(
         "--ckpt-b",
         required=True,
-        help="Checkpoint B path, 'teacher', 'teacher:occluded', 'teacher:v2', 'teacher:v2:occluded', 'teacher:v2:fire73', 'sim_scripted', 'sim_scripted:v2', or 'sim_teacher:<path>'",
+        help="Checkpoint B path, 'teacher', 'teacher:occluded', 'teacher:v2', 'teacher:v2:occluded', 'teacher:v2:fire73', 'teacher:v2:fire73:ontarget', 'sim_scripted', 'sim_scripted:v2', or 'sim_teacher:<path>'",
     )
     for arm in ("a", "b"):
         ap.add_argument(
@@ -803,6 +803,8 @@ def main() -> None:
             return TeacherEvalRunner(vec_env, preset="v2", allow_occluded_oracle=True)
         if ckpt == "teacher:v2:fire73":
             return TeacherEvalRunner(vec_env, preset="v2-fire73")
+        if ckpt == "teacher:v2:fire73:ontarget":
+            return TeacherEvalRunner(vec_env, preset="v2-fire73-ontarget")
         if ckpt == "sim_scripted":
             return SimTeacherEvalRunner(vec_env, None, scripted_version=1)
         if ckpt == "sim_scripted:v2":

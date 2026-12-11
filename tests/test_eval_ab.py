@@ -177,7 +177,12 @@ def test_teacher_arms_use_shared_presets_and_training_matches() -> None:
     class _Vec:
         envs = [object(), object()]
 
-    arms = {"v1": "teacher", "v2": "teacher:v2", "v2-fire73": "teacher:v2:fire73"}
+    arms = {
+        "v1": "teacher",
+        "v2": "teacher:v2",
+        "v2-fire73": "teacher:v2:fire73",
+        "v2-fire73-ontarget": "teacher:v2:fire73:ontarget",
+    }
     assert set(arms) == set(TEACHER_PRESETS)
     for preset in arms:
         runner = eval_ab.TeacherEvalRunner(_Vec(), preset=preset)
@@ -190,6 +195,8 @@ def test_teacher_arms_use_shared_presets_and_training_matches() -> None:
         assert train_cfg.lr == 1e-4
     assert eval_ab.TeacherEvalRunner(_Vec(), preset="v2-fire73").cfg.teacher_v2_fire_max_speed == 73.0
     assert eval_ab.TeacherEvalRunner(_Vec(), preset="v2").cfg.teacher_v2_fire_max_speed == 30.0
+    ontarget = eval_ab.TeacherEvalRunner(_Vec(), preset="v2-fire73-ontarget").cfg
+    assert ontarget.teacher_v2_fire_max_turn_deg == 1.5 and ontarget.teacher_v2_fire_max_speed == 73.0
     assert eval_ab.TeacherEvalRunner(_Vec(), preset="v1").cfg.teacher_v2_turn_rules is False
     with pytest.raises(ValueError):
         teacher_config_overrides({}, "v3")

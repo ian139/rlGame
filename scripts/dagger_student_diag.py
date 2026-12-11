@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from cs2rl.live.ppo import load_stage2_actor
+from cs2rl.live.ppo import jpeg_round_trip, load_stage2_actor
 from cs2rl.models.action_space import ActionSpace
 
 FIRE = 7
@@ -41,6 +41,12 @@ def main() -> None:
     ap.add_argument("--max-update", type=int, default=10**9)
     ap.add_argument("--max-chunks", type=int, default=200)
     ap.add_argument("--output-json", default=None)
+    ap.add_argument(
+        "--jpeg-quality",
+        nargs="*",
+        default=None,
+        help="Per-checkpoint JPEG quality (same order as ckpts; 'none' for raw frames)",
+    )
     ap.add_argument("ckpts", nargs="+")
     args = ap.parse_args()
 
@@ -55,7 +61,13 @@ def main() -> None:
     print(f"{len(chunks)} vis chunks from {args.store} (updates {args.min_update}..{args.max_update})")
     report: dict[str, dict] = {}
 
-    for ck in args.ckpts:
+    qualities = [None] * len(args.ckpts)
+    if args.jpeg_quality:
+        if len(args.jpeg_quality) != len(args.ckpts):
+            raise SystemExit("--jpeg-quality needs one value per checkpoint")
+        qualities = [None if q.lower() == "none" else int(q) for q in args.jpeg_quality]
+
+    for ck, quality in zip(args.ckpts, qualities, strict=True):
         pol, _ = load_stage2_actor(ck, device=dev, freeze_backbone=True)
         pol.eval()
         space = ActionSpace(pol.cfg.action_space)
@@ -66,7 +78,8 @@ def main() -> None:
             "am_y", "am_p", "ev_y", "ev_p", "s25_y", "s25_p",
         )}
         for ch in chunks:
-            rgb = torch.from_numpy(ch["rgb"]).permute(0, 3, 1, 2).unsqueeze(0).to(dev)
+            frames = ch["rgb"] if quality is None else np.stack([jpeg_round_trip(f, quality) for f in ch["rgb"]])
+            rgb = torch.from_numpy(frames).permute(0, 3, 1, 2).unsqueeze(0).to(dev)
             n_t = int(ch["target_yaw_bin"].shape[0])
             pad = max(0, 15 - int(ch["ctx_len"]))
             valid = torch.ones((1, rgb.shape[1] + pad), dtype=torch.bool, device=dev)
@@ -91,7 +104,8 @@ def main() -> None:
         err_proxy = a["lab_turn"] / 0.85
         turning = np.abs(a["lab_y"]) >= 0.5
         res: dict[str, object] = {"steps": int(len(err_proxy))}
-        print(f"\n== {Path(ck).parent.name}/{Path(ck).name}: {len(err_proxy)} enemy-visible steps")
+        q_note = f", JPEG q{quality}" if quality is not None else ""
+        print(f"\n== {Path(ck).parent.name}/{Path(ck).name}{q_note}: {len(err_proxy)} enemy-visible steps")
         for name in ("am", "ev", "s25"):
             sy, sp = a[f"{name}_y"], a[f"{name}_p"]
             err = np.hypot(sy - a["lab_y"], sp - a["lab_p"])
