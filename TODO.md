@@ -49,6 +49,18 @@ Stages (in order; a stage starts when the one it depends on has a usable result)
 5. [~] **Live glue** (Main; draft design and the live-source table for stage 1: `docs/eyes_brain_live_glue.md`). Built so far: plugin game-vector additions (bomb state with dropped/carried position and carrier, own plant/defuse progress; builds on .NET 10, not yet run live), `player_ground_truth` in chunks, and `cs2rl.live.eyes_brain.PerceivedObsBridge` (live snapshot + detections → `observe_detections`), calls `set_episode_scenario` on each episode's first snapshot; equals the sim's own observation on every feature (`tests/test_eyes_brain.py`). Screen + radar/HUD vector -> perception -> sim-style observation (sim memory rules via the bridge) -> agent -> executor actions, within the 62 ms step; fallback if aim precision is the limit: the pixel model does the final aim correction and the agent decides everything else. Unit tests and a timing budget.
 6. [ ] **Live evaluation** (Main; needs the user's budget). eval_ab vs v2 on eval set v2.1, plus a replay clip.
 
+## cs2.c pixel-RL track (user-approved 2026-12-11, parallel to eyes + brain, gated)
+
+Why: real RL has only been possible in the Rust sim, which has no pixels; live is too slow and costly for more than imitation. cs2.c (github.com/Infatoshi/cs2.c, MIT, released 2026-12-11, claims unverified) is a clean-room CUDA CS2 with all 7 maps, a comp 5v5 bomb mode, grenades, scripted bots, a built-in reward and a batched API that returns rendered frames (`cs2_wm_step_continuous_into`). Thousands of frames/s per Unity GPU against ~300/s from the live fleet. NVIDIA only (Unity A40s; not the Mac, not the 1080 Tis). Eyes + brain continues unchanged; this track only adds.
+
+Stages (each starts when the one before passes):
+1. [ ] **Game files** (user): DepotDownloader on the Mac with the user's own login, `-os linux`, file list `~/cs2_files/files.txt` (pak01_*.vpk + maps/de_dust2.vpk) into `~/cs2_files/cs2`; Data copies to Unity. No credentials on Unity.
+2. [ ] **Build and fidelity check** (Data): build, compile de_dust2, compare movement and recoil with saved live logs (recoil tables already identical; bullet scale 2.0 vs live 1.75).
+3. [ ] **Transfer gate** (Data): perception trained on cs2.c + real frames vs real only, scored on held-out real frames. This gate decides both synthetic perception data and pixel RL.
+4. [ ] **Pixel RL harness** (Main; plumbing may start now on the zero-VPK synthetic arena, no long training before stage 3 passes): wrap cs2.c for VisualActionPolicy (our action space, 16 Hz, capture-matched render, JPEG q50 round trip, visual randomisation), PPO starting from the best weights, on Unity.
+5. [ ] **Live check** (Main; needs the user's budget): eval_ab of the cs2.c-RL policy vs v2.
+6. [ ] **Brain in cs2.c** (Sim, later): only after its game logic is audited against our sim (about 4k lines, thin bots).
+
 ## Compute cost policy (set by the user, 2026-12-08)
 
 - Don't pay for idle boxes. Vast instance 64816197 (2× RTX 4090) costs about $1.22/hour running and about $0.10/hour stopped (220 GB disk). A fresh box takes about 20 minutes to set up (about $0.40 of box time).
