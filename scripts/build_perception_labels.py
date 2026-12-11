@@ -156,13 +156,18 @@ def main() -> int:
     hub = CounterStrikeHub(release=args.release, cache_dir=args.cache_dir)
     t0 = time.time()
     totals = {"windows": 0.0, "steps_ok": 0.0, "steps": 0.0}
-    for mid, mrows in man.groupby("match_id"):
-        tables = {str(mid): MatchTables(hub, str(mid))}
-        for shard, srows in mrows.groupby("shard_dir"):
-            stats = build_shard(root / str(shard), srows, tables)
-            for k, v in stats.items():
-                totals[k] += v
-        print(f"[perception_raw] match {mid}: {len(mrows)} windows, {time.time() - t0:.0f}s", flush=True)
+    # A shard can hold windows of several matches: build each shard once, with every match it needs.
+    tables: dict[str, MatchTables] = {}
+    for shard, srows in man.groupby("shard_dir", sort=True):
+        for mid in srows.match_id.astype(str).unique():
+            if mid not in tables:
+                if len(tables) >= 3:
+                    tables.pop(next(iter(tables)))
+                tables[mid] = MatchTables(hub, mid)
+                print(f"[perception_raw] loaded match {mid}, {time.time() - t0:.0f}s", flush=True)
+        stats = build_shard(root / str(shard), srows, tables)
+        for k, v in stats.items():
+            totals[k] += v
     cov = totals["steps_ok"] / max(1.0, totals["steps"])
     print(json.dumps({"shards_dir": str(root), **totals, "camera_and_state_coverage": cov}), flush=True)
     if cov < 0.9:
