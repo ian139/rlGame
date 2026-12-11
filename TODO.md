@@ -25,6 +25,22 @@ The single list of goals for all agent threads. Read it at the start of every tu
 - **Near-term milestone:** a pretrained base that does real damage on the live fleet with no fine-tuning, then beats DAgger v2 under `eval_ab`.
 - **Later measurement (not built yet):** harder bot difficulties, play against earlier checkpoints, human playtests, and a human-likeness measure against dataset statistics (turn-speed and reaction-time distributions).
 
+## Eyes + brain architecture (TOP PRIORITY from 2026-12-11, user-approved)
+
+Why: live training only imitates a scripted teacher and has tied v2; real RL is only fast enough in the sim, which can't render pixels. So split the bot: a pixel **perception** model ("eyes") estimates what the sim agent needs from the screen, and the **sim-trained agent** ("brain") makes the decisions. New tactics learned in the sim then reach the live bot without retraining the pixel model.
+
+User decisions: map position (and other radar-level self state) may come from the game like a radar, so the bot is not strictly pixel-only for self-localisation; enemies must still be perceived from pixels. HUD-level self state (health, armour, ammo, weapon, round/bomb timers) also comes from the game as a legal HUD vector.
+
+Ownership: Sim thread leads the interface and the brain; Data thread builds the eyes; main thread builds the live glue and runs live sessions. Changes across lines go through Handoffs.
+
+Stages (in order; a stage starts when the one it depends on has a usable result):
+1. [ ] **Interface spec** (Sim, with Data and Main reviewing). For every feature of the sim agent's observation (current schema incl. bomb block), mark its live source: (a) from the game/radar/HUD vector, (b) perceived from pixels, (c) computed by the sim's own memory rules from (a)+(b) over time (last seen, team knowledge), or (d) dropped. Decide sound: add audio capture, or retrain the agent without sound features. Write it next to the observation layout with the perception output format (per visible enemy: screen direction, distance, height, in-view flag; enough precision for aim, see stage 2). One document, reviewed by all three threads.
+2. [ ] **Perception model** (Data). From pixels, predict per visible enemy direction (yaw/pitch offset from the crosshair), distance and in-view, at aim-grade precision (target about 1°, not the 3° heatmap cells), trained on the human dataset's per-frame labels, then adapted on the saved live chunks (JPEG/recompression handling as learned). Report accuracy vs the live teacher's ground truth on held-out live frames, including false positives on no-enemy frames and teammates.
+3. [ ] **Brain that tolerates imperfect eyes** (Sim). Retrain the current best sim agent (o3, then the bomb version) with a perception-error model in the sim: missed detections, position noise, one-step delay, false positives, measured from stage 2's held-out errors. Report the drop vs perfect observation.
+4. [ ] **Offline closed-loop test** (Sim + Data). Feed stage 2's estimates on recorded live frames through the bridge into the stage-3 agent and compare its decisions with the live teacher's; and run the agent in the sim with stage 2's measured error model. Gate for spending money: the combined bot must look clean offline on both enemy-visible and no-enemy steps.
+5. [ ] **Live glue** (Main). Screen + radar/HUD vector -> perception -> sim-style observation (sim memory rules via the bridge) -> agent -> executor actions, within the 62 ms step; fallback if aim precision is the limit: the pixel model does the final aim correction and the agent decides everything else. Unit tests and a timing budget.
+6. [ ] **Live evaluation** (Main; needs the user's budget). eval_ab vs v2 on eval set v2.1, plus a replay clip.
+
 ## Compute cost policy (set by the user, 2026-12-08)
 
 - Don't pay for idle boxes. Vast instance 64816197 (2× RTX 4090) costs about $1.22/hour running and about $0.10/hour stopped (220 GB disk). A fresh box takes about 20 minutes to set up (about $0.40 of box time).
@@ -475,3 +491,4 @@ Why: the policy pretraining used very little data. Observed on Unity 2026-12-08:
 - 2026-12-08: human-data scale-up is the top priority. VPT-style recipe: imitate at scale, then fine-tune live. The current policy pretraining used ~8.9 POV-hours (1.1 of Dust II, 1-second clips; observed in the Unity shard manifests); `10k` offers ~9,824.
 - 2026-12-08 (audit): DAgger versions paused; pretraining must match deployment (prev-action off, HUD-free frames) and is judged by live zero-shot `eval_ab`. See the audit section.
 - 2026-12-08: user set the finish line (holds up against real players, human-looking as a side goal, human-data lean, all maps eventually) and the compute cost policy (no idle boxes).
+- 2026-12-11: eyes + brain architecture adopted (user-approved): pixel perception feeding the sim-trained agent; map position from the game like a radar. Live DAgger refinements continue offline but are no longer the main line.
