@@ -36,6 +36,7 @@ from cs2rl.live.ppo import (
     EVAL_AIM_TEMPERATURE,
     EVAL_FIRE_THRESHOLD,
     decode_eval_action,
+    jpeg_round_trip,
     sample_factorized_action,
 )
 from cs2rl.live.protocol import LivePlayerState, select_ego_player
@@ -1560,7 +1561,9 @@ def record_eval_reel(args: argparse.Namespace) -> Path:
             while True:
                 tick_wall_ts = time.monotonic()
                 rgb_raw = obs["rgb"].copy()
-                rgb_t = torch.from_numpy(rgb_raw).to(device=device).permute(2, 0, 1).unsqueeze(0)
+                # The policy sees the JPEG round trip (bases trained on compressed video); the reel shows raw frames.
+                rgb_in = jpeg_round_trip(rgb_raw, args.jpeg_quality)
+                rgb_t = torch.from_numpy(rgb_in).to(device=device).permute(2, 0, 1).unsqueeze(0)
 
                 with (
                     torch.inference_mode(),
@@ -1991,6 +1994,12 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=EVAL_AIM_TEMPERATURE,
         help="Aim sampling temperature with --no-deterministic-aim (default: ppo eval value).",
+    )
+    parser.add_argument(
+        "--jpeg-quality",
+        type=int,
+        default=None,
+        help="JPEG round trip of each frame before the policy sees it (as eval_ab --jpeg-quality-a).",
     )
     parser.add_argument(
         "--aim-mode",
