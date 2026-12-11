@@ -14,8 +14,9 @@ pytest.importorskip("cs2rl_sim_core", reason="build rust/cs2sim_core with `matur
 import cs2rl_sim_core as core  # noqa: E402
 
 from cs2rl.live.protocol import LivePlayerState, LiveServerSnapshot  # noqa: E402
+from cs2rl.live.scenarios import resolve_scenarios  # noqa: E402
 from cs2rl.sim.assets import resolve_collision_path  # noqa: E402
-from cs2rl.sim.env import PF  # noqa: E402
+from cs2rl.sim.env import GF, PF  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not resolve_collision_path().is_file(), reason="Dust2 collision mesh is not on this machine")
 if not hasattr(core.SimCore, "observe_detections"):
@@ -62,12 +63,6 @@ def _snapshot_from_sim(env, b: int, spotted: np.ndarray) -> LiveServerSnapshot:
     return LiveServerSnapshot(map_name="de_dust2", players=tuple(players))
 
 
-# Own-feature indices of the nav hint (walk point bearing 18, 20; look point bearing 21): the legal
-# goal behind them falls back to the enemy's spawn side, which the bridge's core cannot know from a
-# live snapshot (it runs a placeholder scenario). Sim handoff 2026-12-11.
-NAV_HINT = (18, 20, 21)
-
-
 def _glue_vs_sim() -> tuple[np.ndarray, np.ndarray]:
     from cs2rl.live.eyes_brain import PerceivedObsBridge
 
@@ -87,23 +82,19 @@ def _glue_vs_sim() -> tuple[np.ndarray, np.ndarray]:
         new_episode=[True] * sim.num_envs,
         detections=dets,
         participants=[[p.slot for p in s.players] for s in snaps],
+        scenarios=[sim.scenarios[int(sim.globals[b, GF["scenario"]])] for b in range(sim.num_envs)],
     )
     assert (sim_interface._blocks(sim)[:, :, 3] > 0).any(), "some enemies were in view"
     return obs, sim.obs_all[:, 0]
 
 
-def test_glue_reproduces_the_sims_observation_apart_from_the_nav_hint() -> None:
+def test_glue_reproduces_the_sims_own_observation_from_a_live_snapshot() -> None:
     obs, ref = _glue_vs_sim()
     assert obs.shape == ref.shape
-    keep = np.ones(obs.shape[1], dtype=bool)
-    keep[list(NAV_HINT)] = False
-    assert np.allclose(obs[:, keep], ref[:, keep], atol=2e-3), np.abs(obs[:, keep] - ref[:, keep]).max()
+    assert np.allclose(obs, ref, atol=2e-3), np.abs(obs - ref).max()
 
 
-@pytest.mark.xfail(strict=True, reason="the bridge core lacks the scenario's spawns for the nav hint's legal goal (Sim handoff)")
-def test_glue_reproduces_the_nav_hint() -> None:
-    obs, ref = _glue_vs_sim()
-    assert np.allclose(obs[:, list(NAV_HINT)], ref[:, list(NAV_HINT)], atol=2e-3)
+DUEL = resolve_scenarios(["dust2_a_long_duel_ct"])[0]  # its CT ego at live slot 0, T at slot 5
 
 
 def test_unspotted_enemies_carry_no_position_and_radar_off_hides_spotted_ones() -> None:
@@ -116,7 +107,7 @@ def test_unspotted_enemies_carry_no_position_and_radar_off_hides_spotted_ones() 
     outs = {}
     for radar in (True, False):
         bridge = PerceivedObsBridge(1, 2, radar=radar)
-        bridge.observe_perceived([snap], [0], [0], [288], [True], nodet, participants=[[0, 5]])
+        bridge.observe_perceived([snap], [0], [0], [288], [True], nodet, participants=[[0, 5]], scenarios=[DUEL])
         outs[radar] = bridge._players[0, 1].copy()
     assert outs[True][PF["pos"]] == pytest.approx(1120.0)  # the radar shows it
     assert outs[False][PF["pos"] : PF["pos"] + 3].tolist() == [0.0, 0.0, 0.0]  # hidden: no position
@@ -131,3 +122,18 @@ def test_bomb_row_codes_state_site_and_carrier() -> None:
     assert row.tolist() == [3.0, -1.0, 10.0, 20.0, 30.0, 2.0, 7.5, 0.0]
     carried = LiveServerSnapshot(bomb_state=1, bomb_carrier_slot=4, bomb_pos=(1.0, 2.0, 3.0))
     assert PerceivedObsBridge._bomb_row(carried, {0: 0, 4: 1})[:2].tolist() == [1.0, 1.0]
+
+
+def test_episode_spawn_rows_order_ego_mates_foes_and_find_the_carrier() -> None:
+    from cs2rl.live.eyes_brain import episode_spawn_rows
+    from cs2rl.live.scenarios import CombatScenario, SpawnPoint
+
+    sc = CombatScenario(
+        "t", "skirmish", "de_dust2", "T",
+        (SpawnPoint("CT", (1, 0, 0), 0.0, weapon="weapon_m4a1"), SpawnPoint("T", (2, 0, 0), 0.0, weapon="weapon_ak47"),
+         SpawnPoint("T", (3, 0, 0), 0.0, weapon="weapon_ak47", has_bomb=True)),
+        max_steps=500,
+    )  # fmt: skip
+    team, max_st, rows, carrier = episode_spawn_rows(sc)
+    assert (team, max_st, carrier) == (2, 500, 1)
+    assert rows[:, 1].tolist() == [2.0, 3.0, 1.0] and rows[:, 0].tolist() == [2.0, 2.0, 3.0]

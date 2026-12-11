@@ -23,8 +23,9 @@ import cs2rl_sim_core as _core
 import numpy as np
 
 from cs2rl.live.protocol import LiveServerSnapshot
+from cs2rl.live.scenarios import CombatScenario
 from cs2rl.sim.bridge import LiveObsBridge
-from cs2rl.sim.env import PF
+from cs2rl.sim.env import PF, TEAM_NUM, WEAPON_ITEM_IDS
 
 # Enemy row features the glue may fill without perception: who is in the slot and whether it lives.
 _ENEMY_KEEP = ("active", "team", "alive")
@@ -67,6 +68,7 @@ class PerceivedObsBridge(LiveObsBridge):
         detections: np.ndarray,
         *,
         participants: Sequence[Sequence[int] | None] | None = None,
+        scenarios: Sequence[CombatScenario | None] | None = None,
         render_angles: np.ndarray | None = None,
     ) -> np.ndarray:
         """Ego observations `[num_envs, obs_dim]`.
@@ -74,7 +76,9 @@ class PerceivedObsBridge(LiveObsBridge):
         `detections` is float32 `[num_envs, MAX_DETS, 5]`: yaw offset (deg, + left), pitch offset
         (deg, + down) of each detection's aim point from the crosshair, distance (u), height (u),
         confidence; NaN rows are empty. `render_angles` `[num_envs, 2]` (pitch, yaw) replaces the
-        ego's view angles when given.
+        ego's view angles when given. On an episode's first snapshot `participants[b]` and
+        `scenarios[b]` (the live scenario being played) are required: the core's nav hint falls back
+        to the scenario's spawns.
         """
         b_n = self.num_envs
         dets = np.ascontiguousarray(detections, dtype=np.float32)
@@ -91,8 +95,13 @@ class PerceivedObsBridge(LiveObsBridge):
                 part = None if participants is None else participants[b]
                 if part is None:
                     raise ValueError(f"env {b}: participants (the scenario's live slots) are required on an episode's first snapshot")
+                sc = None if scenarios is None else scenarios[b]
+                if sc is None:
+                    raise ValueError(f"env {b}: the episode's scenario is required on its first snapshot")
                 self._slots[b] = self._assign_slots(snap, int(ego_slots[b]), part)
                 self._clip[b] = {}
+                team, max_st, rows, carrier = episode_spawn_rows(sc)
+                self.core.set_episode_scenario(b, team, max_st, rows, carrier=carrier)
             if not self._slots[b]:
                 raise ValueError(f"env {b}: observe called before an episode's first snapshot")
             self._fill_row(b, snap, self._players)
@@ -136,3 +145,25 @@ class PerceivedObsBridge(LiveObsBridge):
         row[6] = float(snap.time_since_plant_sec) if state == 3 else 0.0
         row[7] = 0.0  # CT knows the bomb position only by sight: no bomb detector yet
         return row
+
+
+def episode_spawn_rows(sc: CombatScenario) -> tuple[int, int, np.ndarray, int]:
+    """`(ego team, step limit, spawn rows [n, 8], bomb carrier slot)` for `set_episode_scenario`.
+
+    Rows follow the bridge's slot order (ego = its team's first spawn, then its teammates, then the
+    enemies, each in listed order), in the core's layout: team, x, y, z, yaw, pitch, weapon item
+    id, health. The carrier is the slot of the spawn with the bomb, else -1.
+    """
+    ego_idx = next(i for i, sp in enumerate(sc.spawns) if sp.team == sc.ego_team)
+    mates = [sp for i, sp in enumerate(sc.spawns) if i != ego_idx and sp.team == sc.ego_team]
+    foes = [sp for sp in sc.spawns if sp.team != sc.ego_team]
+    order = [sc.spawns[ego_idx], *mates, *foes]
+    rows = np.array(
+        [
+            (TEAM_NUM[sp.team], *sp.pos, sp.yaw, sp.pitch, WEAPON_ITEM_IDS[sp.weapon or "weapon_ak47"], sp.health)
+            for sp in order
+        ],
+        dtype=np.float32,
+    )
+    carrier = next((i for i, sp in enumerate(order) if sp.has_bomb), -1)
+    return TEAM_NUM[sc.ego_team], int(sc.max_steps), rows, carrier
