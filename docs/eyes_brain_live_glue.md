@@ -44,6 +44,51 @@ after the capture, `capture_to_snapshot` p50 9.3 ms, p90 20.5 ms, p99 31.8 ms, i
 from the same step as the frame, up to about two ticks newer. For self state this is harmless. For
 projecting a perceived enemy into the world it matters only during fast turns (section 2.3).
 
+## 1b. Review of the Sim thread's spec (`docs/sim_live_interface.md`), live side, 2026-12-11
+
+The coordinator's decisions (TODO, eyes + brain section) supersede the open questions in section 1:
+radar spots allowed behind a flag, bomb per the existing legality rule, sound dropped for now.
+
+Game vector, field by field against the plugin snapshot:
+- Present: own position, view angles, velocity, on-ground, duck, health, armour, helmet, clip,
+  reserve, reloading, weapon; teammates' position, yaw (radar facing), health, alive; alive counts
+  (from `player_alive`); round time used (`round_time_elapsed_sec` plus the scenario's limit);
+  carrier (`has_bomb`, ego and teammates), kit (`has_defuser`), planted, site, time since plant,
+  planted bomb position.
+- **Missing: dropped-bomb position.** `bomb_pos` is set only once the bomb is planted. Needs a
+  plugin addition: the `weapon_c4` entity with no owner -> position and a `bomb_dropped` flag.
+- **Missing: own plant / defuse progress.** Not in the snapshot. Plugin addition: `CC4`
+  arming state and arming start time for the planter, `CPlantedC4` defuse countdown and
+  `being_defused` for the defuser, reported as progress 0-1 on the ego's row. Main thread adds both
+  in the plugin as part of stage 5 (the plugin builds locally with the .NET 10 SDK).
+- Clip size per weapon: a static table on the glue side (the sim already has one).
+
+Conflicts and changes to agree:
+1. **Radar spots.** The spec proposes own perception only in v1; the coordinator allowed
+   teammate-spotted enemies behind a flag, with the brain trained under random dropout of them.
+   Live supplies them from `spotted_by_slots` (note its first-contact lag). Suggest the sim exposes
+   one param for it, trained with dropout, and the glue sets it per `eval_ab` arm.
+2. **Association must be one implementation.** The spec's rule (nearest last-seen within 300 u,
+   no motion model; leftovers to never-seen, else longest-unseen) replaces my draft's Hungarian +
+   motion model. To keep sim and live identical it should live in the Rust core: the perceived
+   mode of `observe_external` takes the raw detections per env (up to 5 × [yaw offset, pitch
+   offset, distance, height, confidence]) plus the ego's eye position and view angles, and does
+   projection, association and the "perceived this step" flags itself. The glue then only
+   passes arrays; it never builds enemy rows in Python.
+3. **Projection angles.** The detection is relative to the frame's view; the game vector is read
+   ~9 ms later (p99 32 ms). The glue passes the view angles it believes the frame was rendered with
+   (the previous snapshot's angles plus the commanded turn, when the turn exceeded ~2°); the core
+   takes them as an input rather than reading the ego row's angles.
+4. **Perception budget.** The spec budgets ~20 ms for perception; the eval step is already 71.5 ms
+   median against 62.5. Ask for ≤ 15 ms for the batch of 9-10 frames on a 4090 (coordinator: hard
+   requirement), so total glue compute stays near 25-30 ms.
+5. **Planting.** Fits the live action path: the glue maps a planting `use` to weapon class 42 (C4,
+   key 5, already in `weapon_class_to_key`) on the first step and holds `fire` every following
+   step until the plant event, never moving (a planter cannot move; release restarts). At
+   timescale 0.9 the 216-tick plant is ~60 agent steps. Defuse is the live `use` button (index 11).
+6. Teammate facing: the radar shows it, and the snapshot has exact yaw; quantise it in sim and
+   live alike if the radar cone is coarser than the sim's feature.
+
 ## 2. Stage 5: the live glue
 
 ### 2.1 Per-step pipeline (one fleet step, all workers batched)
