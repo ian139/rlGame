@@ -4628,3 +4628,22 @@ def test_dagger_obs_jpeg_quality_applies_to_student_input_and_stored_frames(tmp_
     assert buf.size == 8
     assert seen and set(seen) == {50}
     assert (buf.rgb[: buf.size] == 3).all()
+
+
+def test_disk_chunk_store_skips_and_counts_unreadable_chunks(tmp_path, caplog) -> None:
+    from cs2rl.live.dagger import DiskChunkStore
+
+    store = DiskChunkStore(tmp_path / "store")
+    for i in range(3):
+        store.add({"x": np.full((4, 4), i, dtype=np.float32)}, has_vis=True, update_idx=0)
+    bad = store.vis_paths[1]
+    raw = bad.read_bytes()
+    bad.write_bytes(raw[: len(raw) // 2])  # truncated write
+    store2 = DiskChunkStore(tmp_path / "store")
+    with caplog.at_level("WARNING"):
+        out = store2.sample(3, np.random.default_rng(0), vis_balance_prob=1.0)
+    assert len(out) == 2
+    assert store2.unreadable == [bad]
+    assert bad not in store2.vis_paths and len(store2) == 2
+    assert "unreadable chunk" in caplog.text
+    assert len(store2.sample(3, np.random.default_rng(1), vis_balance_prob=1.0)) == 2
