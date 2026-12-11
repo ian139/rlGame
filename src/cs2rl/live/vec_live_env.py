@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -43,6 +44,10 @@ def default_worker_specs(
 
     Game-server and client-vcon ports follow `scripts/launch_live_fleet.sh` defaults.
     """
+    # CS2RL_SKIP_WORKERS="1,5": leave those worker indices out (a client that will not join) and
+    # take the next healthy ones instead, so num_workers still counts live workers.
+    skip = {int(x) for x in os.environ.get("CS2RL_SKIP_WORKERS", "").split(",") if x.strip()}
+    indices = [i for i in range(int(num_workers) + len(skip)) if i not in skip][: int(num_workers)]
     return [
         LiveWorkerSpec(
             worker_id=i,
@@ -52,7 +57,7 @@ def default_worker_specs(
             game_server_port=base_game_server_port + i,
             client_vcon_port=base_client_vcon_port + i,
         )
-        for i in range(int(num_workers))
+        for i in indices
     ]
 
 
