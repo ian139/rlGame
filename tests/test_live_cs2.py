@@ -4659,3 +4659,31 @@ def test_default_worker_specs_skips_listed_workers(monkeypatch) -> None:
     assert [s.display for s in specs] == [":10", ":12", ":13"]
     monkeypatch.delenv("CS2RL_SKIP_WORKERS")
     assert [s.worker_id for s in default_worker_specs(3)] == [0, 1, 2]
+
+
+def test_dagger_chunks_carry_per_player_ground_truth(tmp_path) -> None:
+    from cs2rl.live.protocol import GT_MAX_OTHERS, GT_PLAYER_FIELDS
+
+    env = LiveCS2Env(
+        LiveCS2EnvConfig(step_hz=16.0, pace_realtime=False, max_episode_steps=16),
+        server_client=_FakeServerBridge(steps_per_round=6),  # type: ignore[arg-type]
+        client_bridge=MockClientBridge(height=252, width=448),
+    )
+    policy = VisualActionPolicy(
+        VisualActionPolicyConfig(backbone="dinov2_s", pretrained=False, d_model=64, n_layers=1, n_heads=4,
+                                 freeze_backbone=True)
+    )
+    trainer = LiveDAggerTrainer(
+        env,
+        LiveDAggerConfig(output_dir=str(tmp_path / "gt"), total_updates=1, rollout_steps=8, context_len=4,
+                         chunk_len=4, freeze_backbone=True, cache_backbone_tokens=False, precision="fp32"),
+        policy=policy,
+        device="cpu",
+    )
+    trainer.collect_rollout()
+    buf = trainer.buffers[0]
+    assert buf.gt_players.shape[1:] == (GT_MAX_OTHERS, len(GT_PLAYER_FIELDS))
+    valid = buf.gt_players[: buf.size, :, GT_PLAYER_FIELDS.index("valid")]
+    assert (valid.sum(axis=1) > 0).all()  # every step has the other players' rows
+    ch = trainer._extract_chunk_dict(buf, 0, 0, 4)
+    assert ch["gt_players"].shape == (4, GT_MAX_OTHERS, len(GT_PLAYER_FIELDS)) and ch["gt_ego"].shape == (4, 3)
