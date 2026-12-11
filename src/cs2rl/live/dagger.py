@@ -25,7 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cs2rl.live.live_env import LiveCS2Env, episode_win_score
-from cs2rl.live.ppo import decode_eval_action, sample_factorized_action
+from cs2rl.live.ppo import decode_eval_action, jpeg_round_trip, sample_factorized_action
 from cs2rl.live.protocol import (
     LivePlayerState,
     LiveServerSnapshot,
@@ -157,6 +157,9 @@ class LiveDAggerConfig:
     aux_crosshair_enemy_weight: float = 0.5
 
     precision: str = "bf16"
+    # JPEG round trip of every collected frame (student input and stored chunk), for bases trained on
+    # compressed video; None keeps raw frames.
+    obs_jpeg_quality: int | None = None
     save_every_updates: int = 5
     keep_last_checkpoints: int = 5
     keep_milestone_every: int = 25
@@ -1965,7 +1968,10 @@ class LiveDAggerTrainer:
                 if is_start:
                     self._reset_stream_context(w)
 
-                obs_batch.append(self.vec_env.current_obs(w))
+                obs_w = self.vec_env.current_obs(w)
+                if self.cfg.obs_jpeg_quality is not None:
+                    obs_w = {**obs_w, "rgb": jpeg_round_trip(obs_w["rgb"], self.cfg.obs_jpeg_quality)}
+                obs_batch.append(obs_w)
                 ep_starts.append(is_start)
 
                 env_w = self.vec_env.envs[w]

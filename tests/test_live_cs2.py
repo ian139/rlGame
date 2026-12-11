@@ -4594,3 +4594,37 @@ def test_jpeg_round_trip_none_is_identity_and_quality_changes_frames() -> None:
     smooth = np.tile(np.linspace(0, 255, 448, dtype=np.uint8)[None, :, None], (252, 1, 3))
     assert np.abs(jpeg_round_trip(smooth, 50).astype(int) - smooth.astype(int)).mean() < 3.0
     assert OnlinePPOConfig().eval_jpeg_quality is None
+
+
+def test_dagger_obs_jpeg_quality_applies_to_student_input_and_stored_frames(tmp_path, monkeypatch) -> None:
+    import cs2rl.live.dagger as dagger_mod
+
+    seen: list[int | None] = []
+
+    def _marker(rgb: np.ndarray, quality: int | None) -> np.ndarray:
+        seen.append(quality)
+        return np.full_like(rgb, 3)
+
+    monkeypatch.setattr(dagger_mod, "jpeg_round_trip", _marker)
+    env = LiveCS2Env(
+        LiveCS2EnvConfig(step_hz=16.0, pace_realtime=False, max_episode_steps=16),
+        server_client=_FakeServerBridge(steps_per_round=6),  # type: ignore[arg-type]
+        client_bridge=MockClientBridge(height=252, width=448),
+    )
+    policy = VisualActionPolicy(
+        VisualActionPolicyConfig(backbone="dinov2_s", pretrained=False, d_model=64, n_layers=1, n_heads=4,
+                                 freeze_backbone=True)
+    )
+    trainer = LiveDAggerTrainer(
+        env,
+        LiveDAggerConfig(output_dir=str(tmp_path / "jpeg"), total_updates=1, rollout_steps=8, context_len=4,
+                         chunk_len=4, freeze_backbone=True, cache_backbone_tokens=False, precision="fp32",
+                         obs_jpeg_quality=50),
+        policy=policy,
+        device="cpu",
+    )
+    trainer.collect_rollout()
+    buf = trainer.buffers[0]
+    assert buf.size == 8
+    assert seen and set(seen) == {50}
+    assert (buf.rgb[: buf.size] == 3).all()
