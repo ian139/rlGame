@@ -86,6 +86,8 @@ class X11BridgeConfig:
     m_pitch: float = 0.022
     use_uinput_mouse: bool = False
     focus_window_on_reset: bool = True
+    # Downscale filter when the client renders larger than the target: "bilinear" or "box" (area).
+    capture_resample: str = "bilinear"
 
 
 class ClientBridge(Protocol):
@@ -615,7 +617,11 @@ class X11ClientBridge:
         if (rgb.shape[0], rgb.shape[1]) != (self.cfg.target_height, self.cfg.target_width):
             pil = Image.fromarray(rgb, mode="RGB").resize(
                 (self.cfg.target_width, self.cfg.target_height),
-                resample=Image.Resampling.BILINEAR,
+                resample=(
+                    Image.Resampling.BOX
+                    if self.cfg.capture_resample == "box"
+                    else Image.Resampling.BILINEAR
+                ),
             )
             rgb = np.asarray(pil, dtype=np.uint8)
         return rgb

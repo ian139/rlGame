@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
+using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Entities.Constants;
 using CounterStrikeSharp.API.Modules.Utils;
 
@@ -25,6 +26,8 @@ public sealed class CS2RLBridgePlugin : BasePlugin
     private readonly object _lock = new();
     private StateSnapshot _latestSnapshot = new();
     private readonly List<GameEventRecord> _eventQueue = new();
+    // Off by default: every bullet hit would otherwise flood the queue during training.
+    private volatile bool _logImpacts;
     private readonly Dictionary<int, float> _fireDamageUntil = new();
 
     private int _roundIdx;
@@ -76,6 +79,9 @@ public sealed class CS2RLBridgePlugin : BasePlugin
         RegisterEventHandler<EventRoundFreezeEnd>(OnRoundFreezeEnd);
         RegisterEventHandler<EventRoundEnd>(OnRoundEnd);
         RegisterEventHandler<EventPlayerHurt>(OnPlayerHurt);
+        RegisterEventHandler<EventBulletImpact>(OnBulletImpact);
+        AddCommand("cs2rl_log_impacts", "1 = queue bullet_impact events (recoil checks)",
+            (player, info) => { _logImpacts = info.ArgCount > 1 && info.ArgByIndex(1) == "1"; });
         RegisterEventHandler<EventPlayerDeath>(OnPlayerDeath);
         RegisterEventHandler<EventBombPlanted>(OnBombPlanted);
         RegisterEventHandler<EventBombDefused>(OnBombDefused);
@@ -244,6 +250,45 @@ public sealed class CS2RLBridgePlugin : BasePlugin
                 DmgHealth = ev.DmgHealth,
                 Hitgroup = ev.Hitgroup,
                 Weapon = weapon,
+            });
+        }
+        return HookResult.Continue;
+    }
+
+    private HookResult OnBulletImpact(EventBulletImpact ev, GameEventInfo info)
+    {
+        if (!_logImpacts)
+        {
+            return HookResult.Continue;
+        }
+        var shooter = ev.Userid;
+        if (shooter == null || !shooter.IsValid)
+        {
+            return HookResult.Continue;
+        }
+        float[]? angles = null;
+        float[]? eyePos = null;
+        var pawn = shooter.PlayerPawn.Value;
+        if (pawn != null && pawn.IsValid)
+        {
+            var eye = pawn.EyeAngles;
+            angles = new[] { eye.X, eye.Y };
+            if (pawn.AbsOrigin is Vector o)
+            {
+                eyePos = new[] { o.X, o.Y, o.Z + pawn.ViewOffset.Z };
+            }
+        }
+        lock (_lock)
+        {
+            _eventQueue.Add(new GameEventRecord
+            {
+                Event = "bullet_impact",
+                Tick = Server.TickCount,
+                RoundIdx = _roundIdx,
+                PlayerSlot = shooter.Slot,
+                Pos = new[] { ev.X, ev.Y, ev.Z },
+                Angles = angles,
+                EyePos = eyePos,
             });
         }
         return HookResult.Continue;
@@ -1038,6 +1083,9 @@ public sealed class CS2RLBridgePlugin : BasePlugin
         public string? Weapon { get; set; }
         public string? Site { get; set; }
         public float[]? Pos { get; set; }
+        // bullet_impact: shooter's [eye pitch, eye yaw] and eye position when the event fires.
+        public float[]? Angles { get; set; }
+        public float[]? EyePos { get; set; }
         public string? Winner { get; set; }
         public string? Reason { get; set; }
     }

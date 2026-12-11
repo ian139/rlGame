@@ -17,6 +17,8 @@ CLIENT_H="${CS2_CLIENT_H:-252}"
 STEAM_USER_LINUX="${STEAM_USER_LINUX:-user}"
 FLEET_DIR="${CS2_FLEET_DIR:-/tmp/cs2rl_fleet}"
 HUD_OFF="${CS2_HUD_OFF:-1}"
+# Graphics preset written to cs2_video.txt: "low" (fleet default) or "mid" (render-setting checks).
+VIDEO_PRESET="${CS2_VIDEO_PRESET:-low}"
 
 mkdir -p "${FLEET_DIR}" && chmod 777 "${FLEET_DIR}"
 
@@ -148,13 +150,23 @@ bind "0" "use weapon_decoy"
 EOF
   chown "${STEAM_USER_LINUX}:users" "${CSGO_DIR}/cfg/cs2rl_server.cfg" "${CSGO_DIR}/cfg/gamemode_competitive_server.cfg" "${CSGO_DIR}/cfg/cs2rl_client.cfg" 2>/dev/null || true
 
-  # Force lowest CS2 graphics preset across Steam userdata profiles to minimize per-client RAM/VRAM/CPU.
+  write_video_cfg
+}
+
+write_video_cfg() {
+  # Lowest CS2 graphics preset across Steam userdata profiles minimizes per-client RAM/VRAM/CPU.
   # When HUD_OFF=1, enable CMAA and HDR detail=1 to better match CounterStrike-10K dataset renders.
-  CMAA_VAL="0"
-  HDR_VAL="3"
+  # Clients read this file at launch only, so rewriting it never changes a running client.
+  local CMAA_VAL="0"
+  local HDR_VAL="3"
   if [[ "${HUD_OFF}" == "1" ]]; then
     CMAA_VAL="1"
     HDR_VAL="1"
+  fi
+  # mid: CS2's medium tier (2x MSAA instead of CMAA, medium shadows/textures/particles/filtering).
+  local LVL=0 MSAA=0 TEX_FILTER=0 SHADOW=0 DYN_SHADOW=0 TEX=0 PARTICLE=0 PARALLAX=0
+  if [[ "${VIDEO_PRESET}" == "mid" ]]; then
+    LVL=1; MSAA=2; CMAA_VAL=0; TEX_FILTER=1; SHADOW=1; DYN_SHADOW=1; TEX=1; PARTICLE=1; PARALLAX=1
   fi
   for udir in "/home/${STEAM_USER_LINUX}/.steam/debian-installation/userdata"/* "/home/${STEAM_USER_LINUX}/.local/share/Steam/userdata"/*; do
     [[ -d "${udir}" ]] || continue
@@ -166,9 +178,9 @@ EOF
 	"Version"		"17"
 	"VendorID"		"4318"
 	"DeviceID"		"11141"
-	"setting.cpu_level"		"0"
-	"setting.gpu_mem_level"		"0"
-	"setting.gpu_level"		"0"
+	"setting.cpu_level"		"${LVL}"
+	"setting.gpu_mem_level"		"${LVL}"
+	"setting.gpu_level"		"${LVL}"
 	"setting.knowndevice"		"1"
 	"setting.defaultres"		"${CLIENT_W}"
 	"setting.defaultresheight"		"${CLIENT_H}"
@@ -182,15 +194,15 @@ EOF
 	"setting.high_dpi"		"0"
 	"Autoconfig"		"2"
 	"setting.shaderquality"		"0"
-	"setting.r_texturefilteringquality"		"0"
-	"setting.msaa_samples"		"0"
+	"setting.r_texturefilteringquality"		"${TEX_FILTER}"
+	"setting.msaa_samples"		"${MSAA}"
 	"setting.r_csgo_cmaa_enable"		"${CMAA_VAL}"
-	"setting.videocfg_shadow_quality"		"0"
-	"setting.videocfg_dynamic_shadows"		"0"
-	"setting.videocfg_texture_detail"		"0"
-	"setting.videocfg_particle_detail"		"0"
+	"setting.videocfg_shadow_quality"		"${SHADOW}"
+	"setting.videocfg_dynamic_shadows"		"${DYN_SHADOW}"
+	"setting.videocfg_texture_detail"		"${TEX}"
+	"setting.videocfg_particle_detail"		"${PARTICLE}"
 	"setting.videocfg_ao_detail"		"0"
-	"setting.videocfg_parallax_detail"		"0"
+	"setting.videocfg_parallax_detail"		"${PARALLAX}"
 	"setting.videocfg_hdr_detail"		"${HDR_VAL}"
 	"setting.videocfg_fsr_detail"		"0"
 }
@@ -501,13 +513,68 @@ status_fleet() {
   free -h
 }
 
+restart_clients() {
+  # Relaunch only the given workers' clients (and their Xvfb screens) at CS2_CLIENT_W x CS2_CLIENT_H
+  # with CS2_VIDEO_PRESET; servers and every other worker keep running. The default low preset at
+  # 448x252 is written back afterwards, so later relaunches get the fleet default.
+  local idx
+  for idx in "$@"; do
+    local wdir="${FLEET_DIR}/w${idx}"
+    if [[ -f "${wdir}/client.pid" ]]; then kill -9 "$(cat "${wdir}/client.pid")" 2>/dev/null || true; fi
+    for pid in $(pgrep -u "${STEAM_USER_LINUX}" -f -- "-vconport $((BASE_VCON_PORT + idx)) " || true); do
+      kill -9 "${pid}" 2>/dev/null || true
+    done
+    if [[ -f "${wdir}/xvfb.pid" ]]; then kill "$(cat "${wdir}/xvfb.pid")" 2>/dev/null || true; fi
+  done
+  sleep 2
+  write_video_cfg
+  for idx in "$@"; do
+    local disp=":$((BASE_DISPLAY + idx))"
+    Xvfb "${disp}" -screen 0 "${CLIENT_W}x${CLIENT_H}x24" -ac +extension MIT-SHM +extension XTEST \
+      > "${FLEET_DIR}/w${idx}/xvfb.log" 2>&1 < /dev/null &
+    echo $! > "${FLEET_DIR}/w${idx}/xvfb.pid"
+    sleep 1
+    start_client_for_worker "${idx}"
+    sleep 2
+  done
+  local joined=0
+  for _t in $(seq 1 120); do
+    joined=0
+    for idx in "$@"; do
+      if curl -sf --max-time 1 "http://127.0.0.1:$((BASE_BRIDGE_PORT + idx))/health" | grep -q '"human_players":1'; then
+        joined=$((joined + 1))
+      else
+        (
+          focus_xvfb_window ":$((BASE_DISPLAY + idx))"
+          if (( _t >= 20 && _t % 15 == 5 )); then
+            vcon_send "$((BASE_VCON_PORT + idx))" "connect 127.0.0.1:$((BASE_SERVER_PORT + idx))"
+          fi
+          vcon_send "$((BASE_VCON_PORT + idx))" "jointeam 3"
+        ) &
+      fi
+    done
+    wait
+    [[ "${joined}" -ge "$#" ]] && break
+    sleep 2
+  done
+  for idx in "$@"; do
+    if [[ "${HUD_OFF}" == "1" ]]; then
+      vcon_send "$((BASE_VCON_PORT + idx))" "cl_drawhud 0; crosshair 0; r_drawviewmodel 1; r_fullscreen_gamma 2.0"
+    fi
+    focus_xvfb_window ":$((BASE_DISPLAY + idx))"
+  done
+  (VIDEO_PRESET=low CLIENT_W=448 CLIENT_H=252 write_video_cfg)
+  echo "[fleet] restart-client: ${joined}/$# joined at ${CLIENT_W}x${CLIENT_H}, preset ${VIDEO_PRESET}"
+}
+
 case "${1:-start}" in
   start) start_fleet ;;
   stop) stop_fleet ;;
   status) status_fleet ;;
   rejoin) rejoin_fleet ;;
+  restart-client) shift; restart_clients "$@" ;;
   *)
-    echo "Usage: NUM_WORKERS=4 $0 {start|stop|status|rejoin}"
+    echo "Usage: NUM_WORKERS=4 $0 {start|stop|status|rejoin|restart-client IDX...}"
     exit 1
     ;;
 esac
