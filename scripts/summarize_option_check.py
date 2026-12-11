@@ -16,7 +16,7 @@ from pathlib import Path
 def h2h(run: Path, tag: str) -> dict[str, float]:
     ego = {r["opponent"].split("/")[-1]: r for r in json.loads((run / f"h2h_ego_final{tag}.json").read_text())}
     opp = {r["ego"]: r for r in json.loads((run / f"h2h_opp_final{tag}.json").read_text())}
-    return {x: 50 * (ego[x]["win_rate_scenario_mean"] + opp[x]["loss_rate_scenario_mean"]) for x in ("scripted_v4", "scripted_v4_hold")}
+    return {x: 50 * (ego[x]["win_rate_scenario_mean"] + opp[x]["loss_rate_scenario_mean"]) for x in ("scripted_v4", "scripted_v4_hold", "scripted_v5") if x in ego and x in opp}
 
 
 def search(run: Path, name: str) -> dict[str, tuple[float, float]]:
@@ -35,6 +35,7 @@ for arg in sys.argv[1:]:
     chk, held = search(run, "search_check"), search(run, "search_heldout")
     print(
         f"{run.name}: vs v4 {g['scripted_v4']:.1f} ({s['scripted_v4']:.1f} sampled); vs holder {g['scripted_v4_hold']:.1f} ({s['scripted_v4_hold']:.1f}); "
-        f"movement check {chk['greedy'][0]:.1f}% wins / {chk['greedy'][1]:.1f}% timeouts ({chk['sampled'][0]:.1f} / {chk['sampled'][1]:.1f}); "
+        + (f"vs v5 {g['scripted_v5']:.1f} ({s['scripted_v5']:.1f}); " if "scripted_v5" in g else "")
+        + f"movement check {chk['greedy'][0]:.1f}% wins / {chk['greedy'][1]:.1f}% timeouts ({chk['sampled'][0]:.1f} / {chk['sampled'][1]:.1f}); "
         f"held-out search {held['greedy'][0]:.1f} / {held['greedy'][1]:.1f} ({held['sampled'][0]:.1f} / {held['sampled'][1]:.1f}); acceptance {acceptance(run)}"
     )
