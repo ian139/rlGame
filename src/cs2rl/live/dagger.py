@@ -194,6 +194,14 @@ TEACHER_PRESETS: dict[str, dict[str, Any]] = {
         "teacher_v2_turn_rules": True,
         "teacher_v2_fire_max_speed": 73.0,
     },
+    # v2-fire73 that fires only when already on target: pre-turn error <= 1.5 deg instead of <= 8,
+    # so a shot never rides on the same step's correcting turn (`teacher:v2:fire73:ontarget`).
+    "v2-fire73-ontarget": {
+        "teacher_use_peek_waypoints": True,
+        "teacher_v2_turn_rules": True,
+        "teacher_v2_fire_max_speed": 73.0,
+        "teacher_v2_fire_max_turn_deg": 1.5,
+    },
 }
 
 
