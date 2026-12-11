@@ -141,20 +141,40 @@ def live_inputs(env: FastSimVecEnv) -> tuple[np.ndarray, ...]:
             count[i] += 1
     masks = np.zeros((b, p, 2), np.int32)
     env.core.visibility_masks(masks)
-    spotted = masks[:, :, 1].astype(np.uint32)
+    # The radar: spotted-by bits of the ego's team only (as the glue builds it).
+    team = env.players[:, :, PF["team"]]
+    mates = sum(((team[:, i] == ego[:, PF["team"]]) & (env.players[:, i, PF["active"]] > 0)).astype(np.int64) << i for i in range(p))
+    spotted = (masks[:, :, 1].astype(np.int64) & mates[:, None]).astype(np.uint32)
     meta = np.stack([env.globals[:, 1], env.globals[:, 6], (env.globals[:, 1] == 0).astype(np.float32)], 1).astype(np.float32)
     bomb = np.zeros((b, 8), np.float32)
     return env.players.copy(), meta, dets, spotted, bomb
 
 
+def episode_spawns(env: FastSimVecEnv, b: int) -> tuple[int, int, np.ndarray]:
+    """(ego team, step limit, spawn rows [n, 8]) of env `b`'s scenario, as `set_episode_scenario` takes them."""
+    from cs2rl.sim.env import GF, TEAM_NUM, WEAPON_ITEM_IDS
+
+    sc = env.scenarios[int(env.globals[b, GF["scenario"]])]
+    rows = [(TEAM_NUM[sp.team], *sp.pos, sp.yaw, sp.pitch, WEAPON_ITEM_IDS[sp.weapon], sp.health) for sp in env._slot_order(sc)]
+    return TEAM_NUM[sc.ego_team], sc.max_steps, np.array(rows, np.float32)
+
+
 def test_observe_detections_reproduces_the_sims_own_schema_7_observation() -> None:
     """The live entry point, fed what the glue will feed it, gives the ego the observation the
-    brain trained on (perfect eyes, radar on, first step of the round). Template for the glue's
-    own test: replace the detections with the perception model's."""
+    brain trained on (perfect eyes, radar on, first step of the round). The live core knows
+    only a placeholder scenario until `set_episode_scenario` gives each env its episode's
+    spawns (which the nav hint's fallback goals use). Template for the glue's own test:
+    replace the detections with the perception model's."""
+    from cs2rl.sim.scenarios import EVAL_V2_SCENARIOS
+
     sim = _env(True)
     sim.core.set_param("sim", "radar_dropout", 0.0)
     sim.reset(3)
-    live = _env(True)
+    placeholder = tuple(s for s in EVAL_V2_SCENARIOS if s.kind == "duel")[:1]
+    params = {("sim", "obs_live_compat"): 1.0, ("sim", "obs_nav_hint"): 2.0, ("sim", "obs_aim_hint"): 2.0, ("sim", "perceive"): 1.0}
+    live = FastSimVecEnv(FastSimConfig(num_envs=sim.num_envs, scenarios=placeholder, obs_mode="legal", seed=0, params=params))
+    for b in range(sim.num_envs):
+        live.core.set_episode_scenario(b, *episode_spawns(sim, b))
     obs = np.zeros_like(live.obs_all)
     live.core.observe_detections(*live_inputs(sim), obs)
     assert np.allclose(obs[:, 0], sim.obs_all[:, 0], atol=2e-3), np.abs(obs[:, 0] - sim.obs_all[:, 0]).max()

@@ -590,6 +590,8 @@ pub struct BatchEnv {
     pub pmax: usize,
     /// Walk graph for pushing bots, built on first use from the scenario spawns.
     nav: OnceLock<Nav>,
+    /// Per env, the scenario slot `set_episode_scenario` gave it (live episodes).
+    ext_slot: Vec<Option<usize>>,
 }
 
 const STREAM_RESET: u64 = 1;
@@ -725,6 +727,7 @@ impl BatchEnv {
             seed,
             pmax,
             nav: OnceLock::new(),
+            ext_slot: vec![None; num_envs],
         })
     }
 
@@ -853,6 +856,41 @@ impl BatchEnv {
     pub fn num_envs(&self) -> usize {
         self.envs.len()
     }
+    /// Give env `b` the scenario of a live episode (`observe_external` / `observe_detections`
+    /// only; `reset` never draws it): the spawns feed the legal goal's fallbacks, and the
+    /// sites each team plays for (0 = the rule `reset` uses: the Ts take the site the carrier
+    /// spawns in, else A; CTs A).
+    pub fn set_episode_scenario(&mut self, b: usize, sc: Scenario, t_site: u8, ct_site: u8) -> Result<(), String> {
+        if b >= self.envs.len() {
+            return Err(format!("env {b} out of range"));
+        }
+        if sc.spawns.is_empty() || sc.spawns.len() > self.pmax {
+            return Err(format!("need 1 to {} spawns", self.pmax));
+        }
+        let carrier_site = (sc.bomb_carrier >= 0)
+            .then(|| sc.spawns.get(sc.bomb_carrier as usize).map(|s| bomb::site_at(s.pos)))
+            .flatten()
+            .filter(|&s| s != bomb::SITE_NONE);
+        let idx = match self.ext_slot[b] {
+            Some(i) => {
+                self.scenarios[i] = sc;
+                i
+            }
+            None => {
+                self.scenarios.push(sc);
+                self.ext_slot[b] = Some(self.scenarios.len() - 1);
+                self.scenarios.len() - 1
+            }
+        };
+        let e = &mut self.envs[b];
+        e.scenario = idx;
+        e.team_site = [
+            if t_site != 0 { t_site } else { carrier_site.unwrap_or(bomb::SITE_A) },
+            if ct_site != 0 { ct_site } else { bomb::SITE_A },
+        ];
+        Ok(())
+    }
+
     pub fn num_scenarios(&self) -> usize {
         self.scenarios.len()
     }

@@ -255,6 +255,24 @@ impl SimCore {
         Ok(())
     }
 
+    /// See `BatchEnv::set_episode_scenario`: env `env_idx` plays a live episode with these
+    /// spawns (`spawns` float32 `[n, 8]`, the row layout of the constructor; slot 0 = the ego),
+    /// `carrier` its bomb carrier slot (-1 none), `t_site` / `ct_site` 1 = A, 2 = B, 0 = default.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (env_idx, ego_team, max_steps, spawns, carrier=-1, t_site=0, ct_site=0))]
+    fn set_episode_scenario(&mut self, env_idx: usize, ego_team: u8, max_steps: u32, spawns: RoF<'_>, carrier: i32, t_site: u8, ct_site: u8) -> PyResult<()> {
+        let sp = spawns.as_slice()?;
+        if sp.len() % 8 != 0 {
+            return Err(PyValueError::new_err("spawns must be [n, 8]"));
+        }
+        let list = sp
+            .chunks(8)
+            .map(|r| Spawn { team: r[0] as u8, pos: v3(r[1], r[2], r[3]), yaw: r[4], pitch: r[5], weapon_id: r[6] as u16, health: r[7] })
+            .collect();
+        let sc = Scenario { ego_team, max_steps, spawns: list, bomb_carrier: carrier, defusers: 0 };
+        self.env.set_episode_scenario(env_idx, sc, t_site, ct_site).map_err(PyValueError::new_err)
+    }
+
     /// See `BatchEnv::observe_detections` (schema 7, `perceive` on). `dets` float32
     /// `[B, 5, 5]`, `spotted` uint32 `[B, P]`, `bomb` float32 `[B, 8]`.
     #[allow(clippy::too_many_arguments)]
