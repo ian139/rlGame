@@ -18,6 +18,7 @@ import torch
 import torch.nn as nn
 
 OBS_SELF, OBS_OTHER, OBS_SOUND = 24, 20, 48
+OBS_BOMB = 14  # objective block of observation schema 6 (rust/cs2sim_core/src/env.rs `OBS_BOMB`)
 TRAINABLE_BUTTONS: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 9)  # forward back left right jump duck walk fire reload
 TRAINABLE_BUTTON_NAMES: tuple[str, ...] = ("forward", "back", "left", "right", "jump", "duck", "walk", "fire", "reload")
 # Past steps the history policy sees next to the current one, in 16 Hz steps: a dense recent
@@ -42,8 +43,10 @@ def _pool_others(other_enc: nn.Module, me: torch.Tensor, others: torch.Tensor) -
 
 
 class HumanPriorPolicy(nn.Module):
-    def __init__(self, hidden: int = 512, embed: int = 192, dropout: float = 0.0, mask_self: tuple[int, ...] = ()) -> None:
+    def __init__(self, hidden: int = 512, embed: int = 192, dropout: float = 0.0, mask_self: tuple[int, ...] = (), objective: int = 0) -> None:
         super().__init__()
+        # Width of the objective block after the sound block (schema 6: OBS_BOMB), 0 = none.
+        self.objective = int(objective)
         # Own features the policy must not read, zeroed in training and at play (for example the
         # ego's velocity, which gives away the keys it held the step before).
         keep = torch.ones(OBS_SELF)
@@ -54,7 +57,7 @@ class HumanPriorPolicy(nn.Module):
         # network can relate the two (an enemy's bearing against the ego's weapon and speed).
         self.other_enc = _mlp(OBS_OTHER + OBS_SELF, embed, embed)
         self.trunk = nn.Sequential(
-            nn.Dropout(dropout), nn.Linear(3 * embed + OBS_SOUND, hidden), nn.GELU(),
+            nn.Dropout(dropout), nn.Linear(3 * embed + OBS_SOUND + self.objective, hidden), nn.GELU(),
             nn.Dropout(dropout), nn.Linear(hidden, hidden), nn.GELU(),
             nn.Dropout(dropout), nn.Linear(hidden, hidden), nn.GELU(),
         )  # fmt: skip
@@ -64,15 +67,15 @@ class HumanPriorPolicy(nn.Module):
         self.value = nn.Linear(hidden, 1)
 
     def features(self, obs: torch.Tensor) -> torch.Tensor:
-        """Trunk output `[B, hidden]` for `obs` `[B, 24 + n * 20 + 48]`, any n >= 1."""
+        """Trunk output `[B, hidden]` for `obs` `[B, 24 + n * 20 + 48 (+ objective)]`, any n >= 1."""
         n, rem = divmod(obs.shape[-1] - OBS_SELF - OBS_SOUND, OBS_OTHER)
-        if rem or n < 1:
-            raise ValueError(f"observation width {obs.shape[-1]} is not 24 + n*20 + 48 with n >= 1")
+        if rem != self.objective or n < 1:
+            raise ValueError(f"observation width {obs.shape[-1]} is not 24 + n*20 + 48 + {self.objective} with n >= 1")
         me = obs[:, :OBS_SELF] * self.keep_self
         others = obs[:, OBS_SELF : OBS_SELF + n * OBS_OTHER].reshape(-1, n, OBS_OTHER)
-        sound = obs[:, OBS_SELF + n * OBS_OTHER :]
+        rest = obs[:, OBS_SELF + n * OBS_OTHER :]  # sound, then the objective block
         mean, peak = _pool_others(self.other_enc, me, others)
-        return self.trunk(torch.cat([self.self_enc(me), mean, peak, sound], dim=-1))
+        return self.trunk(torch.cat([self.self_enc(me), mean, peak, rest], dim=-1))
 
     def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """(pitch logits `[B, 65]`, yaw logits `[B, 65]`, button logits `[B, 9]`)."""

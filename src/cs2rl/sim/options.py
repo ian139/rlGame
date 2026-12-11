@@ -109,9 +109,9 @@ class OptionController:
 class OptionPolicy(nn.Module):
     """Set encoder over the observation, plus the option in force, to three choices and a value."""
 
-    def __init__(self, hidden: int = 512, embed: int = 192, default_logit: float = 3.0) -> None:
+    def __init__(self, hidden: int = 512, embed: int = 192, default_logit: float = 3.0, objective: int = 0) -> None:
         super().__init__()
-        self.net = HumanPriorPolicy(hidden=hidden, embed=embed)
+        self.net = HumanPriorPolicy(hidden=hidden, embed=embed, objective=objective)
         self.body = nn.Sequential(nn.Linear(hidden + EXTRA, 256), nn.GELU(), nn.Linear(256, 256), nn.GELU())
         self.move = nn.Linear(256, N_MOVE)
         self.engage = nn.Linear(256, N_ENGAGE)
@@ -158,7 +158,7 @@ class OptionMember:
 
 
 def save_option_policy(path, policy: OptionPolicy, **meta) -> None:
-    torch.save({"kind": "options", "policy": policy.state_dict(), **meta}, path)
+    torch.save({"kind": "options", "policy": policy.state_dict(), "objective": policy.net.objective, **meta}, path)
 
 
 def load_option_policy(path, device: torch.device | str = "cpu") -> OptionPolicy:
@@ -166,7 +166,7 @@ def load_option_policy(path, device: torch.device | str = "cpu") -> OptionPolicy
     ckpt = torch.load(path, map_location=device, weights_only=False)
     if ckpt.get("kind") != "options":
         raise ValueError(f"{path} is not an option-policy checkpoint")
-    policy = OptionPolicy()
+    policy = OptionPolicy(objective=int(ckpt.get("objective", 0)))
     policy.load_state_dict(ckpt["policy"])
     policy.executor_version = int(ckpt.get("executor_version", 4))
     return policy.to(device).eval()

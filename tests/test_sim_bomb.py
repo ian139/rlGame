@@ -24,12 +24,12 @@ STEPS_TO_DEFUSE = 161
 STEPS_PER_SECOND = 16
 
 
-def make_env(t_pos, ct_pos, ego="T", max_steps=2000, bomb=True, **extra) -> FastSimVecEnv:
+def make_env(t_pos, ct_pos, ego="T", max_steps=2000, bomb=True, obs_bomb=False) -> FastSimVecEnv:
     sc = CombatScenario(
         name="bomb_test", kind="duel", map_name="de_dust2", ego_team=ego, max_steps=max_steps,
         spawns=(SpawnPoint("T", t_pos, yaw=0.0, weapon="weapon_ak47"), SpawnPoint("CT", ct_pos, yaw=0.0, weapon="weapon_m4a1")),
     )  # fmt: skip
-    params = {("sim", "bomb"): float(bomb), ("sim", "terminate_on_ego_death"): 0.0, **extra}
+    params = {("sim", "bomb"): float(bomb), ("sim", "terminate_on_ego_death"): 0.0, ("sim", "obs_bomb"): float(obs_bomb)}
     env = FastSimVecEnv(FastSimConfig(num_envs=1, scenarios=(sc,), obs_mode="legal", seed=0, auto_reset=False, params=params))
     env.set_controlled_slots([0, 1])
     env.reset(0)
@@ -177,3 +177,72 @@ def test_bomb_rules_off_keep_elimination_only() -> None:
     for _ in range(STEPS_TO_PLANT + 5):
         step(env, {0: (USE,)})
     assert bomb_state(env) == 0
+
+
+def objective(env: FastSimVecEnv, slot: int = 0) -> np.ndarray:
+    import cs2rl_sim_core as core
+
+    return env.obs_all[0, slot, -core.OBS_BOMB :]
+
+
+def test_objective_block_for_the_carrier_and_the_round_timer() -> None:
+    import cs2rl_sim_core as core
+
+    env = make_env(A_SITE, B_SITE, max_steps=1840, obs_bomb=True)
+    plain = make_env(A_SITE, B_SITE, max_steps=1840)
+    assert env.obs_all.shape[-1] == plain.obs_all.shape[-1] + core.OBS_BOMB
+    b = objective(env)
+    assert b[0] == 1.0 and b[2] == 0.0, "the carrier knows it carries the bomb; nothing planted"
+    assert b[6] == pytest.approx(115.0 / 115.0), "1:55 left at the start, whole seconds"
+    assert b[8] == 1.0 and b[13] == pytest.approx(0.0, abs=1e-3), "the carrier's own position"
+    for _ in range(20):
+        step(env, {0: (USE,)})
+    b = objective(env)
+    assert 0.3 < b[7] < 0.45, "plant progress shows while planting"
+    assert b[6] == pytest.approx(np.floor((1840 - 20) / 16) / 115.0)
+
+
+def test_ct_sees_the_planted_site_at_once_but_the_bomb_position_only_once_seen() -> None:
+    env = make_env(A_SITE, NEXT_TO_A, ego="CT", obs_bomb=True)
+    b = objective(env)
+    assert b[0] == 0.0 and b[8] == 0.0, "a CT does not know where the carried bomb is"
+    for _ in range(STEPS_TO_PLANT):
+        step(env, {1: (USE,)})
+    b = objective(env)
+    assert b[2] == 1.0 and b[3] == 1.0 and b[4] == 0.0 and b[6] == 0.0, "planted at A: on every HUD; round time gone"
+    assert b[8] == 0.0, "the bomb is behind the CT: position not known yet"
+    t = objective(env, slot=1)
+    assert t[8] == 1.0, "the Ts always know where it is"
+    z = np.zeros((1, 2), dtype=np.float32)
+    yaw = z.copy()
+    yaw[0, 0] = 180.0
+    pitch = z.copy()
+    pitch[0, 0] = 30.0  # look down at the bomb at the CT's feet
+    env.step({"delta_pitch": pitch, "delta_yaw": yaw, "buttons": np.zeros((1, 2, 12), np.float32)})
+    step(env)
+    b = objective(env)
+    assert b[8] == 1.0 and b[13] < 60.0 / 4096.0, "seen once: known from then on"
+    for _ in range(16):
+        step(env)
+    assert objective(env)[5] == pytest.approx(np.floor(objective(env)[5] * 40.0) / 40.0), "whole seconds since the plant"
+
+
+def test_option_policy_reads_the_objective_block_and_round_trips(tmp_path) -> None:
+    import cs2rl_sim_core as core
+    import torch
+
+    from cs2rl.sim.human_prior_policy import OBS_BOMB
+    from cs2rl.sim.options import EXTRA, OptionPolicy, load_option_policy, save_option_policy
+
+    assert OBS_BOMB == core.OBS_BOMB
+    env = make_env(A_SITE, B_SITE, obs_bomb=True)
+    obs = torch.tensor(env.obs_all[:, 0])
+    extra = torch.zeros((1, EXTRA))
+    policy = OptionPolicy(objective=OBS_BOMB)
+    policy.dists(obs, extra)
+    with pytest.raises(ValueError):
+        OptionPolicy().dists(obs, extra)  # a schema-5 policy refuses the schema-6 observation
+    save_option_policy(tmp_path / "p.pt", policy, executor_version=5)
+    again = load_option_policy(tmp_path / "p.pt")
+    assert again.net.objective == OBS_BOMB
+    assert torch.allclose(again.dists(obs, extra)[3], policy.eval().dists(obs, extra)[3])

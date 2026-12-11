@@ -533,6 +533,7 @@ fn cs2rl_sim_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("OBS_SELF", env::OBS_SELF)?;
     m.add("OBS_OTHER", env::OBS_OTHER)?;
     m.add("OBS_SOUND", env::OBS_SOUND)?;
+    m.add("OBS_BOMB", env::OBS_BOMB)?;
     m.add("PF_WALK_HELD", env::PF_WALK_HELD)?;
     m.add("BLOCK_PLAYER", crate::world::BLOCK_PLAYER)?;
     m.add("BLOCK_BULLET", crate::world::BLOCK_BULLET)?;

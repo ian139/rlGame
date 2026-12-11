@@ -130,6 +130,18 @@ pub fn obs_dim(pmax: usize) -> usize {
     OBS_SELF + (pmax - 1) * OBS_OTHER + OBS_SOUND
 }
 
+/// Objective block of observation schema 6 (`SimParams::obs_bomb`), after the sound block:
+/// 0 carries the bomb, 1 has a defuse kit, 2 bomb planted, 3/4 planted at site A/B, 5 seconds
+/// since the plant (whole seconds) / 40, 6 round time left (whole seconds, 0 after the plant)
+/// / 115, 7 own plant or defuse progress (0-1), 8 bomb position known, 9 bomb dropped (when
+/// known), 10/11 bomb position in the view frame (forward, left) / 2048, 12 height / 512,
+/// 13 distance / 4096 (10-13 only when known). Legal mode: the site and the timers are on
+/// every HUD; the position is known to the Ts always (radar) and to the CTs once one of them
+/// has seen the dropped or planted bomb. Each maps onto a dataset state column: has_bomb,
+/// has_defuser, bomb_planted, bomb_site_a/b, time_since_plant_sec, round_time_elapsed_sec
+/// (1:55 minus the time left), bomb_pos_* (here relative to the player).
+pub const OBS_BOMB: usize = 14;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Spawn {
     pub team: u8,
@@ -238,6 +250,8 @@ pub struct SimParams {
     pub defuse_range: f32,
     /// Horizontal distance, u, at which a T walking by picks up a dropped bomb. GUESS.
     pub pickup_range: f32,
+    /// Observation schema 6: append the `OBS_BOMB` objective block.
+    pub obs_bomb: bool,
 }
 
 impl Default for SimParams {
@@ -278,6 +292,7 @@ impl Default for SimParams {
             bomb_timer: 40.0,
             defuse_range: 64.0,
             pickup_range: 48.0,
+            obs_bomb: false,
         }
     }
 }
@@ -460,6 +475,8 @@ pub struct Env {
     /// outside (`observe_external`); 0 = use the scenario's.
     ext_max_steps: u32,
     bomb: Bomb,
+    /// A CT has seen the bomb where it now lies (dropped or planted); reset when it moves.
+    bomb_seen_ct: bool,
 }
 
 /// Action inputs for one `step`, flat row-major `[B, P, ..]`.
@@ -603,6 +620,7 @@ impl BatchEnv {
                 phi: 0.0,
                 ext_max_steps: 0,
                 bomb: Bomb::Absent,
+                bomb_seen_ct: false,
             })
             .collect();
         let allowed = (0..scenarios.len()).collect();
@@ -739,7 +757,7 @@ impl BatchEnv {
         self.scenarios.len()
     }
     pub fn obs_dim(&self) -> usize {
-        obs_dim(self.pmax)
+        obs_dim(self.pmax) + if self.sp.obs_bomb { OBS_BOMB } else { 0 }
     }
 
     /// Build observations for externally supplied state (a live game snapshot) instead of
@@ -751,7 +769,7 @@ impl BatchEnv {
     /// memory are computed with the simulator's own rules on its own map geometry.
     pub fn observe_external(&mut self, players: &[f32], meta: &[f32], obs: &mut [f32]) {
         let pmax = self.pmax;
-        let od = obs_dim(pmax);
+        let od = self.obs_dim();
         let mut envs = std::mem::take(&mut self.envs);
         {
             let this = &*self;
@@ -850,7 +868,7 @@ impl BatchEnv {
             e.rng_ctr = 0;
         }
         let pmax = self.pmax;
-        let od = obs_dim(pmax);
+        let od = self.obs_dim();
         let mut envs = std::mem::take(&mut self.envs);
         {
             let this = &*self;
@@ -883,7 +901,7 @@ impl BatchEnv {
 
     pub fn step(&mut self, act: &Actions, out: &mut StepOut) {
         let pmax = self.pmax;
-        let od = obs_dim(pmax);
+        let od = self.obs_dim();
         let mut envs = std::mem::take(&mut self.envs);
         {
             let this = &*self;
@@ -1050,6 +1068,7 @@ impl BatchEnv {
             p.is_bot = i != 0;
             p.has_defuser = sc.defusers & (1 << i) != 0;
         }
+        e.bomb_seen_ct = false;
         e.bomb = if self.sp.bomb && sc.bomb_carrier >= 0 && (sc.bomb_carrier as usize) < e.n {
             Bomb::Carried(sc.bomb_carrier as usize)
         } else {
@@ -1298,6 +1317,24 @@ impl BatchEnv {
         self.update_visibility(e);
         self.update_heard(e);
         self.update_goals(e);
+        if self.sp.bomb && !e.bomb_seen_ct {
+            if let Bomb::Dropped(pos) | Bomb::Planted { pos, .. } = e.bomb {
+                e.bomb_seen_ct = (0..e.n).any(|i| e.players[i].alive && e.players[i].team == TEAM_CT && self.sees_point(&e.players[i], pos + v3(0.0, 0.0, 4.0)));
+            }
+        }
+    }
+
+    /// Can player `p` see world point `x`: a clear line from its eye, inside its rendered
+    /// field of view and within the spotting distance?
+    fn sees_point(&self, p: &Player, x: V3) -> bool {
+        let eye = self.eye(p);
+        let to = x - eye;
+        if to.len() > self.sp.spot_max_dist {
+            return false;
+        }
+        let yaw_err = wrap_deg(to.y.atan2(to.x).to_degrees() - p.yaw);
+        let pitch_err = -(to.z.atan2(to.len2d())).to_degrees() - p.pitch;
+        yaw_err.abs() <= VIEW_HALF_YAW && pitch_err.abs() <= VIEW_HALF_PITCH && self.world.ray(eye, x, BLOCK_VISION).is_none()
     }
 
     /// Is the player in slot `i` planting or defusing this tick (holding `use` on the ground
@@ -1320,7 +1357,10 @@ impl BatchEnv {
         let now = e.tick as f32 * dt;
         let tick = e.tick as f32;
         match e.bomb {
-            Bomb::Carried(k) if !e.players[k].alive => e.bomb = Bomb::Dropped(e.players[k].mv.pos),
+            Bomb::Carried(k) if !e.players[k].alive => {
+                e.bomb = Bomb::Dropped(e.players[k].mv.pos);
+                e.bomb_seen_ct = false;
+            }
             Bomb::Dropped(at) => {
                 let r = self.sp.pickup_range;
                 if let Some(j) = (0..n).find(|&j| {
@@ -1344,6 +1384,7 @@ impl BatchEnv {
                     let pos = e.players[i].mv.pos;
                     let site = bomb::site_at(pos);
                     e.bomb = Bomb::Planted { pos, site, at: now };
+                    e.bomb_seen_ct = false;
                     e.players[i].bomb_progress = 0.0;
                     Self::push_event(e, [EV_PLANT, tick, i as f32, -1.0, 0.0, 0.0, 0.0, site as f32, -1.0]);
                 }
@@ -1948,7 +1989,7 @@ impl BatchEnv {
     /// player) spots it, otherwise the position frozen at the last spot with its age;
     /// never its health; plus quantised sound cues (8 bearing sectors x 3 range bands).
     fn write_obs(&self, e: &Env, obs: &mut [f32]) {
-        let od = obs_dim(self.pmax);
+        let od = self.obs_dim();
         obs.fill(0.0);
         let legal = self.sp.obs_mode == 1;
         let now = e.tick as f32 * self.sp.tick_dt;
@@ -2108,6 +2149,47 @@ impl BatchEnv {
                     o[base + SOUND_SECTORS * SOUND_RANGES + sector * SOUND_RANGES + band] = 1.0;
                 }
             }
+            if self.sp.obs_bomb {
+                let b = &mut o[base + OBS_SOUND..base + OBS_SOUND + OBS_BOMB];
+                b[0] = matches!(e.bomb, Bomb::Carried(c) if c == k) as u8 as f32;
+                b[1] = me.has_defuser as u8 as f32;
+                if let Bomb::Planted { site, at, .. } = e.bomb {
+                    b[2] = 1.0;
+                    b[3] = (site == bomb::SITE_A) as u8 as f32;
+                    b[4] = (site == bomb::SITE_B) as u8 as f32;
+                    b[5] = (now - at).max(0.0).floor() / 40.0;
+                } else {
+                    let limit = if e.ext_max_steps > 0 { e.ext_max_steps } else { sc.max_steps };
+                    let left = limit.saturating_sub(e.step) as f32 * self.sp.tick_dt * self.sp.ticks_per_step as f32;
+                    b[6] = left.floor() / 115.0;
+                }
+                let need = match e.bomb {
+                    Bomb::Planted { .. } => if me.has_defuser { self.sp.defuse_time_kit } else { self.sp.defuse_time },
+                    _ => self.sp.plant_time,
+                };
+                b[7] = (me.bomb_progress / need.max(1e-3)).min(1.0);
+                let (pos, dropped) = match e.bomb {
+                    Bomb::Carried(c) => (Some(e.players[c].mv.pos), false),
+                    Bomb::Dropped(p) => (Some(p), true),
+                    Bomb::Planted { pos, .. } => (Some(pos), false),
+                    _ => (None, false),
+                };
+                let known = match e.bomb {
+                    _ if !legal => true,
+                    Bomb::Carried(c) => me.team == TEAM_T || c == k,
+                    Bomb::Dropped(_) | Bomb::Planted { .. } => me.team == TEAM_T || e.bomb_seen_ct,
+                    _ => false,
+                };
+                if let (Some(p), true) = (pos, known) {
+                    let to = p - me.mv.pos;
+                    b[8] = 1.0;
+                    b[9] = dropped as u8 as f32;
+                    b[10] = (to.x * cy + to.y * sy) / 2048.0;
+                    b[11] = (-to.x * sy + to.y * cy) / 2048.0;
+                    b[12] = to.z / 512.0;
+                    b[13] = to.len() / 4096.0;
+                }
+            }
         }
     }
 }
@@ -2255,7 +2337,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     spawn_jitter_pos, spawn_jitter_yaw, obs_mode, hear_step_radius, hear_shot_radius,
     assist_damage, auto_reset, spawn_deploy, arm_radius_scale, obs_live_compat, obs_nav_hint, obs_aim_hint, route_cache,
     nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty, bomb, plant_time, defuse_time,
-    defuse_time_kit, bomb_timer, defuse_range, pickup_range,
+    defuse_time_kit, bomb_timer, defuse_range, pickup_range, obs_bomb,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
