@@ -17,9 +17,9 @@ A_SITE = (1112.0, 2480.0, 97.0)
 B_SITE = (-1536.0, 2680.0, 1.0)
 MID = (-360.0, 1320.0, -116.0)
 USE, FORWARD = 11, 0
-# 200 ticks of `use`; keys take effect 2 ticks into a step (fitted key delay), so the first
-# step pins for 2 of its 4 ticks and the plant lands on step 51. Same for the defuse (640 ticks).
-STEPS_TO_PLANT = 51
+# 216 ticks of `use`; keys take effect 2 ticks into a step (fitted key delay), so the first
+# step pins for 2 of its 4 ticks and the plant lands on step 55. Same for the defuse (640 ticks).
+STEPS_TO_PLANT = 55
 STEPS_TO_DEFUSE = 161
 STEPS_PER_SECOND = 16
 

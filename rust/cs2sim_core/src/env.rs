@@ -238,8 +238,9 @@ pub struct SimParams {
     pub timeout_penalty: f32,
     /// Bomb rules (see `crate::bomb`). Off: elimination only.
     pub bomb: bool,
-    /// Seconds of holding `use` to plant. Traces: planters stand still 199-200 ticks (64 Hz)
-    /// before `bomb_planted`.
+    /// Seconds of holding `use` to plant. Live (fleet w0, 2026-12-11, `analyze_bomb_trace.py`):
+    /// 213-216 ticks from the end of the first step with fire held to `bomb_planted` in 5 full
+    /// plants, so about 216 from when the key lands (demo traces: planters stand 199-200 ticks).
     pub plant_time: f32,
     /// Seconds to defuse without / with a kit. Traces: defusers stand exactly 640 / 320 ticks.
     pub defuse_time: f32,
@@ -286,7 +287,7 @@ impl Default for SimParams {
             nav_shaping_cap: 4000.0,
             timeout_penalty: 0.0,
             bomb: false,
-            plant_time: 200.0 / 64.0,
+            plant_time: 216.0 / 64.0,
             defuse_time: 10.0,
             defuse_time_kit: 5.0,
             bomb_timer: 40.0,

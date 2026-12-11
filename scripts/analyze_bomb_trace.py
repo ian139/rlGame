@@ -6,7 +6,7 @@ tick the ego held it (`active_weapon_id` 49), the first tick of each run of held
 the C4 out, and the `bomb_planted` tick. Reports the draw time (selection to C4 in hand), the
 plant time (start of the last fire run before the plant to `bomb_planted`, in ticks), whether
 releasing fire or pressing forward restarted or cancelled the plant, and whether a plant
-happened outside a site. Compare with the sim (`SimParams::plant_time` 200 ticks; releasing
+happened outside a site. Compare with the sim (`SimParams::plant_time` 216 ticks; releasing
 `use` restarts; a planting player does not move).
 
     python scripts/analyze_bomb_trace.py data/live_traces/bomb
@@ -72,7 +72,7 @@ def main() -> None:
     for r in rows:
         print(json.dumps(r))
     full = [r["plant_ticks_from_last_run"] for r in rows if r["label"].startswith("plant_full") and r["planted"]]
-    print(f"full plants: {len(full)} planted, plant ticks {sorted(full)} (sim: 200)")
+    print(f"full plants: {len(full)} planted, plant ticks {sorted(full)} (sim: 216 from when the key lands, i.e. about 214 by this measure)")
 
 
 if __name__ == "__main__":
