@@ -1,0 +1,179 @@
+"""Bomb rules in the simulator core (`rust/cs2sim_core/src/bomb.rs`, `("sim", "bomb")`)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+pytest.importorskip("cs2rl_sim_core", reason="build rust/cs2sim_core with `maturin develop --release`")
+
+from cs2rl.live.scenarios import CombatScenario, SpawnPoint  # noqa: E402
+from cs2rl.sim.assets import resolve_collision_path  # noqa: E402
+from cs2rl.sim.env import GF, PF, FastSimConfig, FastSimVecEnv  # noqa: E402
+
+pytestmark = pytest.mark.skipif(not resolve_collision_path().is_file(), reason="Dust2 collision mesh is not on this machine")
+
+A_SITE = (1112.0, 2480.0, 97.0)
+B_SITE = (-1536.0, 2680.0, 1.0)
+MID = (-360.0, 1320.0, -116.0)
+USE, FORWARD = 11, 0
+# 200 ticks of `use`; keys take effect 2 ticks into a step (fitted key delay), so the first
+# step pins for 2 of its 4 ticks and the plant lands on step 51. Same for the defuse (640 ticks).
+STEPS_TO_PLANT = 51
+STEPS_TO_DEFUSE = 161
+STEPS_PER_SECOND = 16
+
+
+def make_env(t_pos, ct_pos, ego="T", max_steps=2000, bomb=True, **extra) -> FastSimVecEnv:
+    sc = CombatScenario(
+        name="bomb_test", kind="duel", map_name="de_dust2", ego_team=ego, max_steps=max_steps,
+        spawns=(SpawnPoint("T", t_pos, yaw=0.0, weapon="weapon_ak47"), SpawnPoint("CT", ct_pos, yaw=0.0, weapon="weapon_m4a1")),
+    )  # fmt: skip
+    params = {("sim", "bomb"): float(bomb), ("sim", "terminate_on_ego_death"): 0.0, **extra}
+    env = FastSimVecEnv(FastSimConfig(num_envs=1, scenarios=(sc,), obs_mode="legal", seed=0, auto_reset=False, params=params))
+    env.set_controlled_slots([0, 1])
+    env.reset(0)
+    return env
+
+
+def step(env: FastSimVecEnv, held: dict[int, tuple[int, ...]] | None = None):
+    """One step with both slots controlled; `held` maps slot -> buttons held."""
+    buttons = np.zeros((1, 2, 12), dtype=np.float32)
+    for slot, keys in (held or {}).items():
+        buttons[0, slot, list(keys)] = 1.0
+    z = np.zeros((1, 2), dtype=np.float32)
+    _, _, term, trunc, _ = env.step({"delta_pitch": z, "delta_yaw": z, "buttons": buttons})
+    events = [int(row[0]) for row in env.events[0, : env.n_events[0]]]
+    return bool(term[0]), bool(trunc[0]), events
+
+
+def bomb_state(env) -> int:
+    return int(env.globals[0, GF["bomb_state"]])
+
+
+def test_carrier_plants_inside_a_site_after_the_plant_time_and_cannot_move_meanwhile() -> None:
+    env = make_env(A_SITE, B_SITE)
+    assert bomb_state(env) == 1 and int(env.globals[0, GF["bomb_carrier"]]) == 0
+    start = env.players[0, 0, PF["pos"] : PF["pos"] + 2].copy()
+    for _ in range(STEPS_TO_PLANT - 1):
+        term, _, events = step(env, {0: (USE, FORWARD)})
+        assert 4 not in events and not term
+    assert bomb_state(env) == 1
+    assert np.allclose(env.players[0, 0, PF["pos"] : PF["pos"] + 2], start, atol=1.0), "a planter does not move"
+    _, _, events = step(env, {0: (USE, FORWARD)})
+    assert 4 in events
+    assert bomb_state(env) == 3 and int(env.globals[0, GF["bomb_site"]]) == 1
+
+
+def test_no_plant_outside_a_site_and_releasing_use_restarts_the_plant() -> None:
+    env = make_env(MID, B_SITE)
+    for _ in range(STEPS_TO_PLANT + 10):
+        step(env, {0: (USE,)})
+    assert bomb_state(env) == 1
+    env = make_env(A_SITE, B_SITE)
+    for _ in range(STEPS_TO_PLANT - 10):
+        step(env, {0: (USE,)})
+    step(env)
+    for _ in range(STEPS_TO_PLANT - 10):
+        step(env, {0: (USE,)})
+    assert bomb_state(env) == 1
+
+
+def test_planted_bomb_explodes_after_the_timer_and_the_round_time_no_longer_applies() -> None:
+    env = make_env(A_SITE, B_SITE, max_steps=100)
+    for _ in range(STEPS_TO_PLANT):
+        step(env, {0: (USE,)})
+    assert bomb_state(env) == 3
+    for k in range(40 * STEPS_PER_SECOND - 1):
+        term, trunc, _ = step(env)
+        assert not term and not trunc, f"round ended {k} steps after the plant"
+    term, trunc, events = step(env)
+    assert term and not trunc and 6 in events and 3 in events
+    assert bomb_state(env) == 5 and int(env.globals[0, GF["winner"]]) == 2
+
+
+def test_ct_wins_when_the_round_time_runs_out_with_no_plant() -> None:
+    env = make_env(MID, B_SITE, max_steps=20)
+    for _ in range(19):
+        term, trunc, _ = step(env)
+        assert not term and not trunc
+    term, trunc, events = step(env)
+    assert term and not trunc and 3 in events and int(env.globals[0, GF["winner"]]) == 3
+
+
+NEXT_TO_A = (A_SITE[0] + 40.0, A_SITE[1], A_SITE[2])
+
+
+def ct_kills_t(env: FastSimVecEnv) -> bool:
+    """The CT (slot 0, 40 u from the T along +x) turns back to the T and fires until it dies."""
+    z = np.zeros((1, 2), dtype=np.float32)
+    yaw = z.copy()
+    yaw[0, 0] = 180.0
+    buttons = np.zeros((1, 2, 12), dtype=np.float32)
+    env.step({"delta_pitch": z, "delta_yaw": yaw, "buttons": buttons})
+    buttons[0, 0, 7] = 1.0
+    term = False
+    for _ in range(64):
+        _, _, t, _, _ = env.step({"delta_pitch": z, "delta_yaw": z, "buttons": buttons})
+        term = bool(t[0])
+        if env.players[0, 1, PF["alive"]] == 0:
+            break
+    assert env.players[0, 1, PF["alive"]] == 0, "the CT should kill the T at 40 u"
+    return term
+
+
+def test_defuse_takes_ten_seconds_without_a_kit_and_wins_for_ct() -> None:
+    env = make_env(A_SITE, NEXT_TO_A, ego="CT")  # slot 0 = CT beside the T carrier in slot 1
+    for _ in range(STEPS_TO_PLANT):
+        step(env, {1: (USE,)})
+    assert bomb_state(env) == 3
+    for _ in range(STEPS_TO_DEFUSE - 1):
+        term, _, _ = step(env, {0: (USE,)})
+        assert not term
+    term, _, events = step(env, {0: (USE,)})
+    assert term and 5 in events and int(env.globals[0, GF["winner"]]) == 3 and bomb_state(env) == 4
+
+
+def test_killing_every_t_after_the_plant_does_not_end_the_round() -> None:
+    env = make_env(A_SITE, NEXT_TO_A, ego="CT")
+    for _ in range(STEPS_TO_PLANT):
+        step(env, {1: (USE,)})
+    assert bomb_state(env) == 3
+    assert not ct_kills_t(env) and bomb_state(env) == 3
+
+
+def test_carrier_death_drops_the_bomb_and_ends_the_round_before_a_plant() -> None:
+    env = make_env(A_SITE, NEXT_TO_A, ego="CT")
+    assert ct_kills_t(env), "every T dead before the plant: CT wins"
+    assert bomb_state(env) == 2 and int(env.globals[0, GF["winner"]]) == 3
+
+
+def test_a_t_walking_over_a_dropped_bomb_picks_it_up() -> None:
+    sc = CombatScenario(
+        name="bomb_pickup", kind="skirmish", map_name="de_dust2", ego_team="CT", max_steps=2000,
+        spawns=(SpawnPoint("CT", NEXT_TO_A, yaw=180.0, weapon="weapon_m4a1"), SpawnPoint("T", A_SITE, yaw=0.0, weapon="weapon_ak47", has_bomb=True),
+                SpawnPoint("T", (A_SITE[0] - 30.0, A_SITE[1] - 30.0, A_SITE[2]), yaw=0.0, weapon="weapon_ak47")),
+    )  # fmt: skip
+    env = FastSimVecEnv(FastSimConfig(num_envs=1, scenarios=(sc,), obs_mode="legal", seed=0, auto_reset=False,
+                                      params={("sim", "bomb"): 1.0, ("sim", "terminate_on_ego_death"): 0.0}))  # fmt: skip
+    env.set_controlled_slots([0, 1, 2])
+    env.reset(0)
+    assert int(env.globals[0, GF["bomb_carrier"]]) == 1
+    z = np.zeros((1, 3), dtype=np.float32)
+    buttons = np.zeros((1, 3, 12), dtype=np.float32)
+    buttons[0, 0, 7] = 1.0
+    for _ in range(64):
+        env.step({"delta_pitch": z, "delta_yaw": z, "buttons": buttons})
+        if env.players[0, 1, PF["alive"]] == 0:
+            break
+    assert env.players[0, 1, PF["alive"]] == 0
+    # The second T stands 42 u from where the carrier fell: inside the pickup range.
+    assert int(env.globals[0, GF["bomb_carrier"]]) == 2 and bomb_state(env) == 1
+
+
+def test_bomb_rules_off_keep_elimination_only() -> None:
+    env = make_env(A_SITE, B_SITE, bomb=False)
+    assert bomb_state(env) == 0
+    for _ in range(STEPS_TO_PLANT + 5):
+        step(env, {0: (USE,)})
+    assert bomb_state(env) == 0

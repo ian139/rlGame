@@ -80,7 +80,13 @@ impl SimCore {
                     health: r[7],
                 });
             }
-            scenarios.push(Scenario { ego_team: meta[i * 3] as u8, max_steps: meta[i * 3 + 1] as u32, spawns: list });
+            scenarios.push(Scenario {
+                ego_team: meta[i * 3] as u8,
+                max_steps: meta[i * 3 + 1] as u32,
+                spawns: list,
+                bomb_carrier: -1,
+                defusers: 0,
+            });
         }
         let world = Arc::new(World::new(tris, flags));
         let env = BatchEnv::new(world, scenarios, num_envs, max_players, seed).map_err(PyValueError::new_err)?;
@@ -110,6 +116,12 @@ impl SimCore {
         }
         self.env.allowed = ids;
         Ok(())
+    }
+
+    /// Bomb carrier slot per scenario (-1: none) and defuse-kit slots as a bit mask; used
+    /// only with the `("sim", "bomb")` param on.
+    fn set_scenario_bomb(&mut self, carriers: Vec<i32>, defusers: Vec<u32>) -> PyResult<()> {
+        self.env.set_scenario_bomb(&carriers, &defusers).map_err(PyValueError::new_err)
     }
 
     /// Groups: "move", "sim", "reward", "bot", "combat".

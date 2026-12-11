@@ -47,7 +47,7 @@ WEAPON_ITEM_IDS: dict[str, int] = {
 }
 TEAM_NUM = {"T": 2, "CT": 3}
 TEAM_NAME = {2: "T", 3: "CT"}
-EVENT_NAMES = {1: "player_hurt", 2: "player_death", 3: "round_end"}
+EVENT_NAMES = {1: "player_hurt", 2: "player_death", 3: "round_end", 4: "bomb_planted", 5: "bomb_defused", 6: "bomb_exploded"}
 
 # Column indices of the `players` buffer (mirrors rust/cs2sim_core/src/env.rs PF_*).
 PF = {
@@ -60,7 +60,10 @@ PF = {
 GF = {
     "scenario": 0, "step": 1, "tick": 2, "round_over": 3, "winner": 4, "ego_team": 5,
     "max_steps": 6, "num_players": 7, "episode": 8, "time": 9, "events_dropped": 10,
+    "bomb_state": 11, "bomb_carrier": 12, "bomb_pos": 13, "bomb_site": 16, "bomb_time": 17,
 }  # fmt: skip
+# `GF["bomb_state"]` codes (rust/cs2sim_core/src/bomb.rs `Bomb::code`).
+BOMB_STATES = {0: "absent", 1: "carried", 2: "dropped", 3: "planted", 4: "defused", 5: "exploded"}
 
 
 # Constants fitted to recorded traces; the Rust defaults they replace are tagged GUESS.
@@ -167,6 +170,15 @@ class FastSimVecEnv:
         self.core = _core.SimCore(
             mesh.triangles, mesh.flags, meta, spawns, self.num_envs, self.max_players, int(self.cfg.seed)
         )
+        # Bomb carrier per scenario (used with the ("sim", "bomb") param): the spawn marked
+        # `has_bomb`, else the first T in slot order; -1 when the scenario has no T.
+        carriers = []
+        for sc in self.scenarios:
+            ordered = self._slot_order(sc)
+            marked = [k for k, sp in enumerate(ordered) if getattr(sp, "has_bomb", False)]
+            ts = [k for k, sp in enumerate(ordered) if sp.team == "T"]
+            carriers.append(marked[0] if marked else ts[0] if ts else -1)
+        self.core.set_scenario_bomb(carriers, [0] * len(self.scenarios))
 
         r = self.cfg.rewards
         for name in (

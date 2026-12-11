@@ -13,6 +13,7 @@
 use rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
 
+use crate::bomb::{self, Bomb};
 use crate::combat::{self, CombatParams, Hitboxes, RecoilTable, ShooterCtx, WeaponDef, WeaponState};
 use crate::math::{angle_vectors, v3, wrap_deg, V3};
 use crate::movement::{self, MoveCmd, MoveParams, MoveState};
@@ -33,6 +34,7 @@ pub const BTN_DUCK: usize = 5;
 pub const BTN_WALK: usize = 6;
 pub const BTN_FIRE: usize = 7;
 pub const BTN_RELOAD: usize = 9;
+pub const BTN_USE: usize = 11;
 
 pub const TEAM_T: u8 = 2;
 pub const TEAM_CT: u8 = 3;
@@ -70,7 +72,7 @@ pub const PF_FLINCH: usize = 29;
 pub const PF_WALK_HELD: usize = 30;
 
 /// Per-env row written to the `globals` buffer (`[B, GLOBAL_FEATS]`).
-pub const GLOBAL_FEATS: usize = 12;
+pub const GLOBAL_FEATS: usize = 18;
 pub const GF_SCENARIO: usize = 0;
 pub const GF_STEP: usize = 1;
 pub const GF_TICK: usize = 2;
@@ -82,6 +84,13 @@ pub const GF_NUM_PLAYERS: usize = 7;
 pub const GF_EPISODE: usize = 8;
 pub const GF_TIME: usize = 9; // seconds since episode start
 pub const GF_EVENTS_DROPPED: usize = 10;
+/// Bomb (`SimParams::bomb`): state code (`Bomb::code`), carrier slot (-1 if none), position
+/// (dropped or planted; 0 otherwise), planted site (0 none, 1 A, 2 B), seconds since the plant.
+pub const GF_BOMB_STATE: usize = 11;
+pub const GF_BOMB_CARRIER: usize = 12;
+pub const GF_BOMB_POS: usize = 13; // 13,14,15
+pub const GF_BOMB_SITE: usize = 16;
+pub const GF_BOMB_TIME: usize = 17;
 
 /// Event rows (`[B, MAX_EVENTS, EVENT_FIELDS]`): type, tick, victim slot, attacker slot,
 /// dmg_health, hitgroup, weapon item id, aux (headshot for deaths, winner team for
@@ -91,6 +100,10 @@ pub const MAX_EVENTS: usize = 32;
 pub const EV_HURT: f32 = 1.0;
 pub const EV_DEATH: f32 = 2.0;
 pub const EV_ROUND_END: f32 = 3.0;
+/// Bomb events: victim slot = the planter / defuser (-1 for the explosion), aux = the site.
+pub const EV_PLANT: f32 = 4.0;
+pub const EV_DEFUSE: f32 = 5.0;
+pub const EV_EXPLODE: f32 = 6.0;
 
 pub const OBS_SELF: usize = 24;
 pub const OBS_OTHER: usize = 20;
@@ -132,6 +145,10 @@ pub struct Scenario {
     pub ego_team: u8,
     pub max_steps: u32,
     pub spawns: Vec<Spawn>,
+    /// Slot that carries the bomb at the start (-1: none); used only with `SimParams::bomb`.
+    pub bomb_carrier: i32,
+    /// Bit i set: slot i spawns with a defuse kit.
+    pub defusers: u32,
 }
 
 /// Simulator-level constants (timing, bridge semantics, round rules, observation).
@@ -207,6 +224,20 @@ pub struct SimParams {
     /// Added to the ego's reward when the episode hits its step limit (the live env's
     /// `stall_timeout_penalty`): running out the clock is never a win. 0 disables it.
     pub timeout_penalty: f32,
+    /// Bomb rules (see `crate::bomb`). Off: elimination only.
+    pub bomb: bool,
+    /// Seconds of holding `use` to plant. Traces: planters stand still 199-200 ticks (64 Hz)
+    /// before `bomb_planted`.
+    pub plant_time: f32,
+    /// Seconds to defuse without / with a kit. Traces: defusers stand exactly 640 / 320 ticks.
+    pub defuse_time: f32,
+    pub defuse_time_kit: f32,
+    /// Seconds from plant to explosion (CS2 mp_c4timer 40).
+    pub bomb_timer: f32,
+    /// Horizontal reach, u, within which a CT can defuse. GUESS (use distance about 64-72 u).
+    pub defuse_range: f32,
+    /// Horizontal distance, u, at which a T walking by picks up a dropped bomb. GUESS.
+    pub pickup_range: f32,
 }
 
 impl Default for SimParams {
@@ -240,6 +271,13 @@ impl Default for SimParams {
             nav_shaping_gamma: 0.995,
             nav_shaping_cap: 4000.0,
             timeout_penalty: 0.0,
+            bomb: false,
+            plant_time: 200.0 / 64.0,
+            defuse_time: 10.0,
+            defuse_time_kit: 5.0,
+            bomb_timer: 40.0,
+            defuse_range: 64.0,
+            pickup_range: 48.0,
         }
     }
 }
@@ -377,6 +415,9 @@ struct Player {
     is_bot: bool,
     bot: BotState,
     inaccuracy: f32,
+    has_defuser: bool,
+    /// Seconds of the plant or defuse in progress (0 when not pinned).
+    bomb_progress: f32,
 }
 
 struct WeaponEntry {
@@ -418,6 +459,7 @@ pub struct Env {
     /// Step limit used for the observation's time feature when state is supplied from
     /// outside (`observe_external`); 0 = use the scenario's.
     ext_max_steps: u32,
+    bomb: Bomb,
 }
 
 /// Action inputs for one `step`, flat row-major `[B, P, ..]`.
@@ -488,6 +530,8 @@ fn blank_player() -> Player {
         is_bot: true,
         bot: BotState::default(),
         inaccuracy: 0.0,
+        has_defuser: false,
+        bomb_progress: 0.0,
     }
 }
 
@@ -558,6 +602,7 @@ impl BatchEnv {
                 rng_ctr: 0,
                 phi: 0.0,
                 ext_max_steps: 0,
+                bomb: Bomb::Absent,
             })
             .collect();
         let allowed = (0..scenarios.len()).collect();
@@ -872,7 +917,7 @@ impl BatchEnv {
                         let ego = &e.players[0];
                         let ego_died = this.sp.terminate_on_ego_death && !ego.alive;
                         let terminated = e.round_over || ego_died;
-                        let truncated = !terminated && e.step >= this.scenarios[e.scenario].max_steps;
+                        let truncated = !terminated && e.step >= this.scenarios[e.scenario].max_steps && !e.bomb.is_planted();
                         *term = terminated as u8;
                         *trunc = truncated as u8;
                         if truncated {
@@ -1003,7 +1048,13 @@ impl BatchEnv {
                 combat::deploy(self.weapons[wtab].def, &mut p.ws, 0.0);
             }
             p.is_bot = i != 0;
+            p.has_defuser = sc.defusers & (1 << i) != 0;
         }
+        e.bomb = if self.sp.bomb && sc.bomb_carrier >= 0 && (sc.bomb_carrier as usize) < e.n {
+            Bomb::Carried(sc.bomb_carrier as usize)
+        } else {
+            Bomb::Absent
+        };
         self.update_visibility(e);
     }
 
@@ -1054,12 +1105,21 @@ impl BatchEnv {
             let now = e.tick as f32 * dt;
             // Inputs and movement.
             for i in 0..n {
+                if t == self.sp.key_delay_ticks.min(self.sp.ticks_per_step - 1) && e.players[i].alive {
+                    e.players[i].buttons = act_btn[i];
+                }
+            }
+            // Planting or defusing pins a player: no movement, no fire (see `crate::bomb`).
+            let mut pinned = [false; MAXP];
+            if self.sp.bomb {
+                for (i, pin) in pinned.iter_mut().enumerate().take(n) {
+                    *pin = self.bomb_pinned(e, i);
+                }
+            }
+            for i in 0..n {
                 let p = &mut e.players[i];
                 if !p.alive {
                     continue;
-                }
-                if t == self.sp.key_delay_ticks.min(self.sp.ticks_per_step - 1) {
-                    p.buttons = act_btn[i];
                 }
                 if t == self.sp.mouse_delay_ticks.min(self.sp.ticks_per_step - 1) {
                     // The bridge sends whole mouse counts and carries the remainder.
@@ -1072,10 +1132,11 @@ impl BatchEnv {
                     p.pitch = (p.pitch + rp * c).clamp(-89.0, 89.0);
                 }
                 let b = &p.buttons;
+                let free = !pinned[i] as i32;
                 let cmd = MoveCmd {
-                    forward: (b[BTN_FORWARD] as i32 - b[BTN_BACK] as i32) as f32,
-                    side: (b[BTN_RIGHT] as i32 - b[BTN_LEFT] as i32) as f32,
-                    jump: b[BTN_JUMP],
+                    forward: (free * (b[BTN_FORWARD] as i32 - b[BTN_BACK] as i32)) as f32,
+                    side: (free * (b[BTN_RIGHT] as i32 - b[BTN_LEFT] as i32)) as f32,
+                    jump: b[BTN_JUMP] && !pinned[i],
                     duck: b[BTN_DUCK],
                     walk: b[BTN_WALK],
                     yaw_deg: p.yaw,
@@ -1135,7 +1196,7 @@ impl BatchEnv {
                     let ctx = ShooterCtx {
                         now,
                         dt,
-                        want_fire: p.buttons[BTN_FIRE],
+                        want_fire: p.buttons[BTN_FIRE] && !pinned[i],
                         want_reload: p.buttons[BTN_RELOAD],
                         on_ground: p.mv.on_ground,
                         ducking: p.mv.duck_amount >= 0.999,
@@ -1194,18 +1255,28 @@ impl BatchEnv {
                 }
             }
             e.tick += 1;
+            if self.sp.bomb {
+                self.bomb_tick(e, dt);
+                if e.round_over {
+                    break;
+                }
+            }
 
-            // Round end: a team with nobody left loses.
+            // Round end: a team with nobody left loses; with the bomb planted, the CTs must
+            // still defuse after eliminating the Ts.
             let mut alive = [0u32; 2];
             for i in 0..n {
                 if e.players[i].alive {
                     alive[team_idx(e.players[i].team)] += 1;
                 }
             }
-            if alive[0] == 0 || alive[1] == 0 {
+            let planted = e.bomb.is_planted();
+            if alive[1] == 0 || (alive[0] == 0 && !planted) {
                 e.round_over = true;
-                e.winner = if alive[0] == 0 && alive[1] == 0 {
+                e.winner = if alive[0] == 0 && alive[1] == 0 && !planted {
                     0
+                } else if alive[1] == 0 {
+                    TEAM_T
                 } else if alive[0] == 0 {
                     TEAM_CT
                 } else {
@@ -1217,9 +1288,104 @@ impl BatchEnv {
             }
         }
         e.step += 1;
+        if self.sp.bomb && !e.round_over && !e.bomb.is_planted() && e.step >= self.scenarios[e.scenario].max_steps {
+            // Round time ran out with no bomb planted: the CTs win.
+            e.round_over = true;
+            e.winner = TEAM_CT;
+            let tick = e.tick as f32;
+            Self::push_event(e, [EV_ROUND_END, tick, -1.0, -1.0, 0.0, 0.0, 0.0, TEAM_CT as f32, -1.0]);
+        }
         self.update_visibility(e);
         self.update_heard(e);
         self.update_goals(e);
+    }
+
+    /// Is the player in slot `i` planting or defusing this tick (holding `use` on the ground
+    /// where it counts)?
+    fn bomb_pinned(&self, e: &Env, i: usize) -> bool {
+        let p = &e.players[i];
+        if !p.alive || !p.buttons[BTN_USE] || !p.mv.on_ground {
+            return false;
+        }
+        match e.bomb {
+            Bomb::Carried(k) => k == i && bomb::site_at(p.mv.pos) != bomb::SITE_NONE,
+            Bomb::Planted { pos, .. } => p.team == TEAM_CT && bomb::in_defuse_reach(p.mv.pos, pos, self.sp.defuse_range),
+            _ => false,
+        }
+    }
+
+    /// One tick of the bomb: drop and pickup, plant and defuse progress, the explosion.
+    fn bomb_tick(&self, e: &mut Env, dt: f32) {
+        let n = e.n;
+        let now = e.tick as f32 * dt;
+        let tick = e.tick as f32;
+        match e.bomb {
+            Bomb::Carried(k) if !e.players[k].alive => e.bomb = Bomb::Dropped(e.players[k].mv.pos),
+            Bomb::Dropped(at) => {
+                let r = self.sp.pickup_range;
+                if let Some(j) = (0..n).find(|&j| {
+                    let q = &e.players[j];
+                    q.alive && q.team == TEAM_T && v3(q.mv.pos.x - at.x, q.mv.pos.y - at.y, 0.0).len2d() <= r && (q.mv.pos.z - at.z).abs() <= 72.0
+                }) {
+                    e.bomb = Bomb::Carried(j);
+                }
+            }
+            _ => {}
+        }
+        for i in 0..n {
+            if !self.bomb_pinned(e, i) {
+                e.players[i].bomb_progress = 0.0;
+                continue;
+            }
+            e.players[i].bomb_progress += dt;
+            let prog = e.players[i].bomb_progress;
+            match e.bomb {
+                Bomb::Carried(_) if prog >= self.sp.plant_time - 1e-4 => {
+                    let pos = e.players[i].mv.pos;
+                    let site = bomb::site_at(pos);
+                    e.bomb = Bomb::Planted { pos, site, at: now };
+                    e.players[i].bomb_progress = 0.0;
+                    Self::push_event(e, [EV_PLANT, tick, i as f32, -1.0, 0.0, 0.0, 0.0, site as f32, -1.0]);
+                }
+                Bomb::Planted { site, .. } => {
+                    let need = if e.players[i].has_defuser { self.sp.defuse_time_kit } else { self.sp.defuse_time };
+                    if prog >= need - 1e-4 {
+                        e.bomb = Bomb::Defused;
+                        e.round_over = true;
+                        e.winner = TEAM_CT;
+                        Self::push_event(e, [EV_DEFUSE, tick, i as f32, -1.0, 0.0, 0.0, 0.0, site as f32, -1.0]);
+                        Self::push_event(e, [EV_ROUND_END, tick, -1.0, -1.0, 0.0, 0.0, 0.0, TEAM_CT as f32, -1.0]);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Bomb::Planted { site, at, .. } = e.bomb {
+            if now - at >= self.sp.bomb_timer - 1e-4 {
+                e.bomb = Bomb::Exploded;
+                e.round_over = true;
+                e.winner = TEAM_T;
+                Self::push_event(e, [EV_EXPLODE, tick, -1.0, -1.0, 0.0, 0.0, 0.0, site as f32, -1.0]);
+                Self::push_event(e, [EV_ROUND_END, tick, -1.0, -1.0, 0.0, 0.0, 0.0, TEAM_T as f32, -1.0]);
+            }
+        }
+    }
+
+    /// Set each scenario's bomb carrier slot (-1 none) and defuse-kit slots (bit mask).
+    pub fn set_scenario_bomb(&mut self, carriers: &[i32], defusers: &[u32]) -> Result<(), String> {
+        if carriers.len() != self.scenarios.len() || defusers.len() != self.scenarios.len() {
+            return Err(format!("need one carrier and one kit mask per scenario ({})", self.scenarios.len()));
+        }
+        for (i, sc) in self.scenarios.iter_mut().enumerate() {
+            let c = carriers[i];
+            if c >= 0 && (c as usize >= sc.spawns.len() || sc.spawns[c as usize].team != TEAM_T) {
+                return Err(format!("scenario {i}: bomb carrier slot {c} is not a T spawn"));
+            }
+            sc.bomb_carrier = c;
+            sc.defusers = defusers[i];
+        }
+        Ok(())
     }
 
     fn apply_hit(&self, e: &mut Env, i: usize, j: usize, hitgroup: u8, dist: f32) {
@@ -1759,6 +1925,21 @@ impl BatchEnv {
         globals[GF_EPISODE] = e.episode as f32;
         globals[GF_TIME] = e.tick as f32 * self.sp.tick_dt;
         globals[GF_EVENTS_DROPPED] = e.events_dropped as f32;
+        globals[GF_BOMB_CARRIER] = -1.0;
+        globals[GF_BOMB_STATE] = e.bomb.code();
+        match e.bomb {
+            Bomb::Carried(k) => globals[GF_BOMB_CARRIER] = k as f32,
+            Bomb::Dropped(p) | Bomb::Planted { pos: p, .. } => {
+                globals[GF_BOMB_POS] = p.x;
+                globals[GF_BOMB_POS + 1] = p.y;
+                globals[GF_BOMB_POS + 2] = p.z;
+            }
+            _ => {}
+        }
+        if let Bomb::Planted { site, at, .. } = e.bomb {
+            globals[GF_BOMB_SITE] = site as f32;
+            globals[GF_BOMB_TIME] = e.tick as f32 * self.sp.tick_dt - at;
+        }
         self.write_obs(e, obs);
     }
 
@@ -2073,7 +2254,8 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     spawn_helmet, ff_damage_scale, spot_fov_half_deg, spot_max_dist, terminate_on_ego_death,
     spawn_jitter_pos, spawn_jitter_yaw, obs_mode, hear_step_radius, hear_shot_radius,
     assist_damage, auto_reset, spawn_deploy, arm_radius_scale, obs_live_compat, obs_nav_hint, obs_aim_hint, route_cache,
-    nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty,
+    nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty, bomb, plant_time, defuse_time,
+    defuse_time_kit, bomb_timer, defuse_range, pickup_range,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
