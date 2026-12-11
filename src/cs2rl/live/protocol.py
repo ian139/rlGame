@@ -468,6 +468,14 @@ class _Dust2SimLOSChecker:
         self._core.occluded(a, b, self._mask, out)
         return bool(np.any(out == 0))
 
+    def clear_segments(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        """Per segment `a[i] -> b[i]` (`[N, 3]` world units): True when no vision-blocking geometry is hit."""
+        out = np.empty(len(a), dtype=np.uint8)
+        self._core.occluded(
+            np.ascontiguousarray(a, dtype=np.float32), np.ascontiguousarray(b, dtype=np.float32), self._mask, out
+        )
+        return out == 0
+
 
 @lru_cache(maxsize=1)
 def _get_dust2_sim_los_checker() -> _Dust2SimLOSChecker | None:
@@ -485,6 +493,107 @@ def has_geometric_los(map_name: str, ego: LivePlayerState, target: LivePlayerSta
     if checker is None:
         return False
     return checker.has_los(ego, target)
+
+
+# Per-player ground truth for perception training and live accuracy reports (eval/label side
+# only: never a policy input). Aim points follow the sim's `visible_point` rule: head, chest,
+# knees, the first in clear sight.
+GT_MAX_OTHERS: int = 9
+GT_PLAYER_FIELDS: tuple[str, ...] = (
+    "valid",  # 1 for a real row, 0 for padding
+    "slot",
+    "team",  # 2 = T, 3 = CT
+    "is_enemy",
+    "alive",
+    "in_fov",  # aim point inside the rendered field of view (zoom-aware)
+    "clear",  # aim point in clear sight: 1, 0, or -1 when the map has no collision mesh here
+    "aim_point",  # 0 head, 1 chest, 2 knees; -1 none in clear sight (offsets then use the head)
+    "yaw_off_deg",  # turn needed to put the aim point on the crosshair; positive = left
+    "pitch_off_deg",  # positive = below the crosshair (CS2 pitch grows downward)
+    "distance",  # eye to aim point, world units
+    "height_rel_eye",  # aim point z minus own eye z
+)
+GT_EGO_FIELDS: tuple[str, ...] = ("is_scoped", "zoom_level", "fov_43")
+
+
+def _gt_aim_points(p: LivePlayerState) -> np.ndarray:
+    dk = max(0.0, min(1.0, float(p.duck_amount)))
+    x, y, z = float(p.pos_x), float(p.pos_y), float(p.pos_z)
+    return np.array(
+        [
+            (x, y, z + _CS2_HEAD_STAND - _CS2_HEAD_DUCK_DELTA * dk),
+            (x, y, z + _CS2_CHEST_STAND - _CS2_CHEST_DUCK_DELTA * dk),
+            (x, y, z + 16.0),
+        ],
+        dtype=np.float32,
+    )
+
+
+def player_ground_truth(
+    snapshot: LiveServerSnapshot,
+    ego_slot: int,
+    *,
+    aspect: float = 16.0 / 9.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Ground truth for every other player, as seen from the ego, from one server snapshot.
+
+    Returns `(players [GT_MAX_OTHERS, len(GT_PLAYER_FIELDS)], ego [len(GT_EGO_FIELDS)])`, float32.
+    Rows are the other players in ascending slot, zero-padded (`valid` = 0). Line of sight uses the
+    Dust II collision mesh; on other maps `clear` is -1 and offsets use the head.
+    """
+    rows = np.zeros((GT_MAX_OTHERS, len(GT_PLAYER_FIELDS)), dtype=np.float32)
+    ego = next((p for p in snapshot.players if p.slot == ego_slot), None)
+    if ego is None:
+        return rows, np.zeros(len(GT_EGO_FIELDS), dtype=np.float32)
+    fov_43, _, _ = _resolve_fov_43_and_intrinsics(ego, aspect=aspect)
+    t_half = math.tan(math.radians(fov_43 * 0.5))
+    half_yaw = math.degrees(math.atan(t_half * aspect / (4.0 / 3.0)))
+    half_pitch = math.degrees(math.atan(t_half * 0.75))
+    ego_gt = np.array([float(ego.is_scoped), float(ego.zoom_level), fov_43], dtype=np.float32)
+
+    others = sorted((p for p in snapshot.players if p.slot != ego_slot and p.team_num in (2, 3)), key=lambda p: p.slot)
+    others = others[:GT_MAX_OTHERS]
+    if not others:
+        return rows, ego_gt
+    dk = max(0.0, min(1.0, float(ego.duck_amount)))
+    eye = np.array(
+        [float(ego.pos_x), float(ego.pos_y), float(ego.pos_z) + _CS2_EYE_STAND - _CS2_EYE_DUCK_DELTA * dk],
+        dtype=np.float32,
+    )
+    pts = np.stack([_gt_aim_points(p) for p in others])  # [n, 3, 3]
+    checker = _get_dust2_sim_los_checker() if "dust2" in str(snapshot.map_name).lower() else None
+    if checker is not None:
+        b = pts.reshape(-1, 3)
+        clear = checker.clear_segments(np.repeat(eye[None], len(b), axis=0), b).reshape(len(others), 3)
+    else:
+        clear = None
+    f = {name: i for i, name in enumerate(GT_PLAYER_FIELDS)}
+    for k, p in enumerate(others):
+        if clear is None:
+            idx, clear_flag = -1, -1.0
+        else:
+            hits = np.flatnonzero(clear[k])
+            idx = int(hits[0]) if hits.size else -1
+            clear_flag = 1.0 if hits.size else 0.0
+        tgt = pts[k, max(idx, 0)]
+        d = tgt - eye
+        horiz = math.hypot(float(d[0]), float(d[1]))
+        yaw_off = (math.degrees(math.atan2(float(d[1]), float(d[0]))) - float(ego.yaw) + 180.0) % 360.0 - 180.0
+        pitch_off = -math.degrees(math.atan2(float(d[2]), horiz)) - float(ego.pitch)
+        row = rows[k]
+        row[f["valid"]] = 1.0
+        row[f["slot"]] = p.slot
+        row[f["team"]] = p.team_num
+        row[f["is_enemy"]] = float(p.team_num != ego.team_num)
+        row[f["alive"]] = float(p.player_alive)
+        row[f["in_fov"]] = float(abs(yaw_off) <= half_yaw and abs(pitch_off) <= half_pitch)
+        row[f["clear"]] = clear_flag
+        row[f["aim_point"]] = idx
+        row[f["yaw_off_deg"]] = yaw_off
+        row[f["pitch_off_deg"]] = pitch_off
+        row[f["distance"]] = float(np.linalg.norm(d))
+        row[f["height_rel_eye"]] = float(d[2])
+    return rows, ego_gt
 
 
 def project_visible_enemies(

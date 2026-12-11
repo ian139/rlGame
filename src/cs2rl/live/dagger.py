@@ -29,9 +29,13 @@ import torch.nn.functional as F
 from cs2rl.live.live_env import LiveCS2Env, episode_win_score
 from cs2rl.live.ppo import decode_eval_action, jpeg_round_trip, sample_factorized_action
 from cs2rl.live.protocol import (
+    GT_EGO_FIELDS,
+    GT_MAX_OTHERS,
+    GT_PLAYER_FIELDS,
     LivePlayerState,
     LiveServerSnapshot,
     LiveVisibilityTargets,
+    player_ground_truth,
     project_visible_enemies,
     select_ego_player,
 )
@@ -1264,6 +1268,10 @@ class DAggerRolloutBuffer:
         self.aux_crosshair_enemy = np.zeros((cap,), dtype=np.float32)
         self.target_dx_norm = np.zeros((cap,), dtype=np.float32)
         self.target_dy_norm = np.zeros((cap,), dtype=np.float32)
+        # Per-player ground truth from the same pre-step snapshot as the labels (perception
+        # training and accuracy reports; never a policy input). See `player_ground_truth`.
+        self.gt_players = np.zeros((cap, GT_MAX_OTHERS, len(GT_PLAYER_FIELDS)), dtype=np.float32)
+        self.gt_ego = np.zeros((cap, len(GT_EGO_FIELDS)), dtype=np.float32)
 
         self.done = np.zeros((cap,), dtype=bool)
         self.episode_start = np.zeros((cap,), dtype=bool)
@@ -1293,6 +1301,8 @@ class DAggerRolloutBuffer:
             "aux_crosshair_enemy",
             "target_dx_norm",
             "target_dy_norm",
+            "gt_players",
+            "gt_ego",
             "done",
             "episode_start",
             "used_teacher",
@@ -1339,6 +1349,7 @@ class DAggerRolloutBuffer:
         used_teacher: bool,
         teammate_vis: bool = False,
         backbone_tokens: np.ndarray | None = None,
+        ground_truth: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> None:
         if self.size >= self.capacity:
             self._grow()
@@ -1386,6 +1397,11 @@ class DAggerRolloutBuffer:
             self.target_dy_norm[i] = 0.0
 
         self.aux_teammate_vis[i] = 1.0 if teammate_vis else 0.0
+        if ground_truth is not None:
+            self.gt_players[i], self.gt_ego[i] = ground_truth
+        else:
+            self.gt_players[i] = 0.0
+            self.gt_ego[i] = 0.0
         self.done[i] = bool(done)
         self.episode_start[i] = bool(episode_start)
         self.used_teacher[i] = bool(used_teacher)
@@ -1975,6 +1991,7 @@ class LiveDAggerTrainer:
             ep_starts: list[bool] = []
             vis_batch: list[LiveVisibilityTargets | None] = []
             tm_vis_batch: list[bool] = []
+            gt_batch: list[tuple[np.ndarray, np.ndarray] | None] = []
             teacher_actions: list[dict[str, Any]] = []
 
             for w in ready:
@@ -2001,6 +2018,9 @@ class LiveDAggerTrainer:
                         ego_slot=ego_slot_w if ego_slot_w >= 0 else None,
                     )
                 vis_batch.append(vis_t)
+                gt_batch.append(
+                    player_ground_truth(snap_t, ego_slot_w) if (snap_t is not None and ego_slot_w >= 0) else None
+                )
                 tm_in_view = False
                 if snap_t is not None and float(self.cfg.teammate_fire_neg_weight) > 1.0:
                     tm_t = project_visible_enemies(
@@ -2074,6 +2094,7 @@ class LiveDAggerTrainer:
                     episode_start=ep_starts[bi],
                     used_teacher=use_teacher_flags[bi],
                     teammate_vis=tm_vis_batch[bi],
+                    ground_truth=gt_batch[bi],
                     backbone_tokens=(
                         cached_np[bi]
                         if (cached_np is not None and self.cache_mode == "backbone_tokens")
@@ -2217,6 +2238,8 @@ class LiveDAggerTrainer:
             "aux_crosshair_enemy": buf.aux_crosshair_enemy[ts:e].copy(),
             "target_dx_norm": buf.target_dx_norm[ts:e].copy(),
             "target_dy_norm": buf.target_dy_norm[ts:e].copy(),
+            "gt_players": buf.gt_players[ts:e].copy(),
+            "gt_ego": buf.gt_ego[ts:e].copy(),
         }
         if self.cache_mode == "backbone_tokens":
             out["backbone_tokens"] = buf.context_slice("backbone_tokens", ctx_s, e).copy()
