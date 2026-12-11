@@ -1183,6 +1183,7 @@ class PackedShardDataset(Dataset):
             "sample_key": str(row["sample_key"]),
             "valid_frames": torch.from_numpy(labels["valid_frames"][local_i, :, tsl].copy()),
             "ticks": torch.from_numpy(labels["ticks"][local_i, tsl].copy()),
+            "crop_t0": int(t0),
             "pov_ids": torch.from_numpy(labels["pov_ids"][local_i].astype(np.int64)),
             "player_ids": torch.from_numpy(labels["player_ids"][local_i].astype(np.int64)),
         }
