@@ -4647,3 +4647,15 @@ def test_disk_chunk_store_skips_and_counts_unreadable_chunks(tmp_path, caplog) -
     assert bad not in store2.vis_paths and len(store2) == 2
     assert "unreadable chunk" in caplog.text
     assert len(store2.sample(3, np.random.default_rng(1), vis_balance_prob=1.0)) == 2
+
+
+def test_default_worker_specs_skips_listed_workers(monkeypatch) -> None:
+    from cs2rl.live.vec_live_env import default_worker_specs
+
+    monkeypatch.setenv("CS2RL_SKIP_WORKERS", "1")
+    specs = default_worker_specs(3)
+    assert [s.worker_id for s in specs] == [0, 2, 3]
+    assert [s.server_url for s in specs] == [f"http://127.0.0.1:{27099 + i}" for i in (0, 2, 3)]
+    assert [s.display for s in specs] == [":10", ":12", ":13"]
+    monkeypatch.delenv("CS2RL_SKIP_WORKERS")
+    assert [s.worker_id for s in default_worker_specs(3)] == [0, 1, 2]

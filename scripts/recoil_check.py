@@ -26,6 +26,7 @@ import argparse
 import json
 import logging
 import math
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -193,8 +194,18 @@ def main() -> None:
                     env.server.send_command("bot_stop 1; bot_dont_shoot 1")
                     idle = {"delta_pitch": 0.0, "delta_yaw": 0.0, "buttons": np.zeros(n_btn, np.float32), "weapon_class": 0}
                     eye0 = (float("nan"), float("nan"))
+                    # env.step does not pace on its own (the vectorized collectors do): hold 16 Hz wall time.
+                    dt = 1.0 / float(env_cfg.step_hz)
+                    t_next = time.perf_counter()
+
+                    def paced(action: dict[str, Any]) -> tuple[Any, ...]:
+                        nonlocal_t = max(0.0, t_next - time.perf_counter())
+                        time.sleep(nonlocal_t)
+                        return env.step(action)
+
                     for _ in range(args.settle_steps):
-                        env.step(idle)
+                        paced(idle)
+                        t_next += dt
                     snap = env.server.get_state(drain=True)
                     ego = next((p for p in snap.players if int(p.slot) == int(env._ego_slot)), None)
                     if ego is not None:
@@ -205,11 +216,12 @@ def main() -> None:
                                                recoil=args.recoil_pitch_per_step, pitch_centers=pitch_centers)
                         btn = np.zeros(n_btn, np.float32)
                         btn[_FIRE_BTN_IDX] = 1.0 if fire else 0.0
-                        _, _, term, trunc, info = env.step({"delta_pitch": dp, "delta_yaw": 0.0, "buttons": btn, "weapon_class": 0})
+                        _, _, term, trunc, info = paced({"delta_pitch": dp, "delta_yaw": 0.0, "buttons": btn, "weapon_class": 0})
+                        t_next += dt
                         events.extend((k, ev) for ev in info.get("events", ()))
                         if term or trunc:
                             break
-                    env.step(idle)
+                    paced(idle)
                     shots = shots_from_events(events, int(env._ego_slot), eye0)
                     runs.append({"weapon": weapon, "mode": mode, "repeat": rep, "eye0": list(eye0), "shots": shots})
                     logger.info("%s %s rep %d: %d shots, last offset %s", weapon, mode, rep, len(shots),

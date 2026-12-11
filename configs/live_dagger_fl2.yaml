@@ -3,7 +3,8 @@
 # bot difficulty 0, RGB chunks), but every loss/optimiser/beta setting restored to v2's own run
 # (runs/live_dagger_v2/config.json); fl1 had changed about a dozen of them by accident.
 # The one change vs v2: on-target fire labels, from `--teacher v2-fire73-ontarget`.
-# The store starts empty: fl1's chunks carry the old fire-with-the-turn labels.
+# Replay is v2's own 512-chunk in-memory FIFO: the box's free disk (~65 GB after CS2) holds only
+# ~140k RGB frames, about 80 minutes of collection, so nothing is persisted.
 # `dagger.policy_checkpoint` / `--policy-ckpt` is the eval_ab winner; set `obs_jpeg_quality: 50` for a
 # base trained on compressed video (run 3).
 fleet:
@@ -94,10 +95,10 @@ dagger:
   beta_segment_steps: 1
   temperature: 1.0
   combat_action_mask: true
-  replay_persist: true
+  replay_persist: false
   replay_persist_dir: "runs/dagger_store_fl2/chunks"
   replay_load_dirs: []
-  replay_max_chunks: 0
+  replay_max_chunks: 512
   replay_mix_ratio: 0.5
   replay_vis_balance_prob: 0.5
   aim_novis_weight: 0.1
