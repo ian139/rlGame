@@ -38,9 +38,17 @@ class MatchTables:
 
     def __init__(self, hub: CounterStrikeHub, match_id: str):
         st = pd.read_parquet(hub.download_table(match_id, "states"), columns=STATE_COLS)
+        st = st[st.player_id.notna() & st.tick.notna()]
         st = st[st.player_id < N_SLOTS]
+        # Missing values: a player without a position is not present; missing flags read as false.
+        has_pos = st[["pos_x", "pos_y", "pos_z"]].notna().all(axis=1).to_numpy()
+        st = st.assign(
+            duck_amount=st.duck_amount.astype("float32").fillna(0.0),
+            player_alive=st.player_alive.astype("boolean").fillna(False),
+            team_num=st.team_num.astype("Float32").fillna(0),
+        )
         self.ticks = np.unique(st.tick.to_numpy())
-        ti = np.searchsorted(self.ticks, st.tick.to_numpy())
+        ti = np.searchsorted(self.ticks, st.tick.to_numpy(np.int64))
         pid = st.player_id.to_numpy().astype(np.int64)
         n = len(self.ticks)
         self.present = np.zeros((n, N_SLOTS), bool)
@@ -48,11 +56,11 @@ class MatchTables:
         self.duck = np.zeros((n, N_SLOTS), np.float32)
         self.alive = np.zeros((n, N_SLOTS), bool)
         self.team = np.zeros((n, N_SLOTS), np.uint8)
-        self.present[ti, pid] = True
-        self.feet[ti, pid] = st[["pos_x", "pos_y", "pos_z"]].to_numpy(np.float32)
+        self.present[ti, pid] = has_pos
+        self.feet[ti, pid] = st[["pos_x", "pos_y", "pos_z"]].to_numpy(np.float32, na_value=0.0)
         self.duck[ti, pid] = st.duck_amount.to_numpy(np.float32)
-        self.alive[ti, pid] = st.player_alive.to_numpy().astype(bool)
-        self.team[ti, pid] = st.team_num.to_numpy().astype(np.uint8)
+        self.alive[ti, pid] = st.player_alive.to_numpy(dtype=bool) & has_pos
+        self.team[ti, pid] = st.team_num.to_numpy(dtype=np.float32).astype(np.uint8)
 
         cam = pd.read_parquet(
             hub.download_table(match_id, "cameras"),
