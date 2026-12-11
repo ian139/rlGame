@@ -29,7 +29,7 @@ JPEG q50 before the policy.
 2. **Config yaml replaces the whole render config**, width and height included
    (`cs2_wm_load_config_yaml`). A yaml whose size differs from the create call would overrun the
    caller's buffers. The wrapper always writes the create size.
-3. **Weapon selection does not map.** `weapon_req` is weapon id + 1 and *gives* that weapon
+3. **Weapon selection does not map** (not patched: cs2.c players hold one weapon, with no inventory, so live slot semantics would need new per-player state for primary/pistol/knife and their ammo, not a small change). `weapon_req` is weapon id + 1 and *gives* that weapon
    (`cs2_give_weapon`) instead of selecting an owned slot; the continuous API clamps it to 0..7, so only
    ids 0..6 (knife .. AWP) are reachable (C4 is id 7, the roster has 43). The controlled player's team is
    not in the observation vectors. Our weapon class is therefore a no-op.
@@ -38,8 +38,7 @@ JPEG q50 before the policy.
 5. **Mode numbering disagrees inside cs2.c**: `types.h` says 0 duel 1v1, 1 skirmish 2v2, 2 comp 5v5,
    3 free roam, 4 full-map 1v1; `config.yaml`'s comment says 0 arena, 1 flat, 2 aim, 3 duel,
    4 full-map 1v1. To check on the GPU.
-6. **Bullet scale**: cs2.c 2.0, live fit 1.75 (`scripts/fit_recoil_scale.py`); sprays in cs2.c are about
-   14% wider than live.
+6. **Bullet scale**: cs2.c 2.0, live fit 1.75 (`scripts/fit_recoil_scale.py`). Patched: `patches/cs2c/0001-bullet-recoil-scale-1.75.patch` makes bullets (and the bots' recoil compensation) use 1.75; the view kick keeps 2.0 × 0.45, which was never measured live. Apply with `tools/cs2c/apply_patches.sh <cs2.c dir>` before `make`.
 7. **Observations**: legal obs is 16 floats (own state only), privileged obs 32 (adds nearest-enemy
    geometry); there is no per-player or team vector, so the critic uses the 32-dim privileged obs.
 

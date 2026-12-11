@@ -1,0 +1,45 @@
+diff --git a/src/game/bots.cuh b/src/game/bots.cuh
+index 030ef8b..5f9c13c 100644
+--- a/src/game/bots.cuh
++++ b/src/game/bots.cuh
+@@ -80,8 +80,8 @@ CS2_FN void cs2_bot_decide(CS2EnvState* env, int i, const CS2Map* map, CS2Action
+         cs2_bot_set_react(p, react);
+         float dy, dp;
+         cs2_vector_angles(v3_sub(aim, eye), &dy, &dp);
+-        float ey = cs2_wrap180(dy - (p->yaw + p->aim_punch_yaw * CS2_RECOIL_SCALE));
+-        float ep = dp - (p->pitch + p->aim_punch_pitch * CS2_RECOIL_SCALE);
++        float ey = cs2_wrap180(dy - (p->yaw + p->aim_punch_yaw * CS2_BULLET_RECOIL_SCALE));
++        float ep = dp - (p->pitch + p->aim_punch_pitch * CS2_BULLET_RECOIL_SCALE);
+         /* 1v1 bots carry extra per-tick aim noise (hand shake) on top of the base jitter */
+         float jy = duelish ? 1.2f : 0.35f, jp = duelish ? 0.8f : 0.25f;
+         float sy = cs2_clampf(ey * 0.35f, -15.0f, 15.0f) + cs2_rng_range(rng, -jy, jy);
+diff --git a/src/game/combat.cuh b/src/game/combat.cuh
+index 4918962..4e5d1b0 100644
+--- a/src/game/combat.cuh
++++ b/src/game/combat.cuh
+@@ -397,8 +397,8 @@ CS2_FN int cs2_player_fire(CS2EnvState* env, int si, const CS2Map* map) {
+     float eff_spread = alt_mode ? w->spread_alt : w->spread;
+     int nb = w->num_bullets > 0 ? (int)w->num_bullets : 1;
+     CS2V3 f, r, u;
+-    cs2_angle_vectors(p->yaw + p->aim_punch_yaw * CS2_RECOIL_SCALE,
+-                      p->pitch + p->aim_punch_pitch * CS2_RECOIL_SCALE, &f, &r, &u);
++    cs2_angle_vectors(p->yaw + p->aim_punch_yaw * CS2_BULLET_RECOIL_SCALE,
++                      p->pitch + p->aim_punch_pitch * CS2_BULLET_RECOIL_SCALE, &f, &r, &u);
+     float pen_power = (w->flags & (CS2_WPNF_MELEE | CS2_WPNF_TASER)) ? 0.0f : w->penetration;
+     int any_victim = -1;
+     CS2V3 endp = eye;
+diff --git a/src/game/math.cuh b/src/game/math.cuh
+index 93c4044..6f15b16 100644
+--- a/src/game/math.cuh
++++ b/src/game/math.cuh
+@@ -51,6 +51,10 @@
+ #define CS2_RECOIL_DECAY_LIN    18.0f      /* weapon_recoil_decay2_lin */
+ #define CS2_RECOIL_VEL_DECAY    4.5f       /* weapon_recoil_vel_decay */
+ #define CS2_RECOIL_SCALE        2.0f       /* weapon_recoil_scale: bullets follow eye + aim_punch * 2 */
++/* rlGame patch: bullets follow eye + aim_punch * 1.75, the value fitted to live CS2 shot logs
++ * (rlGame scripts/fit_recoil_scale.py, AK-47 1.81 / M4A4 1.76; the sim uses 1.75). The view kick keeps
++ * weapon_recoil_scale * view_recoil_tracking = 2.0 * 0.45 (not measured live). */
++#define CS2_BULLET_RECOIL_SCALE 1.75f
+ #define CS2_VIEW_PUNCH_EXTRA    0.055f     /* weapon_recoil_view_punch_extra */
+ #define CS2_VIEW_RECOIL_TRACKING 0.45f     /* view_recoil_tracking: camera = eye + aim_punch * 2 * 0.45 */
+ #define CS2_RECOIL_DECAY_COEF   2.0f       /* weapon_recoil_decay_coefficient (m_flRecoilIndex decay) */
