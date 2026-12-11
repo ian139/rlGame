@@ -57,7 +57,11 @@ def test_labels_read_at_their_own_frames(mode: str) -> None:
             items.extend((rgb[ctx + t : ctx + t + 1], 0) for t in range(len(fire)))
     t_fire = np.concatenate([f for _, _, f in chunks])
     t_yaw = np.zeros(len(t_fire))
-    r = elc.score(_FirePolicy(), items, t_yaw, t_fire, 0.5, torch.device("cpu"))
+    r = elc.score(_FirePolicy(), items, t_yaw, t_fire, 0.5, torch.device("cpu"), t_los=t_fire.astype(np.float32))
     assert r["n"] == 9
     assert r["fire_f1"] == pytest.approx(1.0)
     assert r["p_enemy_los"] == pytest.approx(t_fire.mean(), abs=1e-4)
+    # Split by the teacher's view label: the policy fires exactly when the label says an enemy is visible.
+    assert r["by_view"]["enemy_visible"]["fire_rate"] == pytest.approx(1.0)
+    assert r["by_view"]["no_enemy"]["fire_rate"] == pytest.approx(0.0)
+    assert r["by_view"]["enemy_visible"]["n"] + r["by_view"]["no_enemy"]["n"] == 9

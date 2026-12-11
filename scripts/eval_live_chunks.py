@@ -47,7 +47,13 @@ def jpeg_roundtrip(frames: np.ndarray, quality: int) -> np.ndarray:
 
 @torch.no_grad()
 def score(
-    policy, items: list[tuple[np.ndarray, int]], t_yaw: np.ndarray, t_fire: np.ndarray, thr: float, device: torch.device
+    policy,
+    items: list[tuple[np.ndarray, int]],
+    t_yaw: np.ndarray,
+    t_fire: np.ndarray,
+    thr: float,
+    device: torch.device,
+    t_los: np.ndarray | None = None,
 ) -> dict:
     """`items[i] = (clip (T, H, W, 3) uint8, first_label_pos)`; labels are the frames from that position on, in order.
 
@@ -88,7 +94,28 @@ def score(
     pred_fire = fire >= thr
     big = np.abs(t_yaw) > 1.0
     tp = int((pred_fire & t_fire).sum())
+    by_view: dict[str, dict] = {}
+    if t_los is not None:
+        # Split by the teacher's enemy-in-view label: blind turning and blind fire show up only in "no_enemy".
+        for name, m in (("enemy_visible", t_los >= 0.5), ("no_enemy", t_los < 0.5)):
+            if not m.any():
+                continue
+            ay, ty = np.abs(e_yaw[m]), np.abs(t_yaw[m])
+            bm = m & big
+            by_view[name] = {
+                "n": int(m.sum()),
+                "abs_expected_yaw_deg_mean": float(ay.mean()),
+                "abs_expected_yaw_deg_p90": float(np.quantile(ay, 0.9)),
+                "share_expected_yaw_gt5deg": float((ay > 5.0).mean()),
+                "teacher_abs_yaw_deg_mean": float(ty.mean()),
+                "teacher_share_yaw_gt5deg": float((ty > 5.0).mean()),
+                "fire_rate": float(pred_fire[m].mean()),
+                "teacher_fire_rate": float(t_fire[m].mean()),
+                "dir_agree_teacher_gt1deg": float((np.sign(e_yaw[bm]) == np.sign(t_yaw[bm])).mean()) if bm.any() else None,
+                "p_enemy_los": float(np.nanmean(los[m])) if los_l else None,
+            }
     return {
+        "by_view": by_view,
         "n": n,
         "yaw_entropy": float((-(p * p.clamp_min(1e-12).log()).sum(-1)).mean()),
         "p_zero_yaw": float(p[:, zero_bin].mean()),
@@ -150,12 +177,18 @@ def main() -> int:
         policy, meta = load_policy_checkpoint(path, device=device)
         report["results"][name] = {"path": path, "step": meta["global_step"], "fire_threshold": float(thr)}
         for vname, frames in variants.items():
-            r = score(policy, frames, t_yaw, t_fire, float(thr), device)
+            r = score(policy, frames, t_yaw, t_fire, float(thr), device, t_los=t_los)
             report["results"][name][vname] = r
             print(
                 f"{name:28s} {vname:9s} entropy {r['yaw_entropy']:.2f}  p(zero yaw) {r['p_zero_yaw']:.2f}  "
                 f"|E yaw| {r['abs_expected_yaw_deg']:.2f}  fire F1 {r['fire_f1']:.2f}  p(LOS) {r['p_enemy_los']:.2f}"
             )
+            for view, b in r["by_view"].items():
+                print(
+                    f"{'':28s}   {view:13s} n {b['n']:5d}  |E yaw| mean {b['abs_expected_yaw_deg_mean']:.2f} "
+                    f"(teacher {b['teacher_abs_yaw_deg_mean']:.2f})  >5deg {b['share_expected_yaw_gt5deg']:.2f} "
+                    f"(teacher {b['teacher_share_yaw_gt5deg']:.2f})  fire rate {b['fire_rate']:.2f} (teacher {b['teacher_fire_rate']:.2f})"
+                )
         del policy
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(report, indent=2) + "\n")
