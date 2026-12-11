@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Score policies on recorded live frames (DAgger chunks) to catch train/deploy image mismatches.
 
-Each chunk is one HUD-free live frame with the scripted teacher's labels (`rgb`, `target_delta_yaw`,
-`target_buttons`, `aux_enemy_los`). Every checkpoint is run frame by frame (single-frame context) on
-the raw frames and on the same frames after a JPEG round-trip at each `--jpeg` quality, and reports
+Each chunk's `rgb` holds `ctx_len` context frames followed by the labelled frames, with the scripted
+teacher's labels for those (`target_delta_yaw`, `target_buttons`, `aux_enemy_los`; label t is frame
+`ctx_len + t`). Every checkpoint scores each labelled frame with the chunk's stored context
+(`--context full`) or alone (`--context single`), on the raw frames and after a JPEG round-trip at
+each `--jpeg` quality, and reports
 yaw entropy, the probability on the zero-turn bin, the expected |yaw|, fire F1 against the teacher at
 the checkpoint's threshold, and the enemy-in-view aux probability.
 
@@ -44,26 +46,50 @@ def jpeg_roundtrip(frames: np.ndarray, quality: int) -> np.ndarray:
 
 
 @torch.no_grad()
-def score(policy, frames: np.ndarray, t_yaw: np.ndarray, t_fire: np.ndarray, thr: float, device: torch.device) -> dict:
+def score(
+    policy, items: list[tuple[np.ndarray, int]], t_yaw: np.ndarray, t_fire: np.ndarray, thr: float, device: torch.device
+) -> dict:
+    """`items[i] = (clip (T, H, W, 3) uint8, first_label_pos)`; labels are the frames from that position on, in order.
+
+    Clips of equal length are batched; outputs are read at every labelled position (causal model).
+    """
     asp = ActionSpace(policy.cfg.action_space)
     cy = torch.as_tensor(asp.yaw_centers, dtype=torch.float32)
     zero_bin = int(np.argmin(np.abs(asp.yaw_centers)))
-    x = torch.from_numpy(frames).permute(0, 3, 1, 2)[:, None].contiguous()  # (N, 1, 3, H, W) uint8
-    probs, fire, los = [], [], []
-    for i in range(0, len(x), 16):
-        xb = x[i : i + 16].to(device)
-        o = policy(xb, None, valid_frames=torch.ones(xb.shape[:2], dtype=torch.bool, device=device), return_aux=True)
-        probs.append(torch.softmax(o["yaw_logits"][:, -1].float(), -1).cpu())
-        fire.append(torch.sigmoid(o["button_logits"][:, -1, FIRE_IDX].float()).cpu())
-        if "aux_enemy_los_logits" in o:
-            los.append(torch.sigmoid(o["aux_enemy_los_logits"][:, -1].float()).reshape(-1).cpu())
-    p = torch.cat(probs)
+    p_l, fire_l, los_l, order = [], [], [], []
+    offsets = np.cumsum([0] + [c.shape[0] - pos for c, pos in items])
+    by_len: dict[int, list[int]] = {}
+    for i, (c, _) in enumerate(items):
+        by_len.setdefault(int(c.shape[0]), []).append(i)
+    for idx in by_len.values():
+        for j in range(0, len(idx), 8):
+            ib = idx[j : j + 8]
+            xb = torch.from_numpy(np.stack([items[i][0] for i in ib])).permute(0, 1, 4, 2, 3).contiguous().to(device)
+            o = policy(xb, None, valid_frames=torch.ones(xb.shape[:2], dtype=torch.bool, device=device), return_aux=True)
+            for r, i in enumerate(ib):
+                pos = items[i][1]
+                p_l.append(torch.softmax(o["yaw_logits"][r, pos:].float(), -1).cpu())
+                fire_l.append(torch.sigmoid(o["button_logits"][r, pos:, FIRE_IDX].float()).cpu())
+                if "aux_enemy_los_logits" in o:
+                    los_l.append(torch.sigmoid(o["aux_enemy_los_logits"][r, pos:].float()).reshape(-1).cpu())
+                order.append(i)
+    # Restore label order (items were processed grouped by clip length).
+    n = int(offsets[-1])
+    p = torch.zeros((n, len(asp.yaw_centers)))
+    fire = np.zeros(n)
+    los = np.full(n, np.nan)
+    for k, i in enumerate(order):
+        sl = slice(int(offsets[i]), int(offsets[i + 1]))
+        p[sl] = p_l[k]
+        fire[sl] = fire_l[k].numpy()
+        if los_l:
+            los[sl] = los_l[k].numpy()
     e_yaw = (p @ cy).numpy()
-    pred_fire = torch.cat(fire).numpy() >= thr
+    pred_fire = fire >= thr
     big = np.abs(t_yaw) > 1.0
     tp = int((pred_fire & t_fire).sum())
     return {
-        "n": int(len(frames)),
+        "n": n,
         "yaw_entropy": float((-(p * p.clamp_min(1e-12).log()).sum(-1)).mean()),
         "p_zero_yaw": float(p[:, zero_bin].mean()),
         "abs_expected_yaw_deg": float(np.abs(e_yaw).mean()),
@@ -71,7 +97,7 @@ def score(policy, frames: np.ndarray, t_yaw: np.ndarray, t_fire: np.ndarray, thr
         "n_teacher_gt1deg": int(big.sum()),
         "fire_f1": float(2 * tp / max(1, int(pred_fire.sum()) + int(t_fire.sum()))),
         "fire_rate": float(pred_fire.mean()),
-        "p_enemy_los": float(torch.cat(los).mean()) if los else None,
+        "p_enemy_los": float(np.nanmean(los)) if los_l else None,
     }
 
 
@@ -81,6 +107,7 @@ def main() -> int:
     ap.add_argument("--checkpoint", action="append", required=True, help="name=path:fire_threshold")
     ap.add_argument("--jpeg", type=int, action="append", default=None)
     ap.add_argument("--device", default="cpu")
+    ap.add_argument("--context", choices=("full", "single"), default="full")
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args()
 
@@ -88,16 +115,35 @@ def main() -> int:
     if not files:
         raise SystemExit(f"no chunks match {args.chunks!r}")
     chunks = [np.load(f) for f in files]
-    raw = np.stack([c["rgb"][0] for c in chunks])
-    t_yaw = np.array([float(c["target_delta_yaw"][0]) for c in chunks])
-    t_fire = np.array([float(c["target_buttons"][0][FIRE_IDX]) for c in chunks]) >= 0.5
-    variants = {"raw": raw}
+    items: list[tuple[np.ndarray, int]] = []
+    for c in chunks:
+        ctx, n_lab = int(c["ctx_len"]), int(c["target_delta_yaw"].shape[0])
+        if c["rgb"].shape[0] != ctx + n_lab:
+            raise ValueError(f"chunk rgb has {c['rgb'].shape[0]} frames, expected ctx_len {ctx} + {n_lab} labels")
+        if args.context == "full":
+            items.append((c["rgb"], ctx))
+        else:
+            items.extend((c["rgb"][ctx + t : ctx + t + 1], 0) for t in range(n_lab))
+    t_yaw = np.concatenate([c["target_delta_yaw"].astype(np.float64) for c in chunks])
+    t_fire = np.concatenate([c["target_buttons"][:, FIRE_IDX] for c in chunks]) >= 0.5
+    t_los = np.concatenate([c["aux_enemy_los"] for c in chunks])
+    variants = {"raw": items}
     for q in args.jpeg or [50]:
-        variants[f"jpeg_q{q}"] = jpeg_roundtrip(raw, q)
+        variants[f"jpeg_q{q}"] = [(jpeg_roundtrip(c, q), pos) for c, pos in items]
     device = torch.device(args.device)
-    print(f"{len(files)} chunks; teacher fire rate {t_fire.mean():.2f}, |yaw| > 1 deg on {(np.abs(t_yaw) > 1).mean():.2f}")
+    print(
+        f"{len(files)} chunks, {len(t_yaw)} labelled frames; teacher fire {t_fire.mean():.2f}, "
+        f"enemy LOS {t_los.mean():.2f}, |yaw| > 1 deg on {(np.abs(t_yaw) > 1).mean():.2f}"
+    )
 
-    report: dict = {"chunks": args.chunks, "n_chunks": len(files), "results": {}}
+    report: dict = {
+        "chunks": args.chunks,
+        "n_chunks": len(files),
+        "n_labelled_frames": int(len(t_yaw)),
+        "teacher": {"fire_rate": float(t_fire.mean()), "enemy_los_rate": float(t_los.mean())},
+        "context": args.context,
+        "results": {},
+    }
     for spec in args.checkpoint:
         name, rest = spec.split("=", 1)
         path, thr = rest.rsplit(":", 1)
