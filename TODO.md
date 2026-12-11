@@ -31,6 +31,11 @@ Why: live training only imitates a scripted teacher and has tied v2; real RL is 
 
 User decisions: map position (and other radar-level self state) may come from the game like a radar, so the bot is not strictly pixel-only for self-localisation; enemies must still be perceived from pixels. HUD-level self state (health, armour, ammo, weapon, round/bomb timers) also comes from the game as a legal HUD vector.
 
+Coordinator decisions on the three open source questions (2026-12-11, from docs/eyes_brain_live_glue.md):
+- Enemies spotted by teammates: allowed, since CS2's radar shows them to a human. Behind a flag; train the brain with it randomly dropped out so it works either way; evaluate live both ways.
+- Bomb: the existing legality rule holds. Planted site from the game for both teams (it is on the HUD); exact bomb position for T always, for CT only once a CT has seen it (from memory); dropped bomb: T from the radar, CT only by sight.
+- Sound: dropped for now (clients run without audio). The Sim thread measures in stage 3 how much the brain loses without sound features; revisit (audio capture, or server-event-derived cues limited to what a player could hear) only if the loss is large.
+
 Ownership: Sim thread leads the interface and the brain; Data thread builds the eyes; main thread builds the live glue and runs live sessions. Changes across lines go through Handoffs.
 
 Stages (in order; a stage starts when the one it depends on has a usable result):
