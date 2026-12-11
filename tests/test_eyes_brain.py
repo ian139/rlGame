@@ -1,0 +1,133 @@
+"""Live glue (eyes + brain, stage 5): a live snapshot plus detections gives the brain the sim's own
+schema-7 observation. Built on the Sim thread's round-trip test (`tests/test_sim_interface.py`)."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("cs2rl_sim_core", reason="build rust/cs2sim_core with `maturin develop --release`")
+
+import cs2rl_sim_core as core  # noqa: E402
+
+from cs2rl.live.protocol import LivePlayerState, LiveServerSnapshot  # noqa: E402
+from cs2rl.sim.assets import resolve_collision_path  # noqa: E402
+from cs2rl.sim.env import PF  # noqa: E402
+
+pytestmark = pytest.mark.skipif(not resolve_collision_path().is_file(), reason="Dust2 collision mesh is not on this machine")
+if not hasattr(core.SimCore, "observe_detections"):
+    pytest.skip("this cs2rl_sim_core build has no observe_detections (schema 7)", allow_module_level=True)
+
+_SPEC = importlib.util.spec_from_file_location("sim_interface", Path(__file__).with_name("test_sim_interface.py"))
+assert _SPEC is not None and _SPEC.loader is not None
+sim_interface = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(sim_interface)
+
+
+def _snapshot_from_sim(env, b: int, spotted: np.ndarray) -> LiveServerSnapshot:
+    """The live snapshot the plugin would send for sim env `b` (live slot = sim slot)."""
+    players = []
+    for i in range(env.max_players):
+        r = env.players[b, i]
+        if r[PF["active"]] <= 0:
+            continue
+        players.append(
+            LivePlayerState(
+                slot=i,
+                team_num=int(r[PF["team"]]),
+                player_alive=bool(r[PF["alive"]] > 0),
+                health=float(r[PF["health"]]),
+                armor_value=float(r[PF["armor"]]),
+                has_helmet=bool(r[PF["helmet"]] > 0),
+                pos_x=float(r[PF["pos"]]),
+                pos_y=float(r[PF["pos"] + 1]),
+                pos_z=float(r[PF["pos"] + 2]),
+                vel_x=float(r[PF["vel"]]),
+                vel_y=float(r[PF["vel"] + 1]),
+                vel_z=float(r[PF["vel"] + 2]),
+                pitch=float(r[PF["pitch"]]),
+                yaw=float(r[PF["yaw"]]),
+                grounded=bool(r[PF["grounded"]] > 0),
+                duck_amount=float(r[PF["duck"]]),
+                active_weapon_id=int(r[PF["weapon"]]),
+                ammo_clip=float(r[PF["clip"]]),
+                ammo_reserve=float(r[PF["reserve"]]),
+                is_reloading=bool(r[PF["reloading"]] > 0),
+                spotted_by_slots=tuple(j for j in range(env.max_players) if (int(spotted[b, i]) >> j) & 1),
+            )
+        )
+    return LiveServerSnapshot(map_name="de_dust2", players=tuple(players))
+
+
+# Own-feature indices of the nav hint (walk point bearing 18, 20; look point bearing 21): the legal
+# goal behind them falls back to the enemy's spawn side, which the bridge's core cannot know from a
+# live snapshot (it runs a placeholder scenario). Sim handoff 2026-12-11.
+NAV_HINT = (18, 20, 21)
+
+
+def _glue_vs_sim() -> tuple[np.ndarray, np.ndarray]:
+    from cs2rl.live.eyes_brain import PerceivedObsBridge
+
+    sim = sim_interface._env(True)
+    sim.core.set_param("sim", "radar_dropout", 0.0)
+    sim.reset(3)
+    _, meta, dets, spotted, _ = sim_interface.live_inputs(sim)
+    snaps = [_snapshot_from_sim(sim, b, spotted) for b in range(sim.num_envs)]
+    # The brain's sim parameters, as `_env` sets them (nav and aim hints matter for the observation).
+    params = {("sim", "obs_nav_hint"): 2.0, ("sim", "obs_aim_hint"): 2.0}
+    bridge = PerceivedObsBridge(sim.num_envs, sim.max_players, params=params)
+    obs = bridge.observe_perceived(
+        snaps,
+        ego_slots=[0] * sim.num_envs,
+        steps=meta[:, 0].astype(int).tolist(),
+        max_steps=meta[:, 1].astype(int).tolist(),
+        new_episode=[True] * sim.num_envs,
+        detections=dets,
+        participants=[[p.slot for p in s.players] for s in snaps],
+    )
+    assert (sim_interface._blocks(sim)[:, :, 3] > 0).any(), "some enemies were in view"
+    return obs, sim.obs_all[:, 0]
+
+
+def test_glue_reproduces_the_sims_observation_apart_from_the_nav_hint() -> None:
+    obs, ref = _glue_vs_sim()
+    assert obs.shape == ref.shape
+    keep = np.ones(obs.shape[1], dtype=bool)
+    keep[list(NAV_HINT)] = False
+    assert np.allclose(obs[:, keep], ref[:, keep], atol=2e-3), np.abs(obs[:, keep] - ref[:, keep]).max()
+
+
+@pytest.mark.xfail(strict=True, reason="the bridge core lacks the scenario's spawns for the nav hint's legal goal (Sim handoff)")
+def test_glue_reproduces_the_nav_hint() -> None:
+    obs, ref = _glue_vs_sim()
+    assert np.allclose(obs[:, list(NAV_HINT)], ref[:, list(NAV_HINT)], atol=2e-3)
+
+
+def test_unspotted_enemies_carry_no_position_and_radar_off_hides_spotted_ones() -> None:
+    from cs2rl.live.eyes_brain import PerceivedObsBridge
+
+    ego = LivePlayerState(slot=0, team_num=3, player_alive=True, pos_x=1420.0, pos_y=1280.0, pos_z=-4.0, yaw=75.0)
+    foe = LivePlayerState(slot=5, team_num=2, player_alive=True, pos_x=1120.0, pos_y=560.0, pos_z=14.0, spotted_by_slots=(0,))
+    snap = LiveServerSnapshot(map_name="de_dust2", players=(ego, foe))
+    nodet = np.full((1, core.MAX_DETS, 5), np.nan, np.float32)
+    outs = {}
+    for radar in (True, False):
+        bridge = PerceivedObsBridge(1, 2, radar=radar)
+        bridge.observe_perceived([snap], [0], [0], [288], [True], nodet, participants=[[0, 5]])
+        outs[radar] = bridge._players[0, 1].copy()
+    assert outs[True][PF["pos"]] == pytest.approx(1120.0)  # the radar shows it
+    assert outs[False][PF["pos"] : PF["pos"] + 3].tolist() == [0.0, 0.0, 0.0]  # hidden: no position
+    assert outs[False][PF["alive"]] == 1.0 and outs[False][PF["team"]] == 2.0
+
+
+def test_bomb_row_codes_state_site_and_carrier() -> None:
+    from cs2rl.live.eyes_brain import PerceivedObsBridge
+
+    snap = LiveServerSnapshot(bomb_state=3, bomb_pos=(10.0, 20.0, 30.0), bomb_site="B", time_since_plant_sec=7.5, bomb_carrier_slot=-1)
+    row = PerceivedObsBridge._bomb_row(snap, {0: 0, 4: 1})
+    assert row.tolist() == [3.0, -1.0, 10.0, 20.0, 30.0, 2.0, 7.5, 0.0]
+    carried = LiveServerSnapshot(bomb_state=1, bomb_carrier_slot=4, bomb_pos=(1.0, 2.0, 3.0))
+    assert PerceivedObsBridge._bomb_row(carried, {0: 0, 4: 1})[:2].tolist() == [1.0, 1.0]

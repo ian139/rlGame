@@ -34,6 +34,10 @@ public sealed class CS2RLBridgePlugin : BasePlugin
     private string _roundPhase = "warmup";
     private float _roundFreezeEndTime;
     private bool _bombPlanted;
+    // 0 while the round's bomb is in play, 4 after a defuse, 5 after the explosion (reset each round).
+    private int _bombEndState;
+    // Plant duration (216 ticks at 64 tick, measured live 2026-12-11), for plant progress.
+    private const float C4PlantSeconds = 216f / 64f;
     private float _bombPlantTime;
     private float[] _bombPos = new float[3];
     private string _bombSite = "";
@@ -120,6 +124,7 @@ public sealed class CS2RLBridgePlugin : BasePlugin
             _roundIdx = 0;
             _roundPhase = "warmup";
             _bombPlanted = false;
+            _bombEndState = 0;
             _bombSite = "";
             _bombPos = new float[3];
             _roundWinner = "";
@@ -141,6 +146,7 @@ public sealed class CS2RLBridgePlugin : BasePlugin
             _roundPhase = "freezetime";
             _roundFreezeEndTime = Server.CurrentTime;
             _bombPlanted = false;
+            _bombEndState = 0;
             _bombPlantTime = 0f;
             _bombPos = new float[3];
             _bombSite = "";
@@ -358,6 +364,7 @@ public sealed class CS2RLBridgePlugin : BasePlugin
         {
             string siteName = _bombSite;
             _bombPlanted = false;
+            _bombEndState = 4;
             _bombPlantTime = 0f;
             _bombSite = "";
             _bombPos = new float[3];
@@ -379,6 +386,7 @@ public sealed class CS2RLBridgePlugin : BasePlugin
         {
             string siteName = _bombSite;
             _bombPlanted = false;
+            _bombEndState = 5;
             _bombPlantTime = 0f;
             _bombSite = "";
             _bombPos = new float[3];
@@ -455,6 +463,10 @@ public sealed class CS2RLBridgePlugin : BasePlugin
         }
 
         float[] liveBombPos = _bombPos;
+        // Bomb state as the sim's bomb block codes it: 0 absent, 1 carried, 2 dropped, 3 planted,
+        // 4 defused, 5 exploded. A carried bomb's position is filled from the carrier below.
+        int bombState = _bombPlanted ? 3 : _bombEndState;
+        float defuseProgress = 0f;
         if (_bombPlanted)
         {
             try
@@ -464,10 +476,41 @@ public sealed class CS2RLBridgePlugin : BasePlugin
                 {
                     liveBombPos = new[] { c4Pos.X, c4Pos.Y, c4Pos.Z };
                 }
+                if (c4 != null && c4.IsValid && c4.BeingDefused && c4.DefuseLength > 0f)
+                {
+                    defuseProgress = Math.Clamp(1f - (c4.DefuseCountDown - now) / c4.DefuseLength, 0f, 1f);
+                }
             }
             catch
             {
                 // Keep cached plant coordinates.
+            }
+        }
+        else if (bombState == 0)
+        {
+            try
+            {
+                var c4w = Utilities.FindAllEntitiesByDesignerName<CC4>("weapon_c4").FirstOrDefault(e => e != null && e.IsValid);
+                if (c4w != null)
+                {
+                    var owner = c4w.OwnerEntity.Value;
+                    if (owner != null && owner.IsValid)
+                    {
+                        bombState = 1;
+                    }
+                    else
+                    {
+                        bombState = 2;
+                        if (c4w.AbsOrigin is Vector dropPos)
+                        {
+                            liveBombPos = new[] { dropPos.X, dropPos.Y, dropPos.Z };
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Leave the bomb absent on a transient entity read.
             }
         }
 
@@ -532,6 +575,10 @@ public sealed class CS2RLBridgePlugin : BasePlugin
                 snap.Pitch = eye.X;
                 snap.Yaw = eye.Y;
                 snap.Grounded = (pawn.Flags & 1U) != 0;
+                if (pawn.IsDefusing)
+                {
+                    snap.DefuseProgress = defuseProgress;
+                }
                 snap.IsScoped = pawn.IsScoped;
                 snap.FlashDuration = pawn.FlashDuration;
 
@@ -612,6 +659,10 @@ public sealed class CS2RLBridgePlugin : BasePlugin
                         {
                             snap.IsReloading = csWpn.InReload;
                         }
+                        if (defIdx == 49 && activeWpn.As<CC4>() is CC4 heldC4 && heldC4.StartedArming)
+                        {
+                            snap.PlantProgress = Math.Clamp(1f - (heldC4.ArmedTime - now) / C4PlantSeconds, 0f, 1f);
+                        }
                         if (activeWpn.As<CCSWeaponBaseGun>() is CCSWeaponBaseGun csGun)
                         {
                             snap.ZoomLevel = csGun.ZoomLevel;
@@ -638,6 +689,16 @@ public sealed class CS2RLBridgePlugin : BasePlugin
         }
 
         players.Sort((a, b) => a.Slot.CompareTo(b.Slot));
+        int carrierSlot = -1;
+        if (bombState == 1)
+        {
+            var carrier = players.FirstOrDefault(p => p.HasBomb && p.PlayerAlive);
+            if (carrier != null)
+            {
+                carrierSlot = carrier.Slot;
+                liveBombPos = new[] { carrier.PosX, carrier.PosY, carrier.PosZ };
+            }
+        }
 
         lock (_lock)
         {
@@ -670,6 +731,8 @@ public sealed class CS2RLBridgePlugin : BasePlugin
                 TimeSincePlantSec = sincePlant,
                 BombPos = liveBombPos,
                 BombSite = _bombSite,
+                BombState = bombState,
+                BombCarrierSlot = carrierSlot,
                 RoundWinner = _roundWinner,
                 RoundEndReason = _roundEndReason,
                 ScenarioApplied = _scenarioApplied,
@@ -1017,6 +1080,8 @@ public sealed class CS2RLBridgePlugin : BasePlugin
         public bool BombPlanted { get; set; }
         public float TimeSincePlantSec { get; set; }
         public float[] BombPos { get; set; } = new float[3];
+        public int BombState { get; set; }
+        public int BombCarrierSlot { get; set; } = -1;
         public string BombSite { get; set; } = "";
         public string RoundWinner { get; set; } = "";
         public string RoundEndReason { get; set; } = "";
@@ -1060,6 +1125,9 @@ public sealed class CS2RLBridgePlugin : BasePlugin
         public float FlashDuration { get; set; }
         public bool TookFireDamage { get; set; }
         public int ActiveWeaponId { get; set; }
+        // 0-1 while this player plants (C4 in hand, arming) or defuses; 0 otherwise.
+        public float PlantProgress { get; set; }
+        public float DefuseProgress { get; set; }
         public List<int> InventoryIds { get; set; } = new();
         public bool Spotted { get; set; }
         public List<int> SpottedBySlots { get; set; } = new();
