@@ -336,7 +336,7 @@ Why: the policy pretraining used very little data. Observed on Unity 2026-12-08:
      - Scripts: T goal = a site (then plant), CT goal before plant = hold/rotate, after plant = the bomb (then defuse); the scripted executor and `legal_goal` both need it; the holder script becomes the CT default and loses its special status.
      - Scenarios: the two retakes become real retakes (today elimination via `retakes_as_elimination`); full rounds get the bomb carrier; the movement check and the search sets get rewritten around plant/defuse.
      - Live check before training on it: plant/defuse timings and interruption against live recordings, as for the braking.
-   - [ ] Unity fix verification (job 3014309) at 20M steps: KL 0.004, win 35%, timeouts 21% (Mac o2 at the same update: 0.003, 33-34%, 25-32%); entropy 2.53 vs Mac 2.20. Pending the rest of the run.
+   - [x] Unity fix verified (job 3014309, o2 recipe seed 1, Xeon 8352Y, 2 h, 49.5M steps): KL 0.003-0.009 and entropy 2.1-2.5 throughout (broken runs: KL 0.03-0.2, entropy 0.6-1.4), win rate and timeouts in the Mac o2 seeds' range at updates 50-185. Unity CPU nodes are usable for sim training again, at about 7k steps/s per job (300M in about 12 h), so only for overnight seeds.
 
 
 ## Sim thread: open fidelity issues
