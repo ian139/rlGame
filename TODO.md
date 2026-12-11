@@ -57,7 +57,7 @@ Stages (each starts when the one before passes):
 1. [ ] **Game files** (user): DepotDownloader on the Mac with the user's own login, `-os linux`, file list `~/cs2_files/files.txt` (pak01_*.vpk + maps/de_dust2.vpk) into `~/cs2_files/cs2`; Data copies to Unity. No credentials on Unity.
 2. [ ] **Build and fidelity check** (Data): build, compile de_dust2, compare movement and recoil with saved live logs (recoil tables already identical; bullet scale 2.0 vs live 1.75).
 3. [ ] **Transfer gate** (Data): perception trained on cs2.c + real frames vs real only, scored on held-out real frames. This gate decides both synthetic perception data and pixel RL.
-4. [ ] **Pixel RL harness** (Main; plumbing may start now on the zero-VPK synthetic arena, no long training before stage 3 passes): wrap cs2.c for VisualActionPolicy (our action space, 16 Hz, capture-matched render, JPEG q50 round trip, visual randomisation), PPO starting from the best weights, on Unity.
+4. [~] **Pixel RL harness** (Main; plumbing written 2026-12-11, `docs/cs2c_pixel_rl.md`: env wrapper, action mapping, JPEG + visual randomisation, PPO from v2, synthetic-arena exporter; GPU smoke `3069084` and PPO plumbing `3069093` queued on Unity after the Data thread's build `3068944`; API mismatches listed in the doc; plumbing may start now on the zero-VPK synthetic arena, no long training before stage 3 passes): wrap cs2.c for VisualActionPolicy (our action space, 16 Hz, capture-matched render, JPEG q50 round trip, visual randomisation), PPO starting from the best weights, on Unity.
 5. [ ] **Live check** (Main; needs the user's budget): eval_ab of the cs2.c-RL policy vs v2.
 6. [ ] **Brain in cs2.c** (Sim, later): only after its game logic is audited against our sim (about 4k lines, thin bots).
 

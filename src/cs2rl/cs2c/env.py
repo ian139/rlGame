@@ -1,0 +1,151 @@
+"""Batched cs2.c environment for VisualActionPolicy (cs2.c pixel-RL track, stage 4).
+
+Thin ctypes wrapper over cs2.c's zero-copy C API (`out/bin/libcs2.so`, `src/engine/cs2.h`). Buffers
+are torch CUDA tensors handed to the library as device pointers on torch's current stream, so frames
+never leave the GPU.
+
+Each `step` applies one policy decision for `ticks_per_step` 64 Hz ticks (4 -> our 16 Hz), then
+renders RGB `[N, H, W, 3]` uint8 and returns the legal/privileged observation vectors, the built-in
+reward and done flags (envs auto-reset). Render settings follow our live capture: 448 x 252,
+horizontal FOV 106.26 deg at 16:9 (CS2's 90 deg 4:3 Hor+), no HUD (cs2.c draws none).
+
+Note: `cs2_wm_load_config_yaml` replaces the whole render config, width and height included, so the
+yaml this class writes always carries the same size it passed to `cs2_wm_create`.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+
+LEGAL_OBS_DIM = 16
+PRIV_OBS_DIM = 32
+FOV_16_9 = 106.260205  # CS2_DEFAULT_FOV_16_9: 90 deg at 4:3, Hor+ to 16:9
+
+
+@dataclass(frozen=True)
+class CS2CEnvConfig:
+    lib_path: str
+    map_path: str
+    num_envs: int = 64
+    width: int = 448
+    height: int = 252
+    mode: int = 0  # cs2.c match mode (types.h: 0 duel 1v1, 1 skirmish 2v2, 2 comp 5v5, 3 free roam, 4 full-map 1v1)
+    ticks_per_step: int = 4
+    seed: int = 0
+    backend: str = "native"  # native | cuda_fast | optix
+    fov_deg: float = FOV_16_9
+    draw_players: bool = True
+    draw_viewmodel: bool = True
+    shadows: bool = False
+
+
+def _bind(lib: ctypes.CDLL) -> None:
+    vp, ci, cu32, cu64, cs = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_char_p
+    lib.cs2_wm_create.restype = vp
+    lib.cs2_wm_create.argtypes = [cs, ci, ci, ci, ci, ci, cu32]
+    lib.cs2_wm_destroy.argtypes = [vp]
+    lib.cs2_wm_reset.argtypes = [vp, cu32, cu64]
+    lib.cs2_wm_load_config_yaml.argtypes = [vp, cs]
+    lib.cs2_wm_set_render_flags.argtypes = [vp, ci, ci, ci]
+    lib.cs2_wm_get_obs_into.argtypes = [vp, vp, vp, cu64]
+    lib.cs2_wm_render_into.argtypes = [vp, vp, vp, cu64]
+    lib.cs2_wm_step_continuous_into.argtypes = [vp, vp, ci, ci, vp, vp, vp, vp, vp, vp, cu64]
+    lib.cs2_wm_last_error.restype = cs
+    lib.cs2_wm_legal_obs_dim.restype = ci
+    lib.cs2_wm_priv_obs_dim.restype = ci
+    lib.cs2_wm_api_version.restype = ci
+
+
+def render_yaml(cfg: CS2CEnvConfig) -> str:
+    """The config yaml applied after create (render section; same size as the create call)."""
+    b = lambda v: "true" if v else "false"  # noqa: E731
+    return (
+        "render:\n"
+        f"  backend: {cfg.backend}\n"
+        f"  width: {cfg.width}\n"
+        f"  height: {cfg.height}\n"
+        f"  fov_deg: {cfg.fov_deg}\n"
+        "  output_depth: false\n"
+        f"  draw_viewmodel: {b(cfg.draw_viewmodel)}\n"
+        f"  draw_players: {b(cfg.draw_players)}\n"
+        f"  shadows: {b(cfg.shadows)}\n"
+        "  aa_samples: 1\n"
+    )
+
+
+class CS2CVecEnv:
+    def __init__(self, cfg: CS2CEnvConfig, device: torch.device | str = "cuda") -> None:
+        self.cfg = cfg
+        self.device = torch.device(device)
+        self.n = int(cfg.num_envs)
+        self.lib = ctypes.CDLL(cfg.lib_path)
+        _bind(self.lib)
+        if self.lib.cs2_wm_legal_obs_dim() != LEGAL_OBS_DIM or self.lib.cs2_wm_priv_obs_dim() != PRIV_OBS_DIM:
+            raise RuntimeError("cs2.c observation sizes changed; update LEGAL_OBS_DIM / PRIV_OBS_DIM")
+        self.handle = self.lib.cs2_wm_create(
+            cfg.map_path.encode(), self.n, cfg.width, cfg.height, int(cfg.shadows), int(cfg.mode), int(cfg.seed)
+        )
+        if not self.handle:
+            raise RuntimeError(f"cs2_wm_create failed: {self._err()}")
+        fd, ypath = tempfile.mkstemp(suffix=".yaml", prefix="cs2c_render_")
+        with os.fdopen(fd, "w") as f:
+            f.write(render_yaml(cfg))
+        try:
+            self._check(self.lib.cs2_wm_load_config_yaml(self.handle, ypath.encode()), "load_config_yaml")
+        finally:
+            Path(ypath).unlink(missing_ok=True)
+        self.lib.cs2_wm_set_render_flags(self.handle, int(cfg.draw_viewmodel), int(cfg.draw_players), int(cfg.shadows))
+        dev = self.device
+        self.rgb = torch.zeros((self.n, cfg.height, cfg.width, 3), dtype=torch.uint8, device=dev)
+        self.legal = torch.zeros((self.n, LEGAL_OBS_DIM), dtype=torch.float32, device=dev)
+        self.priv = torch.zeros((self.n, PRIV_OBS_DIM), dtype=torch.float32, device=dev)
+        self.reward = torch.zeros(self.n, dtype=torch.float32, device=dev)
+        self.done = torch.zeros(self.n, dtype=torch.uint8, device=dev)
+
+    def _err(self) -> str:
+        e = self.lib.cs2_wm_last_error()
+        return e.decode(errors="replace") if e else "unknown error"
+
+    def _check(self, rc: int, what: str) -> None:
+        if rc != 0:
+            raise RuntimeError(f"cs2_wm_{what} returned {rc}: {self._err()}")
+
+    def _stream(self) -> int:
+        return int(torch.cuda.current_stream(self.device).cuda_stream)
+
+    def reset(self, seed: int | None = None) -> dict[str, torch.Tensor]:
+        s = self._stream()
+        self._check(self.lib.cs2_wm_reset(self.handle, int(self.cfg.seed if seed is None else seed), s), "reset")
+        self._check(self.lib.cs2_wm_get_obs_into(self.handle, self.legal.data_ptr(), self.priv.data_ptr(), s), "get_obs_into")
+        self._check(self.lib.cs2_wm_render_into(self.handle, self.rgb.data_ptr(), None, s), "render_into")
+        return {"rgb": self.rgb, "legal": self.legal, "priv": self.priv}
+
+    def step(self, actions: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Apply float32 `[N, 6]` actions on the device; the returned tensors are reused each step."""
+        a = actions.to(self.device, torch.float32).contiguous()
+        if a.shape != (self.n, 6):
+            raise ValueError(f"actions must be [{self.n}, 6], got {tuple(a.shape)}")
+        rc = self.lib.cs2_wm_step_continuous_into(
+            self.handle, a.data_ptr(), int(self.cfg.ticks_per_step), 1,
+            self.rgb.data_ptr(), None, self.legal.data_ptr(), self.priv.data_ptr(),
+            self.reward.data_ptr(), self.done.data_ptr(), self._stream(),
+        )  # fmt: skip
+        self._check(rc, "step_continuous_into")
+        return {"rgb": self.rgb, "legal": self.legal, "priv": self.priv, "reward": self.reward, "done": self.done}
+
+    def close(self) -> None:
+        if self.handle:
+            self.lib.cs2_wm_destroy(self.handle)
+            self.handle = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
