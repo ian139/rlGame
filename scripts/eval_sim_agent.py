@@ -47,6 +47,7 @@ SCRIPTED = {
 OPTION_GREEDY = True  # option policies: greedy choices (set False by --option-sampled)
 ROUTE_CACHE = False  # set by --route-cache
 BOMB = False  # set by --bomb
+PERCEIVE: dict = {}  # set by --perceive / --perc
 
 
 def ego_actor(spec: str, env, device: torch.device):
@@ -55,10 +56,19 @@ def ego_actor(spec: str, env, device: torch.device):
     from cs2rl.sim.options import EgoOptionDriver, is_option_checkpoint, load_option_policy
 
     space = ActionSpace()
+    rust = bool(PERCEIVE)  # schema 7: everyone acts on what they perceive, which only the Rust executor does
     if spec == "scripted_v4_hold":
-        return EgoOptionDriver(env, None, device, hold_after_max=HOLD_AFTER_MAX)
+        return EgoOptionDriver(env, None, device, hold_after_max=HOLD_AFTER_MAX, rust_executor=rust)
     if spec not in SCRIPTED and is_option_checkpoint(spec):
-        return EgoOptionDriver(env, load_option_policy(spec, device), device, greedy=OPTION_GREEDY)
+        return EgoOptionDriver(env, load_option_policy(spec, device), device, greedy=OPTION_GREEDY, rust_executor=rust)
+    if spec in SCRIPTED and rust:
+        from cs2rl.sim.scripted_teacher import scripted_action_rust
+
+        def scripted(obs: np.ndarray, cfg=SCRIPTED[spec]):
+            a = scripted_action_rust(env, cfg)
+            return {"pitch_bin": space.quantize_pitch(a["delta_pitch"]), "yaw_bin": space.quantize_yaw(a["delta_yaw"]), "buttons": a["buttons"]}
+
+        return scripted
     if spec in SCRIPTED:
         return lambda obs: {k: v for k, v in scripted_labels(env, space, SCRIPTED[spec]).items() if k in ("pitch_bin", "yaw_bin", "buttons")}
     policy = _trainer.load_teacher(spec, device)
@@ -79,13 +89,14 @@ def run(ego: str, opponent: str, scenarios, n: int, steps: int, seed: int, devic
         params[("sim", "route_cache")] = 1.0
     if BOMB:
         params.update({("sim", "bomb"): 1.0, ("sim", "obs_bomb"): 1.0})
+    params.update(PERCEIVE)
     cfg = FastSimConfig(num_envs=n, scenarios=scenarios, obs_mode="legal", seed=seed, retakes_as_elimination=True, params=params)
     if opponent in (*SCRIPTED, "fitted", "scripted_v4_hold"):
-        env = OpponentPoolEnv(cfg, {opponent: 1.0}, seed=seed, teammates=teammates)
+        env = OpponentPoolEnv(cfg, {opponent: 1.0}, seed=seed, teammates=teammates, rust_executor=bool(PERCEIVE))
     else:
         from cs2rl.sim.options import OptionMember, is_option_checkpoint, load_option_policy
 
-        env = OpponentPoolEnv(cfg, {"league": 1.0}, seed=seed, teammates=teammates)
+        env = OpponentPoolEnv(cfg, {"league": 1.0}, seed=seed, teammates=teammates, rust_executor=bool(PERCEIVE))
         if is_option_checkpoint(opponent):
             env.set_league([OptionMember(load_option_policy(opponent, device), device, greedy=OPTION_GREEDY)])
         else:
@@ -160,6 +171,9 @@ def main() -> None:
     ap.add_argument("--jitter-yaw", type=float, default=20.0, help="random spawn yaw offset, degrees (+-)")
     ap.add_argument("--teammates", default="scripted_v2")
     ap.add_argument("--route-cache", action="store_true", help="exact A* path cache (faster; needs a crate built with it)")
+    ap.add_argument("--perceive", action="store_true", help="observation schema 7 (eyes + brain); every player perceives with the --perc errors; scripted players need the Rust executor")
+    ap.add_argument("--radar-dropout", type=float, default=0.0, help="share of episodes with the radar off (--perceive)")
+    ap.add_argument("--perc", default="", help="perception errors as name=value,... (see train_sim_options.py)")
     ap.add_argument("--bomb", action="store_true", help="bomb rules and observation schema 6 (for agents trained with --bomb)")
     ap.add_argument("--option-sampled", action="store_true", help="option policies sample their choices instead of taking the most likely one")
     ap.add_argument("--envs", type=int, default=1024)
@@ -172,6 +186,11 @@ def main() -> None:
     OPTION_GREEDY = not args.option_sampled
     ROUTE_CACHE = args.route_cache
     BOMB = args.bomb
+    if args.perceive:
+        PERCEIVE.update({("sim", "perceive"): 1.0, ("sim", "radar_dropout"): args.radar_dropout})
+        for item in filter(None, args.perc.split(",")):
+            name, value = item.split("=")
+            PERCEIVE[("sim", f"perc_{name}")] = float(value)
     scenarios = (*EVAL_V2_SCENARIOS, *FULL_ROUND_SCENARIOS)
     device = torch.device(args.device)
     rows = []

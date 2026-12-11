@@ -349,6 +349,11 @@ impl SimCore {
         let (pl, o) = (players.as_slice()?, out.as_slice_mut()?);
         want("players", pl.len(), b * p * env::PLAYER_FEATS)?;
         want("out", o.len(), b * p)?;
+        if self.env.sp.perceive {
+            // Schema 7: what each player perceives, not the true line of sight.
+            self.env.perceived_in_view_counts(o);
+            return Ok(());
+        }
         py.detach(|| {
             pl.par_chunks(p * env::PLAYER_FEATS).zip(o.par_chunks_mut(p)).for_each(|(rows, out)| {
                 for (s, c) in out.iter_mut().enumerate() {

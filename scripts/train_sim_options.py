@@ -78,6 +78,11 @@ def main() -> None:
     ap.add_argument("--timeout-reward", type=float, default=-1.5)
     ap.add_argument("--bomb", action="store_true",
                     help="bomb rules (plant, defuse, CT wins on time with no plant) in retakes and rounds of 40 s or more, and observation schema 6; the league holds schema-6 policies only")
+    ap.add_argument("--perceive", action="store_true",
+                    help="observation schema 7 (eyes + brain): enemies only through perceived detections with the --perc-* errors and the radar (dropped out per episode); needs --rust-executor")
+    ap.add_argument("--radar-dropout", type=float, default=0.5, help="share of episodes with the radar's team spotting off (--perceive)")
+    ap.add_argument("--perc-sound", action="store_true", help="keep sound in schema 7 (the sound ablation only; live has none)")
+    ap.add_argument("--perc", default="", help="perception errors as name=value,... over miss, miss_per_km, yaw_sd, pitch_sd, dist_sd, fp_rate, delay (--perceive)")
     ap.add_argument("--time-charge", type=float, default=0.0, help="total charged per full round, spread evenly over its steps (0 = off)")
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--gamma", type=float, default=0.995)
@@ -110,6 +115,17 @@ def main() -> None:
     if args.bomb:
         params[("sim", "bomb")] = 1.0
         params[("sim", "obs_bomb")] = 1.0
+    if args.perceive:
+        if not args.rust_executor:
+            raise SystemExit("--perceive needs --rust-executor (the Python executor reads true positions)")
+        params[("sim", "perceive")] = 1.0
+        params[("sim", "radar_dropout")] = args.radar_dropout
+        params[("sim", "perc_sound")] = float(args.perc_sound)
+        if args.fixed_league:
+            raise SystemExit("--perceive: fixed league checkpoints read another observation schema; train against the run's own snapshots")
+        for item in filter(None, args.perc.split(",")):
+            name, value = item.split("=")
+            params[("sim", f"perc_{name}")] = float(value)
     base = (*FULL_ROUND_SCENARIOS, *EVAL_V2_SCENARIOS)
     search = SEARCH_TRAIN_SCENARIOS if args.search_weight else ()
     scenarios = (*base, *search)
@@ -122,7 +138,7 @@ def main() -> None:
     if search:
         # Scenario weights by repetition: the base set `search_weight` times, each search scenario once.
         env.core.set_allowed_scenarios(list(range(len(base))) * args.search_weight + list(range(len(base), len(scenarios))))
-    fingerprint = compute_fingerprint(env.max_players, "legal", True, nav_hint=2, aim_hint=2, bomb_obs=args.bomb)
+    fingerprint = compute_fingerprint(env.max_players, "legal", True, nav_hint=2, aim_hint=2, bomb_obs=args.bomb, perceive=args.perceive)
     executor = ScriptedTeacherConfig(aim_height=61.0, version=args.executor_version)
     step_charge = np.array([args.time_charge / max(s.max_steps, 1) for s in scenarios], dtype=np.float32)
 

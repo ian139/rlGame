@@ -183,10 +183,13 @@ class EgoOptionDriver:
     stands still from a random step (0 to `hold_after_max`, drawn per episode) on.
     """
 
-    def __init__(self, env, policy: OptionPolicy | None, device: torch.device, *, greedy: bool = True, hold_after_max: int | None = None) -> None:
+    def __init__(self, env, policy: OptionPolicy | None, device: torch.device, *, greedy: bool = True, hold_after_max: int | None = None,
+                 rust_executor: bool = False) -> None:  # fmt: skip
         from cs2rl.sim.scripted_teacher import ScriptedTeacherConfig
 
         self.env, self.policy, self.device, self.greedy = env, policy, device, greedy
+        # The Rust executor (needed for schema 7, where players act on what they perceive).
+        self.rust_executor = bool(rust_executor)
         self.cfg = ScriptedTeacherConfig(aim_height=61.0, version=getattr(policy, "executor_version", 4) if policy is not None else 4)
         min_steps = env.ctrl.min_steps if hasattr(env, "ctrl") else 6
         self.ctrl = OptionController(env.num_envs, env.max_players, min_steps=min_steps)
@@ -203,7 +206,8 @@ class EgoOptionDriver:
         env = self.env
         step = env.globals[:, GF["step"]]
         if self.policy is not None:
-            due = self.ctrl.decision_points(env, 0, in_view_count(env, 0, self.cfg)) & (env.players[:, 0, PF["alive"]] > 0)
+            view = in_view_counts(env)[:, 0] if self.rust_executor else in_view_count(env, 0, self.cfg)
+            due = self.ctrl.decision_points(env, 0, view) & (env.players[:, 0, PF["alive"]] > 0)
             idx = np.flatnonzero(due)
             if len(idx):
                 m, e, t, _, _ = self.policy.act(
@@ -218,7 +222,12 @@ class EgoOptionDriver:
             self.hold_after[new] = self._rng.integers(0, self.hold_after_max + 1, size=int(new.sum()))
             options["move"][step >= self.hold_after] = MOVE_STOP
         self.ctrl.advance(0)
-        act = scripted_action(env, self.cfg, options)
+        if self.rust_executor:
+            from cs2rl.sim.scripted_teacher import scripted_action_rust
+
+            act = scripted_action_rust(env, self.cfg, options)
+        else:
+            act = scripted_action(env, self.cfg, options)
         space = ActionSpace()
         return {"pitch_bin": space.quantize_pitch(act["delta_pitch"]), "yaw_bin": space.quantize_yaw(act["delta_yaw"]), "buttons": act["buttons"]}
 

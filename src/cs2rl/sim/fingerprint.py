@@ -43,6 +43,10 @@ OBS_SCHEMA_AIM_HINT = 5
 # Schema 6 (`bomb_obs` on, needs the aim hint): schema 5 plus the objective block after the
 # sound block (`OBS_BOMB` features, see rust/cs2sim_core/src/env.rs).
 OBS_SCHEMA_BOMB = 6
+# Schema 7 (`perceive` on, needs the aim hint; eyes + brain, docs/sim_live_interface.md):
+# enemies known only through perceived detections and (flagged) radar spotting, no sound, no
+# enemy facing, no CT bomb position, the round timer in whole seconds.
+OBS_SCHEMA_PERCEIVE = 7
 TOLERANCE = 2e-3
 PROBE_STEPS = 10
 
@@ -79,6 +83,7 @@ def _probe_players(max_players: int, step: int) -> np.ndarray:
 def compute_fingerprint(
     max_players: int, obs_mode: str = "legal", live_compat: bool = True, *, mesh: CollisionMesh | None = None, nav_hint: int = 0, aim_hint: int = 0,
     bomb_obs: bool = False,
+    perceive: bool = False,
 ) -> dict[str, Any]:
     """The current install's fingerprint for this observation configuration."""
     if obs_mode not in OBS_MODES:
@@ -102,6 +107,10 @@ def compute_fingerprint(
     if bomb_obs and not aim_hint:
         raise ValueError("schema 6 builds on schema 5: the bomb block needs the aim hint")
     core.set_param("sim", "obs_bomb", float(bomb_obs))
+    if perceive and not aim_hint:
+        raise ValueError("schema 7 builds on schema 5: perception needs the aim hint")
+    core.set_param("sim", "perceive", float(perceive))
+    core.set_param("sim", "radar_dropout", 0.0)
     obs = np.zeros((1, max_players, int(core.obs_dim)), dtype=np.float32)
     probe = []
     for step in range(PROBE_STEPS):
@@ -112,13 +121,14 @@ def compute_fingerprint(
     if not np.isfinite(probe_arr).all() or float(np.abs(probe_arr).sum()) == 0.0:
         raise RuntimeError("observation probe is empty or not finite")
     return {
-        "schema": OBS_SCHEMA_BOMB if bomb_obs else OBS_SCHEMA_AIM_HINT if aim_hint else OBS_SCHEMA_NAV_HINT if nav_hint else OBS_SCHEMA,
+        "schema": OBS_SCHEMA_PERCEIVE if perceive else OBS_SCHEMA_BOMB if bomb_obs else OBS_SCHEMA_AIM_HINT if aim_hint else OBS_SCHEMA_NAV_HINT if nav_hint else OBS_SCHEMA,
         "nav_hint": int(nav_hint),
         "aim_hint": int(aim_hint),
         "layout": {
             "obs_self": int(_core.OBS_SELF), "obs_other": int(_core.OBS_OTHER), "obs_sound": int(_core.OBS_SOUND),
             "player_feats": int(_core.PLAYER_FEATS), "obs_dim": int(core.obs_dim),
             **({"obs_bomb": int(_core.OBS_BOMB)} if bomb_obs else {}),
+            **({"perceive": 1, "bomb_block": int(bomb_obs)} if perceive else {}),
         },  # fmt: skip
         "max_players": int(max_players),
         "obs_mode": obs_mode,

@@ -38,3 +38,77 @@ def test_visible_points_batch_matches_the_executors_aim_points() -> None:
         assert np.allclose(out[both], ref[both], atol=1e-3)
         checked += int(both.sum())
     assert checked > 20
+
+
+# ----------------------------------------------------------------------------- schema 7
+
+def _env(perceive: bool, seed: int = 3, **perc) -> FastSimVecEnv:
+    from cs2rl.sim.scenarios import EVAL_V2_SCENARIOS
+
+    duels = tuple(s for s in EVAL_V2_SCENARIOS if s.kind == "duel")
+    params = {("sim", "obs_live_compat"): 1.0, ("sim", "obs_nav_hint"): 2.0, ("sim", "obs_aim_hint"): 2.0, ("sim", "spawn_jitter_pos"): 150.0,
+              ("sim", "spawn_jitter_yaw"): 60.0, ("sim", "perceive"): float(perceive), ("sim", "radar_dropout"): 1.0}  # fmt: skip
+    params.update({("sim", f"perc_{k}"): float(v) for k, v in perc.items()})
+    env = FastSimVecEnv(FastSimConfig(num_envs=512, scenarios=duels, obs_mode="legal", seed=seed, params=params))
+    env.reset(seed)
+    return env
+
+
+def _blocks(env: FastSimVecEnv) -> np.ndarray:
+    import cs2rl_sim_core as core
+
+    n = env.max_players - 1
+    return env.obs_all[:, 0, core.OBS_SELF : core.OBS_SELF + n * core.OBS_OTHER].reshape(env.num_envs, n, core.OBS_OTHER)
+
+
+def test_perfect_eyes_see_what_the_aim_hint_sees_and_drop_what_live_cannot_supply() -> None:
+    import cs2rl_sim_core as core
+
+    ref, per = _env(False), _env(True)
+    assert np.array_equal(ref.players, per.players), "same seed, same world"
+    rb, pb = _blocks(ref), _blocks(per)
+    seen = rb[:, :, 3] > 0  # in own view (aim hint)
+    assert seen.any() and (~seen).any()
+    assert np.array_equal(pb[:, :, 3] > 0, seen), "perfect eyes perceive exactly the enemies in own view"
+    assert np.allclose(pb[seen][:, 13], rb[seen][:, 13], atol=1e-4), "same aim-point yaw hint"
+    # Position: the feet estimate is the aim point minus chest height (exact for a chest aim point).
+    assert np.median(np.abs(pb[seen][:, 4:7] - rb[seen][:, 4:7]) * np.array([2048, 2048, 512])) < 20.0
+    assert np.all(pb[:, :, 11:13] == 0.0) and np.all(pb[:, :, 16:19] == 0.0), "no enemy facing, no sound memory"
+    n = per.max_players - 1
+    sound = per.obs_all[:, 0, core.OBS_SELF + n * core.OBS_OTHER :][:, : core.OBS_SOUND]
+    assert np.all(sound == 0.0)
+    view = np.zeros((per.num_envs, per.max_players), np.int64)
+    per.core.in_view_counts(per.players, view)
+    assert np.array_equal(view[:, 0], seen.sum(axis=1)), "decision-point input is the perceived count"
+
+
+def test_missed_detections_blind_the_executor_and_delay_shifts_by_one_step() -> None:
+    from cs2rl.sim.scripted_teacher import scripted_actions_rust
+
+    blind = _env(True, miss=1.0)
+    assert np.all(_blocks(blind)[:, :, 3] == 0.0)
+    version = np.zeros((blind.num_envs, blind.max_players), np.uint8)
+    version[:, 0] = 5
+    dp, dy = np.zeros(version.shape, np.float32), np.zeros(version.shape, np.float32)
+    bt = np.zeros((*version.shape, 12), np.uint8)
+    scripted_actions_rust(blind, version, dp, dy, bt)
+    assert bt[:, 0, 7].sum() == 0, "an executor that perceives nobody never fires"
+    late = _env(True, delay=1)
+    assert np.all(_blocks(late)[:, :, 3] == 0.0), "with a one-step delay nothing is perceived at the first step"
+    z = np.zeros(late.num_envs, np.float32)
+    late.step({"delta_pitch": z, "delta_yaw": z, "buttons": np.zeros((late.num_envs, 12), np.float32)})
+    assert (_blocks(late)[:, :, 3] > 0).any(), "the first step's detections arrive one step later"
+
+
+def test_false_positives_are_assigned_to_an_enemy_slot() -> None:
+    env = _env(True, miss=1.0, fp_rate=1.0)
+    b = _blocks(env)
+    assert np.all((b[:, :, 3] > 0).sum(axis=1) == 1), "one phantom detection per env, taken by a free enemy slot"
+
+
+def test_schema_7_fingerprint_refuses_schema_5() -> None:
+    from cs2rl.sim.fingerprint import compute_fingerprint, fingerprint_mismatch
+
+    a = compute_fingerprint(6, nav_hint=2, aim_hint=2)
+    b = compute_fingerprint(6, nav_hint=2, aim_hint=2, perceive=True)
+    assert b["schema"] == 7 and fingerprint_mismatch(a, b) is not None

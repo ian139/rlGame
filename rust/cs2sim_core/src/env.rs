@@ -253,6 +253,27 @@ pub struct SimParams {
     pub pickup_range: f32,
     /// Observation schema 6: append the `OBS_BOMB` objective block.
     pub obs_bomb: bool,
+    /// Observation schema 7 (eyes + brain, `docs/sim_live_interface.md`): enemies are known
+    /// only through perceived detections (generated from the true state with the `perc_*`
+    /// errors and passed through the shared projection and association) and, when the radar
+    /// is on this episode, through team spotting; no sound; no enemy facing; no CT bomb
+    /// position; the round timer in whole seconds. Scripted players act on the same picture.
+    pub perceive: bool,
+    /// Radar red dots (team spotting) in schema 7, and the share of episodes it is off.
+    pub radar_spots: bool,
+    pub radar_dropout: f32,
+    /// Perception errors: miss probability (base, plus per 1,000 u of distance), Gaussian
+    /// yaw / pitch noise on the aim point (degrees), relative distance noise, false positives
+    /// per observer and step, and the delay in steps (0 or 1).
+    pub perc_miss: f32,
+    pub perc_miss_per_km: f32,
+    pub perc_yaw_sd: f32,
+    pub perc_pitch_sd: f32,
+    pub perc_dist_sd: f32,
+    pub perc_fp_rate: f32,
+    pub perc_delay: u32,
+    /// Keep sound in schema 7 (the sound ablation only: live has no sound).
+    pub perc_sound: bool,
 }
 
 impl Default for SimParams {
@@ -294,6 +315,17 @@ impl Default for SimParams {
             defuse_range: 64.0,
             pickup_range: 48.0,
             obs_bomb: false,
+            perceive: false,
+            radar_spots: true,
+            radar_dropout: 0.5,
+            perc_miss: 0.0,
+            perc_miss_per_km: 0.0,
+            perc_yaw_sd: 0.0,
+            perc_pitch_sd: 0.0,
+            perc_dist_sd: 0.0,
+            perc_fp_rate: 0.0,
+            perc_delay: 0,
+            perc_sound: false,
         }
     }
 }
@@ -495,7 +527,29 @@ pub struct Env {
     /// With the bomb: the site each team plays for this round (index `team_idx`): the Ts
     /// attack it, the CTs hold it. Drawn at reset; the Ts take the site the carrier spawns in.
     team_site: [u8; 2],
+    /// Schema 7 perception, per observer k and enemy slot j: the detection assigned to j this
+    /// step, the last perceived feet position and when; detections generated last step (for
+    /// the one-step delay); whether the radar is on this episode.
+    pnow: [[Option<Det>; MAXP]; MAXP],
+    pseen_time: [[f32; MAXP]; MAXP],
+    pseen_pos: [[V3; MAXP]; MAXP],
+    pending: [[Option<Det>; MAX_DETS]; MAXP],
+    radar_on: bool,
 }
+
+/// One perceived enemy detection: where its aim point is (world, projected with the view of
+/// the frame it came from) and the distance the eyes estimated.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Det {
+    pub aim: V3,
+    pub dist: f32,
+}
+
+/// Most detections per observer and step (`docs/sim_live_interface.md`).
+pub const MAX_DETS: usize = 5;
+/// Association gate (u) and the teammate-confusion radius (u).
+const ASSOC_GATE: f32 = 300.0;
+const TEAMMATE_RADIUS: f32 = 40.0;
 
 /// Action inputs for one `step`, flat row-major `[B, P, ..]`.
 pub struct Actions<'a> {
@@ -541,6 +595,7 @@ pub struct BatchEnv {
 const STREAM_RESET: u64 = 1;
 const STREAM_SHOT: u64 = 2;
 const STREAM_BOT: u64 = 3;
+const STREAM_PERC: u64 = 4;
 
 fn blank_player() -> Player {
     Player {
@@ -646,6 +701,11 @@ impl BatchEnv {
                 bomb: Bomb::Absent,
                 bomb_seen_ct: false,
                 team_site: [bomb::SITE_A; 2],
+                pnow: [[None; MAXP]; MAXP],
+                pseen_time: [[-1.0; MAXP]; MAXP],
+                pseen_pos: [[V3::ZERO; MAXP]; MAXP],
+                pending: [[None; MAX_DETS]; MAXP],
+                radar_on: true,
             })
             .collect();
         let allowed = (0..scenarios.len()).collect();
@@ -740,17 +800,26 @@ impl BatchEnv {
     ) {
         let p = self.pmax;
         let rows = players.par_chunks(p * PLAYER_FEATS).zip(d_pitch.par_chunks_mut(p)).zip(d_yaw.par_chunks_mut(p)).zip(buttons.par_chunks_mut(p * NUM_BUTTONS));
-        self.envs.par_iter().zip(rows).enumerate().for_each(|(b, (e, (((pl, dp), dy), bt)))| {
+        self.envs.par_iter().zip(rows).enumerate().for_each(|(b, (e, (((pl_true, dp), dy), bt)))| {
             let mut aim = [f32::NAN; MAXP * 3];
+            let mut seen = [0.0f32; MAXP * PLAYER_FEATS];
             for s in 0..p {
                 let v = version[b * p + s];
                 if v == 0 {
                     continue;
                 }
                 let (walk, look) = self.route_of(e, s, v >= 3, 3, 48);
-                if v >= 2 {
-                    self.aim_points_of(e, s, 0, &mut aim[..p * 3]);
-                }
+                // Schema 7: the executor acts on what this player perceives.
+                let pl: &[f32] = if self.sp.perceive {
+                    seen[..p * PLAYER_FEATS].copy_from_slice(pl_true);
+                    self.perceived_picture(e, s, &mut seen[..p * PLAYER_FEATS], &mut aim[..p * 3]);
+                    &seen[..p * PLAYER_FEATS]
+                } else {
+                    if v >= 2 {
+                        self.aim_points_of(e, s, 0, &mut aim[..p * 3]);
+                    }
+                    pl_true
+                };
                 let opts = script::Opts { mv: moves[b * p + s], hold_fire: hold_fire[b * p + s] != 0, target_rank: target_rank[b * p + s] };
                 let (pitch, yaw, mut keys) = script::act(pl, p, s, v, walk, look, &aim[..p * 3], opts, bins);
                 if self.bomb_can_use(e, s) && opts.mv <= script::MOVE_STOP && script::in_view_count(pl, p, s) == 0 {
@@ -1116,7 +1185,17 @@ impl BatchEnv {
         } else {
             Bomb::Absent
         };
+        e.pnow = [[None; MAXP]; MAXP];
+        e.pseen_time = [[-1.0; MAXP]; MAXP];
+        e.pending = [[None; MAX_DETS]; MAXP];
+        e.radar_on = self.sp.radar_spots;
+        if self.sp.perceive && self.sp.radar_spots && self.sp.radar_dropout > 0.0 {
+            e.radar_on = self.uniform(e, STREAM_PERC) >= self.sp.radar_dropout;
+        }
         self.update_visibility(e);
+        if self.sp.perceive {
+            self.perceive_step(e);
+        }
     }
 
     fn eye(&self, p: &Player) -> V3 {
@@ -1358,6 +1437,9 @@ impl BatchEnv {
             Self::push_event(e, [EV_ROUND_END, tick, -1.0, -1.0, 0.0, 0.0, 0.0, TEAM_CT as f32, -1.0]);
         }
         self.update_visibility(e);
+        if self.sp.perceive {
+            self.perceive_step(e);
+        }
         self.update_heard(e);
         self.update_goals(e);
         if self.sp.bomb && !e.bomb_seen_ct {
@@ -1565,6 +1647,14 @@ impl BatchEnv {
         if slot >= e.n || !e.players[slot].alive {
             return;
         }
+        if self.sp.perceive {
+            for j in 0..e.n {
+                if let Some(d) = e.pnow[slot][j] {
+                    o[j * 3..j * 3 + 3].copy_from_slice(&d.aim.to_array());
+                }
+            }
+            return;
+        }
         let me = &e.players[slot];
         let eye = self.eye(me);
         for j in 0..e.n {
@@ -1692,7 +1782,15 @@ impl BatchEnv {
             if !e.players[j].alive || e.players[j].team == me.team {
                 continue;
             }
-            for (time, pos) in [(e.seen_time[t][j], e.seen_pos[t][j]), (e.heard_time[k][j], e.heard_pos[k][j])] {
+            let sources = if self.sp.perceive {
+                // Schema 7: own perception and the radar; no sound.
+                let (time, pos) = self.known_enemy(e, k, j).unwrap_or((-1.0, V3::ZERO));
+                let heard = if self.sp.perc_sound { (e.heard_time[k][j], e.heard_pos[k][j]) } else { (-1.0, V3::ZERO) };
+                [(time, pos), heard]
+            } else {
+                [(e.seen_time[t][j], e.seen_pos[t][j]), (e.heard_time[k][j], e.heard_pos[k][j])]
+            };
+            for (time, pos) in sources {
                 if time > e.goal_cutoff[k] && time >= 0.0 && best.map_or(true, |(bt, _)| time > bt) {
                     best = Some((time, pos));
                 }
@@ -1766,6 +1864,156 @@ impl BatchEnv {
 
     /// Advance each player's goal state: a goal that has been reached and looked at is
     /// spent (a remembered position is forgotten, a fallback point gives way to the next).
+    /// A standard normal draw from the perception stream.
+    fn normal(&self, e: &mut Env) -> f32 {
+        let u1 = self.uniform(e, STREAM_PERC).max(1e-7);
+        let u2 = self.uniform(e, STREAM_PERC);
+        (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+    }
+
+    /// Schema 7, once per step: every living player's eyes produce this step's detections from
+    /// the true state (with the `perc_*` errors), and the detections (this step's, or last
+    /// step's with `perc_delay` 1) go through the shared projection and association.
+    fn perceive_step(&self, e: &mut Env) {
+        let now = e.tick as f32 * self.sp.tick_dt;
+        for k in 0..MAXP {
+            e.pnow[k] = [None; MAXP];
+        }
+        for k in 0..e.n {
+            if !e.players[k].alive {
+                e.pending[k] = [None; MAX_DETS];
+                continue;
+            }
+            let mut dets = [None; MAX_DETS];
+            let mut nd = 0;
+            let me = e.players[k];
+            let eye = self.eye(&me);
+            for j in 0..e.n {
+                let q = e.players[j];
+                if j == k || !q.alive || q.team == me.team || nd == MAX_DETS {
+                    continue;
+                }
+                let Some((yaw_err, pitch_err, dist)) = self.own_view_aim(&me, &q) else { continue };
+                let miss = (self.sp.perc_miss + self.sp.perc_miss_per_km * dist / 1000.0).clamp(0.0, 1.0);
+                if miss > 0.0 && self.uniform(e, STREAM_PERC) < miss {
+                    continue;
+                }
+                let yaw = yaw_err + self.sp.perc_yaw_sd * self.normal(e);
+                let pitch = pitch_err + self.sp.perc_pitch_sd * self.normal(e);
+                let d = (dist * (1.0 + self.sp.perc_dist_sd * self.normal(e))).max(16.0);
+                let (dir, _, _) = angle_vectors(me.pitch + pitch, me.yaw + yaw);
+                dets[nd] = Some(Det { aim: eye + dir * d, dist: d });
+                nd += 1;
+            }
+            if self.sp.perc_fp_rate > 0.0 && nd < MAX_DETS && self.uniform(e, STREAM_PERC) < self.sp.perc_fp_rate {
+                let yaw = (self.uniform(e, STREAM_PERC) * 2.0 - 1.0) * VIEW_HALF_YAW;
+                let pitch = (self.uniform(e, STREAM_PERC) * 2.0 - 1.0) * 15.0;
+                let d = 200.0 + 2300.0 * self.uniform(e, STREAM_PERC);
+                let (dir, _, _) = angle_vectors(me.pitch + pitch, me.yaw + yaw);
+                dets[nd] = Some(Det { aim: eye + dir * d, dist: d });
+            }
+            let used = if self.sp.perc_delay > 0 { std::mem::replace(&mut e.pending[k], dets) } else { dets };
+            self.ingest(e, k, &used, now);
+        }
+    }
+
+    /// The shared detection pipeline for observer `k` (sim error model and live glue alike):
+    /// drop detections near a teammate, assign each to the enemy slot whose last perceived
+    /// position is nearest within `ASSOC_GATE` (no motion model), give leftovers the slot of
+    /// an enemy never perceived, else the one perceived longest ago, and record them.
+    fn ingest(&self, e: &mut Env, k: usize, dets: &[Option<Det>], now: f32) {
+        let me = e.players[k];
+        let mut taken = [false; MAXP];
+        let enemy = |e: &Env, j: usize| j != k && j < e.n && e.players[j].alive && e.players[j].team != me.team;
+        let mut left: Vec<(Det, V3)> = Vec::with_capacity(MAX_DETS);
+        for d in dets.iter().flatten() {
+            let feet = d.aim - v3(0.0, 0.0, 46.0);
+            let near_mate = (0..e.n).any(|m| {
+                m != k && e.players[m].alive && e.players[m].team == me.team && (e.players[m].mv.pos - feet).len2d() <= TEAMMATE_RADIUS
+            });
+            if !near_mate {
+                left.push((*d, feet));
+            }
+        }
+        let mut rest: Vec<(Det, V3)> = Vec::new();
+        for (d, feet) in left {
+            let best = (0..MAXP)
+                .filter(|&j| enemy(e, j) && !taken[j] && e.pseen_time[k][j] >= 0.0)
+                .map(|j| (j, (e.pseen_pos[k][j] - feet).len2d()))
+                .filter(|&(_, dd)| dd <= ASSOC_GATE)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            match best {
+                Some((j, _)) => {
+                    taken[j] = true;
+                    e.pnow[k][j] = Some(d);
+                    e.pseen_pos[k][j] = feet;
+                    e.pseen_time[k][j] = now;
+                }
+                None => rest.push((d, feet)),
+            }
+        }
+        for (d, feet) in rest {
+            let free = (0..MAXP).filter(|&j| enemy(e, j) && !taken[j]).min_by(|&a, &b| {
+                let (ta, tb) = (e.pseen_time[k][a], e.pseen_time[k][b]);
+                // never perceived (-1) first, then the longest ago; ties by slot
+                ta.total_cmp(&tb).then(a.cmp(&b))
+            });
+            if let Some(j) = free {
+                taken[j] = true;
+                e.pnow[k][j] = Some(d);
+                e.pseen_pos[k][j] = feet;
+                e.pseen_time[k][j] = now;
+            }
+        }
+    }
+
+    /// Schema 7: what player `k` knows of enemy `j` right now and most recently: Some((time,
+    /// position)) from its perception or, with the radar on, from team spotting.
+    fn known_enemy(&self, e: &Env, k: usize, j: usize) -> Option<(f32, V3)> {
+        let t = team_idx(e.players[k].team);
+        let mut best: Option<(f32, V3)> = (e.pseen_time[k][j] >= 0.0).then(|| (e.pseen_time[k][j], e.pseen_pos[k][j]));
+        if e.radar_on && e.seen_time[t][j] >= 0.0 && best.map_or(true, |(bt, _)| e.seen_time[t][j] > bt) {
+            best = Some((e.seen_time[t][j], e.seen_pos[t][j]));
+        }
+        best
+    }
+
+    /// Schema 7: the players rows and aim points as observer `slot` perceives them, for the
+    /// scripted executor: perceived enemies at their estimated position with line of sight,
+    /// every other enemy out of sight. `rows` is this env's `[P, PLAYER_FEATS]` (modified in
+    /// place), `aim` `[P * 3]`.
+    fn perceived_picture(&self, e: &Env, slot: usize, rows: &mut [f32], aim: &mut [f32]) {
+        aim.fill(f32::NAN);
+        if slot >= e.n {
+            return;
+        }
+        let mut los = 0u32;
+        for j in 0..e.n {
+            if let Some(d) = e.pnow[slot][j] {
+                los |= 1 << j;
+                let r = &mut rows[j * PLAYER_FEATS..(j + 1) * PLAYER_FEATS];
+                let feet = d.aim - v3(0.0, 0.0, 46.0);
+                r[PF_POS] = feet.x;
+                r[PF_POS + 1] = feet.y;
+                r[PF_POS + 2] = feet.z;
+                r[PF_DUCK] = 0.0;
+                aim[j * 3..j * 3 + 3].copy_from_slice(&d.aim.to_array());
+            }
+        }
+        rows[slot * PLAYER_FEATS + PF_LOS_MASK] = los as f32;
+    }
+
+    /// Schema 7: perceived enemies in each player's view, `[B, P]` (the decision-point input
+    /// `in_view_counts` gives the trainer).
+    pub fn perceived_in_view_counts(&self, out: &mut [i64]) {
+        let p = self.pmax;
+        for (e, o) in self.envs.iter().zip(out.chunks_mut(p)) {
+            for (s, c) in o.iter_mut().enumerate() {
+                *c = if s < e.n && e.players[s].alive { e.pnow[s].iter().flatten().count() as i64 } else { 0 };
+            }
+        }
+    }
+
     fn update_goals(&self, e: &mut Env) {
         let now = e.tick as f32 * self.sp.tick_dt;
         for k in 0..e.n {
@@ -1783,7 +2031,14 @@ impl BatchEnv {
             }
             let t = team_idx(me.team);
             let remembered = (0..e.n).any(|j| {
-                e.players[j].alive && e.players[j].team != me.team && (e.seen_time[t][j] > e.goal_cutoff[k] || e.heard_time[k][j] > e.goal_cutoff[k])
+                e.players[j].alive
+                    && e.players[j].team != me.team
+                    && if self.sp.perceive {
+                        self.known_enemy(e, k, j).is_some_and(|(time, _)| time > e.goal_cutoff[k])
+                            || (self.sp.perc_sound && e.heard_time[k][j] > e.goal_cutoff[k])
+                    } else {
+                        e.seen_time[t][j] > e.goal_cutoff[k] || e.heard_time[k][j] > e.goal_cutoff[k]
+                    }
             });
             if remembered {
                 e.goal_cutoff[k] = now;
@@ -2148,6 +2403,11 @@ impl BatchEnv {
             }
             let max_steps = if e.ext_max_steps > 0 { e.ext_max_steps } else { sc.max_steps };
             o[22] = e.step as f32 / max_steps.max(1) as f32;
+            if self.sp.perceive {
+                // The HUD clock: whole seconds used of the round.
+                let step_s = self.sp.tick_dt * self.sp.ticks_per_step as f32;
+                o[22] = (e.step as f32 * step_s).floor() / (max_steps.max(1) as f32 * step_s);
+            }
             o[23] = w.max_speed / 250.0;
 
             let eye = self.eye(me);
@@ -2164,7 +2424,18 @@ impl BatchEnv {
                     continue;
                 }
                 let q = &e.players[j];
-                let own_view = if aim_hint && q.alive && q.team != me.team { self.own_view_aim(me, q) } else { None };
+                let own_view = if self.sp.perceive {
+                    // Schema 7: the perceived detection assigned to this slot, seen from the
+                    // current view.
+                    e.pnow[k][j].filter(|_| q.alive && q.team != me.team).map(|d| {
+                        let to = d.aim - eye;
+                        (wrap_deg(to.y.atan2(to.x).to_degrees() - me.yaw), -(to.z.atan2(to.len2d())).to_degrees() - me.pitch, d.dist)
+                    })
+                } else if aim_hint && q.alive && q.team != me.team {
+                    self.own_view_aim(me, q)
+                } else {
+                    None
+                };
                 if let Some((_, pitch_err, dist)) = own_view {
                     if dist < nearest_in_view {
                         nearest_in_view = dist;
@@ -2183,7 +2454,20 @@ impl BatchEnv {
                 let team_spots = enemy && (0..e.n).any(|m| e.players[m].team == me.team && q.spotted_by & (1 << m) != 0);
                 let visible = if enemy { if legal { team_spots } else { me.los & (1 << j) != 0 } } else { true };
                 let known = !legal || !enemy || visible;
-                let (pos, age) = if known {
+                let (pos, age) = if self.sp.perceive && enemy {
+                    // Schema 7: the radar (exact) if it shows the enemy, else this step's
+                    // perceived estimate, else memory of either.
+                    if e.radar_on && team_spots {
+                        (q.mv.pos, 0.0)
+                    } else if e.pnow[k][j].is_some() {
+                        (e.pseen_pos[k][j], 0.0)
+                    } else if let Some((time, pos)) = self.known_enemy(e, k, j) {
+                        (pos, now - time)
+                    } else {
+                        r[15] = 1.0;
+                        continue;
+                    }
+                } else if known {
                     (q.mv.pos, 0.0)
                 } else if e.seen_time[t][j] >= 0.0 {
                     (e.seen_pos[t][j], now - e.seen_time[t][j])
@@ -2192,7 +2476,7 @@ impl BatchEnv {
                     continue;
                 };
                 r[3] = visible as u8 as f32;
-                if aim_hint && enemy {
+                if (aim_hint || self.sp.perceive) && enemy {
                     r[3] = own_view.is_some() as u8 as f32;
                     r[13] = own_view.map_or(0.0, |(yaw_err, _, _)| fine(yaw_err));
                 }
@@ -2206,7 +2490,7 @@ impl BatchEnv {
                 r[8] = bearing.sin();
                 r[9] = bearing.cos();
                 r[10] = (-(to.z.atan2(d2)).to_degrees() - me.pitch) / 90.0;
-                if known {
+                if known && !(self.sp.perceive && enemy) {
                     let rel = wrap_deg(q.yaw - me.yaw).to_radians();
                     r[11] = rel.sin();
                     r[12] = rel.cos();
@@ -2217,9 +2501,9 @@ impl BatchEnv {
                 r[14] = (age / 10.0).min(1.0);
             }
             // Last-heard memory of each enemy (both modes): where the cue placed it, in the
-            // view frame, and how long ago.
+            // view frame, and how long ago. Schema 7 has no sound.
             let mut slot = 0;
-            for j in 0..e.n {
+            for j in 0..if self.sp.perceive && !self.sp.perc_sound { 0 } else { e.n } {
                 if j == k {
                     continue;
                 }
@@ -2241,7 +2525,7 @@ impl BatchEnv {
 
             // Sound cues from enemies: footsteps (running on the ground) and gunfire.
             let base = OBS_SELF + (self.pmax - 1) * OBS_OTHER;
-            for j in 0..e.n {
+            for j in 0..if self.sp.perceive && !self.sp.perc_sound { 0 } else { e.n } {
                 let q = &e.players[j];
                 if j == k || !q.alive || q.team == me.team {
                     continue;
@@ -2282,7 +2566,8 @@ impl BatchEnv {
                 let known = match e.bomb {
                     _ if !legal => true,
                     Bomb::Carried(c) => me.team == TEAM_T || c == k,
-                    Bomb::Dropped(_) | Bomb::Planted { .. } => me.team == TEAM_T || e.bomb_seen_ct,
+                    // Schema 7: nothing perceives the bomb yet, so a CT never knows where it lies.
+                    Bomb::Dropped(_) | Bomb::Planted { .. } => me.team == TEAM_T || (e.bomb_seen_ct && !self.sp.perceive),
                     _ => false,
                 };
                 if let (Some(p), true) = (pos, known) {
@@ -2442,7 +2727,8 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     spawn_jitter_pos, spawn_jitter_yaw, obs_mode, hear_step_radius, hear_shot_radius,
     assist_damage, auto_reset, spawn_deploy, arm_radius_scale, obs_live_compat, obs_nav_hint, obs_aim_hint, route_cache,
     nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty, bomb, plant_time, defuse_time,
-    defuse_time_kit, bomb_timer, defuse_range, pickup_range, obs_bomb,
+    defuse_time_kit, bomb_timer, defuse_range, pickup_range, obs_bomb, perceive, radar_spots, radar_dropout,
+    perc_miss, perc_miss_per_km, perc_yaw_sd, perc_pitch_sd, perc_dist_sd, perc_fp_rate, perc_delay, perc_sound,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
