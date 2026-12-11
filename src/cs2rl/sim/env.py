@@ -188,7 +188,7 @@ class FastSimVecEnv:
         for name in (
             "ego_damage", "ego_damage_taken", "team_damage", "team_damage_taken", "ego_kill",
             "ego_assist", "ego_death", "team_kill", "team_death", "round_win", "round_loss",
-            "step_penalty",
+            "step_penalty", "ego_plant", "team_plant", "opp_plant", "ego_defuse", "team_defuse", "opp_defuse",
         ):  # fmt: skip
             self.core.set_param("reward", name, float(getattr(r, name)))
         self.core.set_param("reward", "ego_team_damage", float(self.cfg.ego_team_damage))

@@ -315,6 +315,14 @@ pub struct RewardCoef {
     pub step_penalty: f32,
     pub ego_team_damage: f32,
     pub ego_teamkill: f32,
+    /// Bomb events (live `compute_live_step_reward` terms): the player itself, a teammate,
+    /// or an enemy planted / defused.
+    pub ego_plant: f32,
+    pub team_plant: f32,
+    pub opp_plant: f32,
+    pub ego_defuse: f32,
+    pub team_defuse: f32,
+    pub opp_defuse: f32,
 }
 
 impl Default for RewardCoef {
@@ -335,6 +343,12 @@ impl Default for RewardCoef {
             step_penalty: 0.0,
             ego_team_damage: -0.005,
             ego_teamkill: -1.0,
+            ego_plant: 0.75,
+            team_plant: 0.25,
+            opp_plant: -0.25,
+            ego_defuse: 1.0,
+            team_defuse: 0.35,
+            opp_defuse: -0.35,
         }
     }
 }
@@ -1978,6 +1992,10 @@ impl BatchEnv {
                     if asst >= 0.0 && asst as usize == k && vt != my_team {
                         r += rc.ego_assist;
                     }
+                } else if ty == EV_PLANT || ty == EV_DEFUSE {
+                    let actor = ev[2] as usize;
+                    let (own, team, opp) = if ty == EV_PLANT { (rc.ego_plant, rc.team_plant, rc.opp_plant) } else { (rc.ego_defuse, rc.team_defuse, rc.opp_defuse) };
+                    r += if actor == k { own } else if e.players[actor].team == my_team { team } else { opp };
                 } else if ty == EV_ROUND_END {
                     let w = ev[7] as u8;
                     if w == TEAM_T || w == TEAM_CT {
@@ -2416,7 +2434,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
     ego_damage, ego_damage_taken, team_damage, team_damage_taken, ego_kill, ego_assist,
     ego_death, team_kill, team_death, round_win, round_loss, step_penalty, ego_team_damage,
-    ego_teamkill,
+    ego_teamkill, ego_plant, team_plant, opp_plant, ego_defuse, team_defuse, opp_defuse,
 ]);
 
 named_params!(set_bot_param, get_bot_param, bot_param_names, BotParams, [

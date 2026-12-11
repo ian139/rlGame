@@ -39,6 +39,7 @@ import torch.nn as nn
 
 from cs2rl.sim.env import GF, PF, FastSimConfig
 from cs2rl.sim.fingerprint import compute_fingerprint
+from cs2rl.sim.human_prior_policy import OBS_BOMB
 from cs2rl.sim.opponents import KINDS, OpponentPoolEnv
 from cs2rl.sim.options import (
     EXTRA,
@@ -75,6 +76,8 @@ def main() -> None:
     ap.add_argument("--league-every", type=int, default=25)
     ap.add_argument("--league-size", type=int, default=8)
     ap.add_argument("--timeout-reward", type=float, default=-1.5)
+    ap.add_argument("--bomb", action="store_true",
+                    help="bomb rules (plant, defuse, CT wins on time with no plant) in retakes and rounds of 40 s or more, and observation schema 6; the league holds schema-6 policies only")
     ap.add_argument("--time-charge", type=float, default=0.0, help="total charged per full round, spread evenly over its steps (0 = off)")
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--gamma", type=float, default=0.995)
@@ -104,6 +107,9 @@ def main() -> None:
     }  # fmt: skip
     if args.route_cache:
         params[("sim", "route_cache")] = 1.0
+    if args.bomb:
+        params[("sim", "bomb")] = 1.0
+        params[("sim", "obs_bomb")] = 1.0
     base = (*FULL_ROUND_SCENARIOS, *EVAL_V2_SCENARIOS)
     search = SEARCH_TRAIN_SCENARIOS if args.search_weight else ()
     scenarios = (*base, *search)
@@ -116,7 +122,7 @@ def main() -> None:
     if search:
         # Scenario weights by repetition: the base set `search_weight` times, each search scenario once.
         env.core.set_allowed_scenarios(list(range(len(base))) * args.search_weight + list(range(len(base), len(scenarios))))
-    fingerprint = compute_fingerprint(env.max_players, "legal", True, nav_hint=2, aim_hint=2)
+    fingerprint = compute_fingerprint(env.max_players, "legal", True, nav_hint=2, aim_hint=2, bomb_obs=args.bomb)
     executor = ScriptedTeacherConfig(aim_height=61.0, version=args.executor_version)
     step_charge = np.array([args.time_charge / max(s.max_steps, 1) for s in scenarios], dtype=np.float32)
 
@@ -126,14 +132,19 @@ def main() -> None:
     def ego_action() -> dict[str, np.ndarray]:
         return (scripted_action_rust if args.rust_executor else scripted_action)(env, executor, ctrl.options(0))
 
-    policy = OptionPolicy().to(device)
+    policy = OptionPolicy(objective=OBS_BOMB if args.bomb else 0).to(device)
     opt = torch.optim.Adam(policy.parameters(), lr=args.lr, eps=1e-5)
 
     def load_fixed(path: str):
         try:
-            return OptionMember(load_option_policy(path, league_device), league_device)
+            member = load_option_policy(path, league_device)
         except ValueError:
+            if args.bomb:
+                raise SystemExit(f"{path}: a low-level policy cannot read the schema-6 observation; --bomb takes option policies trained with --bomb")
             return _trainer.greedy_actor(_trainer.load_teacher(path, league_device), league_device)
+        if member.net.objective != policy.net.objective:
+            raise SystemExit(f"{path}: observation schema does not match this run (objective block {member.net.objective} vs {policy.net.objective})")
+        return OptionMember(member, league_device)
 
     fixed = [load_fixed(p) for p in args.fixed_league]
     snaps: list[dict] = []

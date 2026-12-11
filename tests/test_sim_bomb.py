@@ -293,3 +293,12 @@ def test_scripted_executors_plant_and_agree_on_bomb_rounds() -> None:
             break
     assert not live.any(), "every round ends (by elimination, the bomb or the clock)"
     assert used > 0 and planted >= n // 4, f"scripted Ts plant in a good share of 1v1 rounds ({planted} of {n})"
+
+
+def test_plant_rewards_follow_the_live_coefficients() -> None:
+    env = make_env(A_SITE, B_SITE)
+    for _ in range(STEPS_TO_PLANT - 1):
+        step(env, {0: (USE,)})
+    step(env, {0: (USE,)})
+    assert env.reward_all[0, 0] == pytest.approx(0.75), "the planter: ego_plant"
+    assert env.reward_all[0, 1] == pytest.approx(-0.25), "the CT: opp_plant"
