@@ -275,6 +275,11 @@ def main() -> int:
 
     print(f"[perception] device={device} gpu={torch.cuda.get_device_name(0) if device.type == 'cuda' else 'cpu'} amp={amp_dtype} steps={args.steps}", flush=True)
     log = (run / "metrics.jsonl").open("a")
+    if step == 0:
+        # Exercise the whole eval path (and record the untrained baseline) before hours of training.
+        rep0 = evaluate(net, val_loader, device, max_frames=1000)
+        b0 = rep0["by_threshold"]["0.4"]
+        print(f"[perception] step 0 eval on {rep0['frames']} frames: recall@0.4 {b0['recall']} fp/no-enemy frame {b0['fp_per_frame_no_enemy']:.3f}; forward 10 frames {time_forward(net, device):.1f} ms", flush=True)
     epoch = step // 1000
     t_last = time.time()
     with PreemptionHandler() as pre:
