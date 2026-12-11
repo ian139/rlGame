@@ -689,6 +689,12 @@ def main() -> None:
             help=f"Aim decoder for checkpoint arm {arm.upper()} (expected: nearest bin to the expected angle)",
         )
         ap.add_argument(
+            f"--jpeg-quality-{arm}",
+            type=int,
+            default=None,
+            help=f"JPEG round trip of arm {arm.upper()}'s RGB input at this quality (default: raw frames)",
+        )
+        ap.add_argument(
             f"--fire-threshold-{arm}",
             type=float,
             default=0.35,
@@ -781,7 +787,12 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    def _make_trainer(ckpt: str, aim_mode: str = "argmax", fire_threshold: float = 0.35) -> Any:
+    def _make_trainer(
+        ckpt: str,
+        aim_mode: str = "argmax",
+        fire_threshold: float = 0.35,
+        jpeg_quality: int | None = None,
+    ) -> Any:
         if ckpt == "teacher":
             return TeacherEvalRunner(vec_env, preset="v1")
         if ckpt == "teacher:occluded":
@@ -809,13 +820,14 @@ def main() -> None:
             eval_aim_deterministic=True,
             eval_fire_threshold=float(fire_threshold),
             eval_aim_mode=str(aim_mode),
+            eval_jpeg_quality=jpeg_quality,
             eval_seed=int(args.seed),
         )
         return OnlinePPOTrainer(vec_env, ppo_cfg, device=device)
 
     trainers = {
-        "A": _make_trainer(args.ckpt_a, args.aim_mode_a, args.fire_threshold_a),
-        "B": _make_trainer(args.ckpt_b, args.aim_mode_b, args.fire_threshold_b),
+        "A": _make_trainer(args.ckpt_a, args.aim_mode_a, args.fire_threshold_a, args.jpeg_quality_a),
+        "B": _make_trainer(args.ckpt_b, args.aim_mode_b, args.fire_threshold_b, args.jpeg_quality_b),
     }
 
     report: dict[str, Any] = {
@@ -831,8 +843,16 @@ def main() -> None:
         "block_repeats": int(args.block_repeats),
         "scenarios": [s.name for s in scenarios],
         "decoder": {
-            "A": {"aim_mode": args.aim_mode_a, "fire_threshold": float(args.fire_threshold_a)},
-            "B": {"aim_mode": args.aim_mode_b, "fire_threshold": float(args.fire_threshold_b)},
+            "A": {
+                "aim_mode": args.aim_mode_a,
+                "fire_threshold": float(args.fire_threshold_a),
+                "jpeg_quality": args.jpeg_quality_a,
+            },
+            "B": {
+                "aim_mode": args.aim_mode_b,
+                "fire_threshold": float(args.fire_threshold_b),
+                "jpeg_quality": args.jpeg_quality_b,
+            },
         },
         "eval_config": {
             "combat_action_mask": True,
@@ -968,6 +988,17 @@ def main() -> None:
                     "episodes_enemy_seen": n_vis_eps,
                     "frac_enemy_seen_without_shot": (
                         float(sum(st["no_shot"])) / n_vis_eps if n_vis_eps else None
+                    ),
+                    # Share of steps whose sent yaw turn is exactly zero (the zero-yaw bin).
+                    "zero_yaw_frac_vis": (
+                        float(np.mean(np.asarray(turn_samples[arm]["vis"]) == 0.0))
+                        if turn_samples[arm]["vis"]
+                        else None
+                    ),
+                    "zero_yaw_frac_novis": (
+                        float(np.mean(np.asarray(turn_samples[arm]["novis"]) == 0.0))
+                        if turn_samples[arm]["novis"]
+                        else None
                     ),
                 }
             if aim_report:
