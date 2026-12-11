@@ -255,6 +255,30 @@ impl SimCore {
         Ok(())
     }
 
+    /// See `BatchEnv::observe_detections` (schema 7, `perceive` on). `dets` float32
+    /// `[B, 5, 5]`, `spotted` uint32 `[B, P]`, `bomb` float32 `[B, 8]`.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (players, meta, dets, spotted, bomb, obs, conf_min=0.5))]
+    fn observe_detections(
+        &mut self, py: Python<'_>, players: RoF<'_>, meta: RoF<'_>, dets: RoF<'_>, spotted: PyReadonlyArrayDyn<'_, u32>, bomb: RoF<'_>,
+        mut obs: RwF<'_>, conf_min: f32,
+    ) -> PyResult<()> {
+        if !self.env.sp.perceive {
+            return Err(PyValueError::new_err("observe_detections needs the (sim, perceive) param (schema 7)"));
+        }
+        let (b, p) = (self.env.num_envs(), self.env.pmax);
+        let (pl, m, d, s, bm, o) = (players.as_slice()?, meta.as_slice()?, dets.as_slice()?, spotted.as_slice()?, bomb.as_slice()?, obs.as_slice_mut()?);
+        want("players", pl.len(), b * p * env::PLAYER_FEATS)?;
+        want("meta", m.len(), b * 3)?;
+        want("dets", d.len(), b * env::MAX_DETS * 5)?;
+        want("spotted", s.len(), b * p)?;
+        want("bomb", bm.len(), b * 8)?;
+        want("obs", o.len(), b * p * self.env.obs_dim())?;
+        let env = &mut self.env;
+        py.detach(|| env.observe_detections(pl, m, d, s, bm, conf_min, o));
+        Ok(())
+    }
+
     /// See `BatchEnv::register_obs_weapons`; returns the item ids now resolved exactly.
     fn register_obs_weapons(&mut self) -> Vec<u16> {
         self.env.register_obs_weapons();
@@ -562,6 +586,7 @@ fn cs2rl_sim_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("OBS_OTHER", env::OBS_OTHER)?;
     m.add("OBS_SOUND", env::OBS_SOUND)?;
     m.add("OBS_BOMB", env::OBS_BOMB)?;
+    m.add("MAX_DETS", env::MAX_DETS)?;
     m.add("PF_WALK_HELD", env::PF_WALK_HELD)?;
     m.add("BLOCK_PLAYER", crate::world::BLOCK_PLAYER)?;
     m.add("BLOCK_BULLET", crate::world::BLOCK_BULLET)?;

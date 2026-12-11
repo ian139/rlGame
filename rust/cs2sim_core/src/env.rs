@@ -882,49 +882,128 @@ impl BatchEnv {
                 .into_par_iter()
                 .with_min_len(8)
                 .for_each(|(e, rows, m, o)| {
-                    if m[2] != 0.0 {
-                        e.seen_time = [[-1.0; MAXP]; 2];
-                        e.seen_pos = [[V3::ZERO; MAXP]; 2];
-                        e.heard_time = [[-1.0; MAXP]; MAXP];
-                        e.goal_cutoff = [-1.0; MAXP];
-                        e.goal_stage = [0; MAXP];
-                    }
-                    e.step = m[0].max(0.0) as u32;
-                    e.tick = e.step as u64 * this.sp.ticks_per_step as u64;
-                    e.ext_max_steps = m[1].max(1.0) as u32;
-                    let mut n = 0;
-                    for i in 0..pmax {
-                        let r = &rows[i * PLAYER_FEATS..(i + 1) * PLAYER_FEATS];
-                        let p = &mut e.players[i];
-                        *p = blank_player();
-                        if r[PF_ACTIVE] == 0.0 {
-                            continue;
-                        }
-                        n = i + 1;
-                        p.active = true;
-                        p.team = r[PF_TEAM] as u8;
-                        p.alive = r[PF_ALIVE] != 0.0;
-                        p.health = r[PF_HEALTH];
-                        p.armor = r[PF_ARMOR] as i32;
-                        p.helmet = r[PF_HELMET] != 0.0;
-                        p.mv.pos = v3(r[PF_POS], r[PF_POS + 1], r[PF_POS + 2]);
-                        p.mv.vel = v3(r[PF_VEL], r[PF_VEL + 1], r[PF_VEL + 2]);
-                        p.pitch = r[PF_PITCH];
-                        p.yaw = r[PF_YAW];
-                        p.mv.on_ground = r[PF_GROUNDED] != 0.0;
-                        p.mv.duck_amount = r[PF_DUCK].clamp(0.0, 1.0);
-                        // Unknown weapons fall back to the first registered rifle.
-                        p.wtab = this.weapon_ids.iter().position(|&w| w == r[PF_WEAPON] as u16).unwrap_or(0);
-                        p.ws.clip = r[PF_CLIP] as i32;
-                        p.ws.reserve = r[PF_RESERVE] as i32;
-                        p.ws.reloading = r[PF_RELOADING] != 0.0;
-                        p.shots_step = r[PF_SHOTS_FIRED] as u32;
-                        p.buttons[BTN_WALK] = r[PF_WALK_HELD] != 0.0;
-                        p.is_bot = i != 0;
-                    }
-                    e.n = n;
+                    this.load_external(e, rows, m);
                     this.update_visibility(e);
                     this.update_heard(e);
+                    this.write_obs(e, o);
+                });
+        }
+        self.envs = envs;
+    }
+
+    /// Externally supplied state into env `e` (`observe_external` / `observe_detections`).
+    fn load_external(&self, e: &mut Env, rows: &[f32], m: &[f32]) {
+        if m[2] != 0.0 {
+            e.seen_time = [[-1.0; MAXP]; 2];
+            e.seen_pos = [[V3::ZERO; MAXP]; 2];
+            e.heard_time = [[-1.0; MAXP]; MAXP];
+            e.goal_cutoff = [-1.0; MAXP];
+            e.goal_stage = [0; MAXP];
+            e.pseen_time = [[-1.0; MAXP]; MAXP];
+            e.pnow = [[None; MAXP]; MAXP];
+        }
+        e.step = m[0].max(0.0) as u32;
+        e.tick = e.step as u64 * self.sp.ticks_per_step as u64;
+        e.ext_max_steps = m[1].max(1.0) as u32;
+        let mut n = 0;
+        for i in 0..self.pmax {
+            let r = &rows[i * PLAYER_FEATS..(i + 1) * PLAYER_FEATS];
+            let p = &mut e.players[i];
+            *p = blank_player();
+            if r[PF_ACTIVE] == 0.0 {
+                continue;
+            }
+            n = i + 1;
+            p.active = true;
+            p.team = r[PF_TEAM] as u8;
+            p.alive = r[PF_ALIVE] != 0.0;
+            p.health = r[PF_HEALTH];
+            p.armor = r[PF_ARMOR] as i32;
+            p.helmet = r[PF_HELMET] != 0.0;
+            p.mv.pos = v3(r[PF_POS], r[PF_POS + 1], r[PF_POS + 2]);
+            p.mv.vel = v3(r[PF_VEL], r[PF_VEL + 1], r[PF_VEL + 2]);
+            p.pitch = r[PF_PITCH];
+            p.yaw = r[PF_YAW];
+            p.mv.on_ground = r[PF_GROUNDED] != 0.0;
+            p.mv.duck_amount = r[PF_DUCK].clamp(0.0, 1.0);
+            // Unknown weapons fall back to the first registered rifle.
+            p.wtab = self.weapon_ids.iter().position(|&w| w == r[PF_WEAPON] as u16).unwrap_or(0);
+            p.ws.clip = r[PF_CLIP] as i32;
+            p.ws.reserve = r[PF_RESERVE] as i32;
+            p.ws.reloading = r[PF_RELOADING] != 0.0;
+            p.shots_step = r[PF_SHOTS_FIRED] as u32;
+            p.buttons[BTN_WALK] = r[PF_WALK_HELD] != 0.0;
+            p.is_bot = i != 0;
+        }
+        e.n = n;
+    }
+
+    /// The live entry point of schema 7 (`docs/sim_live_interface.md`, needs `perceive`):
+    /// observations from the game vector plus the ego's perceived detections, through the
+    /// same projection, association and memory the sim's error model uses.
+    /// - `players` `[B, P, PLAYER_FEATS]` as for `observe_external`: the ego (slot 0, its
+    ///   pitch/yaw = the angles the frame was rendered with) and teammates from the game;
+    ///   enemy rows need team and alive, and their position only where `spotted` is set.
+    /// - `meta` `[B, 3]` as for `observe_external`.
+    /// - `dets` `[B, MAX_DETS, 5]`: (yaw offset °, pitch offset ° of the aim point from the
+    ///   crosshair, distance u, height u (unused), confidence); rows with a NaN yaw or a
+    ///   confidence below `conf_min` are ignored.
+    /// - `spotted` `[B, P]`: the radar's spotted-by mask per enemy slot (0 = not on the radar).
+    /// - `bomb` `[B, 8]`: state code (`Bomb::code`), carrier slot, x, y, z, site, seconds since
+    ///   the plant, 1 if this player's radar shows the bomb.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_detections(&mut self, players: &[f32], meta: &[f32], dets: &[f32], spotted: &[u32], bomb_in: &[f32], conf_min: f32, obs: &mut [f32]) {
+        let pmax = self.pmax;
+        let od = self.obs_dim();
+        let mut envs = std::mem::take(&mut self.envs);
+        {
+            let this = &*self;
+            (
+                envs.par_iter_mut(),
+                players.par_chunks(pmax * PLAYER_FEATS),
+                meta.par_chunks(3),
+                dets.par_chunks(MAX_DETS * 5),
+                spotted.par_chunks(pmax),
+                bomb_in.par_chunks(8),
+                obs.par_chunks_mut(pmax * od),
+            )
+                .into_par_iter()
+                .for_each(|(e, rows, m, d, sp, bm, o)| {
+                    this.load_external(e, rows, m);
+                    let now = e.tick as f32 * this.sp.tick_dt;
+                    // The radar: spotted enemies at the position the game reports.
+                    e.radar_on = true;
+                    for j in 0..e.n {
+                        e.players[j].spotted_by = sp[j];
+                        if sp[j] != 0 && e.players[j].alive {
+                            let t = team_idx(e.players[0].team);
+                            e.seen_time[t][j] = now;
+                            e.seen_pos[t][j] = e.players[j].mv.pos;
+                        }
+                    }
+                    e.bomb = match bm[0] as i32 {
+                        1 => Bomb::Carried((bm[1].max(0.0) as usize).min(pmax - 1)),
+                        2 => Bomb::Dropped(v3(bm[2], bm[3], bm[4])),
+                        3 => Bomb::Planted { pos: v3(bm[2], bm[3], bm[4]), site: bm[5] as u8, at: now - bm[6].max(0.0) },
+                        4 => Bomb::Defused,
+                        5 => Bomb::Exploded,
+                        _ => Bomb::Absent,
+                    };
+                    e.bomb_seen_ct = bm[7] != 0.0;
+                    // The ego's detections: offsets from its view to a world aim point.
+                    let me = e.players[0];
+                    let eye = this.eye(&me);
+                    let mut list = [None; MAX_DETS];
+                    for (i, row) in d.chunks(5).enumerate() {
+                        if row[0].is_finite() && row[4] >= conf_min && row[2].is_finite() {
+                            let (dir, _, _) = angle_vectors(me.pitch + row[1], me.yaw + row[0]);
+                            list[i] = Some(Det { aim: eye + dir * row[2], dist: row[2] });
+                        }
+                    }
+                    e.pnow = [[None; MAXP]; MAXP];
+                    if me.alive {
+                        this.ingest(e, 0, &list, now);
+                    }
                     this.write_obs(e, o);
                 });
         }

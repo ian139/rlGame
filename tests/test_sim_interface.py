@@ -112,3 +112,50 @@ def test_schema_7_fingerprint_refuses_schema_5() -> None:
     a = compute_fingerprint(6, nav_hint=2, aim_hint=2)
     b = compute_fingerprint(6, nav_hint=2, aim_hint=2, perceive=True)
     assert b["schema"] == 7 and fingerprint_mismatch(a, b) is not None
+
+
+def live_inputs(env: FastSimVecEnv) -> tuple[np.ndarray, ...]:
+    """What the live glue passes `observe_detections`, built from a sim state with perfect eyes:
+    the game vector (players rows), meta, the ego's detections (aim-point offsets from the
+    crosshair, distance, height, confidence), the radar's spotted masks, the bomb state."""
+    import cs2rl_sim_core as core
+
+    b, p = env.num_envs, env.max_players
+    stand, duck_eye = env.core.get_param("move", "stand_eye"), env.core.get_param("move", "duck_eye")
+    ego = env.players[:, 0]
+    eye = (ego[:, PF["pos"] : PF["pos"] + 3] + np.stack([0 * ego[:, 0], 0 * ego[:, 0], stand + (duck_eye - stand) * ego[:, PF["duck"]]], 1)).astype(np.float32)
+    dets = np.full((b, core.MAX_DETS, 5), np.nan, np.float32)
+    count = np.zeros(b, np.int64)
+    for j in range(1, p):
+        q = env.players[:, j]
+        enemy = (q[:, PF["active"]] > 0) & (q[:, PF["alive"]] > 0) & (q[:, PF["team"]] != ego[:, PF["team"]])
+        aim = np.zeros((b, 3), np.float32)
+        env.core.visible_points(eye, np.ascontiguousarray(q[:, PF["pos"] : PF["pos"] + 3]), np.ascontiguousarray(q[:, PF["duck"]]), aim)
+        to = aim - eye
+        yaw = (np.degrees(np.arctan2(to[:, 1], to[:, 0])) - ego[:, PF["yaw"]] + 180.0) % 360.0 - 180.0
+        pitch = -np.degrees(np.arctan2(to[:, 2], np.hypot(to[:, 0], to[:, 1]))) - ego[:, PF["pitch"]]
+        dist = np.linalg.norm(to, axis=1)
+        ok = enemy & np.isfinite(aim[:, 0]) & (np.abs(yaw) <= 53.13) & (np.abs(pitch) <= 36.87) & (dist <= 5000.0) & (count < core.MAX_DETS)
+        for i in np.flatnonzero(ok):
+            dets[i, count[i]] = (yaw[i], pitch[i], dist[i], to[i, 2], 1.0)
+            count[i] += 1
+    masks = np.zeros((b, p, 2), np.int32)
+    env.core.visibility_masks(masks)
+    spotted = masks[:, :, 1].astype(np.uint32)
+    meta = np.stack([env.globals[:, 1], env.globals[:, 6], (env.globals[:, 1] == 0).astype(np.float32)], 1).astype(np.float32)
+    bomb = np.zeros((b, 8), np.float32)
+    return env.players.copy(), meta, dets, spotted, bomb
+
+
+def test_observe_detections_reproduces_the_sims_own_schema_7_observation() -> None:
+    """The live entry point, fed what the glue will feed it, gives the ego the observation the
+    brain trained on (perfect eyes, radar on, first step of the round). Template for the glue's
+    own test: replace the detections with the perception model's."""
+    sim = _env(True)
+    sim.core.set_param("sim", "radar_dropout", 0.0)
+    sim.reset(3)
+    live = _env(True)
+    obs = np.zeros_like(live.obs_all)
+    live.core.observe_detections(*live_inputs(sim), obs)
+    assert np.allclose(obs[:, 0], sim.obs_all[:, 0], atol=2e-3), np.abs(obs[:, 0] - sim.obs_all[:, 0]).max()
+    assert (_blocks(sim)[:, :, 3] > 0).any(), "some enemies were in view"
