@@ -13,6 +13,11 @@ Blocks:
             a simple aim-and-fire ego, at two bot difficulties.
 - `mover`:  the same duels with an ego that never fires but strafes, runs across the bot's
             view or rushes it, to measure how well stock bots hit a moving player.
+- `bomb`:   the ego T spawns with the bomb (bots frozen, not shooting), selects the C4 (slot
+            5, weapon class 42) and holds fire: full plants on A and B, fire released for half a
+            second mid-plant, forward pressed mid-plant, and a plant attempt outside the sites.
+            Measures the deploy delay, the plant time and what interrupts it, for the sim's
+            bomb rules (`rust/cs2sim_core/src/bomb.rs`). About 3 minutes.
 
 It starts and stops no processes. It sets `bot_stop`/`bot_dont_shoot` on this worker's
 server during the scripted blocks and restores both to 0 on exit.
@@ -40,8 +45,7 @@ from cs2rl.live.x11_bridge import X11BridgeConfig, X11ClientBridge
 BTN = {n: i for i, n in enumerate(("forward", "back", "left", "right", "jump", "duck", "walk", "fire", "rightclick", "reload", "inspect", "use"))}
 EGO_SPAWN = SpawnPoint("CT", (1420.0, 1280.0, -4.0), yaw=-105.0, weapon="weapon_m4a1")
 BOT_FAR = (1120.0, 560.0, 14.0)
-
-
+C4_CLASS = 42  # `ActionSpace` weapon class of item 49 (C4); the bridge presses "5"
 def scripted_scenario(name: str, ego_weapon: str, bot_frac: float, max_steps: int = 288) -> CombatScenario:
     """Ego on A long facing a bot placed `bot_frac` of the way to the far duel spawn."""
     ex, ey, ez = EGO_SPAWN.pos
@@ -98,6 +102,25 @@ MOVE_PATTERNS: dict[str, list[tuple[list[str], float, float]]] = {
     "turn_run": seq(("", 8), ("forward", 16), ("forward", 24, 6.0, 0.0), ("forward", 24, -6.0, 0.0), ("forward+left", 24), ("forward+right", 24, 3.0, 0.0), ("", 16)),
 }
 
+# Bomb block: carrier spawns from the live retakes (A site, B site) and one outside any site.
+BOMB_SPOTS = {"a": ((1120.0, 2600.0, 102.0), -135.0), "b": ((-1634.0, 2600.0, 12.0), -20.0), "outside": (BOT_FAR, 68.0)}
+BOMB_PATTERNS: dict[str, list[tuple[list[str], float, float]]] = {
+    # Select the C4, wait for the draw, then hold fire.
+    "plant_full": seq(("c4", 1), ("", 15), ("fire", 80), ("", 8)),
+    "plant_release": seq(("c4", 1), ("", 15), ("fire", 24), ("", 8), ("fire", 80), ("", 8)),
+    "plant_move": seq(("c4", 1), ("", 15), ("fire", 16), ("fire+forward", 48), ("", 8)),
+}
+
+
+def bomb_scenario(spot: str) -> CombatScenario:
+    """The ego T with the bomb at `spot`; a frozen CT bot on A long (out of the way)."""
+    pos, yaw = BOMB_SPOTS[spot]
+    return CombatScenario(
+        name=f"rec_bomb_{spot}", kind="duel", map_name="de_dust2", ego_team="T", max_steps=200,
+        spawns=(SpawnPoint("T", pos, yaw=yaw, weapon="weapon_ak47", has_bomb=True), SpawnPoint("CT", EGO_SPAWN.pos, yaw=EGO_SPAWN.yaw, weapon="weapon_m4a1")),
+    )  # fmt: skip
+
+
 
 def snapshot_row(snap: Any) -> dict[str, Any]:
     return {
@@ -142,9 +165,13 @@ class Recorder:
 
     def action(self, keys: list[str], dyaw: float, dpitch: float) -> dict[str, Any]:
         buttons = np.zeros(12, dtype=np.float32)
+        weapon_class = 0
         for k in keys:
-            buttons[BTN[k]] = 1.0
-        return {"delta_pitch": float(dpitch), "delta_yaw": float(dyaw), "buttons": buttons, "weapon_class": 0}
+            if k == "c4":  # select the C4 (slot 5) this step
+                weapon_class = C4_CLASS
+            else:
+                buttons[BTN[k]] = 1.0
+        return {"delta_pitch": float(dpitch), "delta_yaw": float(dyaw), "buttons": buttons, "weapon_class": weapon_class}
 
     def episode(self, block: str, label: str, scenario: CombatScenario, policy: Any, bot_difficulty: int, max_steps: int) -> None:
         _, info = self.env.reset(options={"scenario": scenario, "bot_difficulty": bot_difficulty, "host_timescale": 1.0})
@@ -304,6 +331,13 @@ def main() -> None:
                         sc = SCENARIO_BY_NAME[names[r % 2]]
                         label = f"{'active' if active else 'passive'}_d{difficulty}_{sc.name}_{r}"
                         rec.episode("duel", label, sc, duel_policy(active), difficulty, sc.max_steps)
+        if "bomb" in args.blocks:
+            env.server.send_command("bot_stop 1; bot_dont_shoot 1")
+            plan = [("a", "plant_full", 3), ("b", "plant_full", 2), ("a", "plant_release", 2), ("a", "plant_move", 2), ("outside", "plant_full", 1)]
+            for spot, name, n in plan:
+                for r in range(n):
+                    pattern = BOMB_PATTERNS[name]
+                    rec.episode("bomb", f"{name}_{spot}_{r}", bomb_scenario(spot), open_loop(pattern), 0, len(pattern))
         if "mover" in args.blocks:
             env.server.send_command("bot_stop 0; bot_dont_shoot 0")
             names = ("dust2_close_a_long_duel_t", "dust2_a_long_duel_ct")
