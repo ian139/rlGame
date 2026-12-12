@@ -286,6 +286,11 @@ pub struct SimParams {
     /// point is in clear sight; the fraction leaves room for distance error). 0 = off.
     /// Without it, false positives become phantom memories that the legal goal chases.
     pub perc_los_frac: f32,
+    /// Seconds an enemy stays "tracked" after its last perceived detection: the scripted
+    /// executor keeps it as a target (at its last perceived spot) and the option layer's
+    /// re-decision trigger counts it, so a one-frame miss does not drop the target or force
+    /// a new decision. The observation still shows per-step detections. 0 = per-step only.
+    pub perc_track_hold: f32,
 }
 
 impl Default for SimParams {
@@ -341,6 +346,7 @@ impl Default for SimParams {
             perc_miss_run: 0.0,
             perc_fp_keep: 0.0,
             perc_los_frac: 0.0,
+            perc_track_hold: 0.0,
         }
     }
 }
@@ -2168,7 +2174,8 @@ impl BatchEnv {
         }
         let mut los = 0u32;
         for j in 0..e.n {
-            if let Some(d) = e.pnow[slot][j] {
+            if let Some(aim_pt) = self.tracked_aim(e, slot, j) {
+                let d = Det { aim: aim_pt, dist: 0.0 };
                 los |= 1 << j;
                 let r = &mut rows[j * PLAYER_FEATS..(j + 1) * PLAYER_FEATS];
                 let feet = d.aim - v3(0.0, 0.0, 46.0);
@@ -2182,13 +2189,25 @@ impl BatchEnv {
         rows[slot * PLAYER_FEATS + PF_LOS_MASK] = los as f32;
     }
 
-    /// Schema 7: perceived enemies in each player's view, `[B, P]` (the decision-point input
+    /// Schema 7: the aim point player `k` acts on for enemy `j`: this step's detection, else
+    /// (within `perc_track_hold` of the last one) its last perceived spot.
+    fn tracked_aim(&self, e: &Env, k: usize, j: usize) -> Option<V3> {
+        if let Some(d) = e.pnow[k][j] {
+            return Some(d.aim);
+        }
+        let now = e.tick as f32 * self.sp.tick_dt;
+        let t = e.pseen_time[k][j];
+        (self.sp.perc_track_hold > 0.0 && t >= 0.0 && now - t <= self.sp.perc_track_hold && j < e.n && e.players[j].alive)
+            .then(|| e.pseen_pos[k][j] + v3(0.0, 0.0, 46.0))
+    }
+
+    /// Schema 7: tracked enemies of each player, `[B, P]` (the decision-point input
     /// `in_view_counts` gives the trainer).
     pub fn perceived_in_view_counts(&self, out: &mut [i64]) {
         let p = self.pmax;
         for (e, o) in self.envs.iter().zip(out.chunks_mut(p)) {
             for (s, c) in o.iter_mut().enumerate() {
-                *c = if s < e.n && e.players[s].alive { e.pnow[s].iter().flatten().count() as i64 } else { 0 };
+                *c = if s < e.n && e.players[s].alive { (0..e.n).filter(|&j| self.tracked_aim(e, s, j).is_some()).count() as i64 } else { 0 };
             }
         }
     }
@@ -2908,7 +2927,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty, bomb, plant_time, defuse_time,
     defuse_time_kit, bomb_timer, defuse_range, pickup_range, obs_bomb, perceive, radar_spots, radar_dropout,
     perc_miss, perc_miss_per_km, perc_yaw_sd, perc_pitch_sd, perc_dist_sd, perc_fp_rate, perc_delay, perc_sound,
-    perc_miss_run, perc_fp_keep, perc_los_frac,
+    perc_miss_run, perc_fp_keep, perc_los_frac, perc_track_hold,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [

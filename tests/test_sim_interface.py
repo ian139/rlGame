@@ -239,3 +239,21 @@ def test_plausibility_check_drops_detections_behind_walls_and_keeps_real_ones() 
     assert kept < 0.8 * blips, (kept, blips)
     real = _seen_series(_static_env(los_frac=0.6, dist_sd=0.12), steps=32)
     assert real.min() == 1, "a real enemy in clear sight is never dropped"
+
+
+def test_tracked_hold_keeps_a_missed_enemy_as_the_executors_target() -> None:
+    """With `perc_track_hold`, an enemy detected a moment ago still counts for the re-decision
+    trigger (and the executor's targets) on a step its detection is missed."""
+    blink = _static_env(miss=0.18, miss_run=0.83)
+    held = _static_env(miss=0.18, miss_run=0.83, track_hold=0.4)
+    z = np.zeros(blink.num_envs, np.float32)
+    zero_b = np.zeros((blink.num_envs, 12), np.float32)
+    counts = {"blink": [], "held": []}
+    for _ in range(48):
+        for name, env in (("blink", blink), ("held", held)):
+            c = np.zeros((env.num_envs, env.max_players), np.int64)
+            env.core.in_view_counts(env.players, c)
+            counts[name].append(c[:, 0])
+            env.step({"delta_pitch": z, "delta_yaw": z, "buttons": zero_b})
+    b, h = np.stack(counts["blink"]), np.stack(counts["held"])
+    assert (h >= b).all() and h.mean() > b.mean() + 0.2, (b.mean(), h.mean())

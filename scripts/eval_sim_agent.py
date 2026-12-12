@@ -171,6 +171,7 @@ def main() -> None:
     ap.add_argument("--jitter-yaw", type=float, default=20.0, help="random spawn yaw offset, degrees (+-)")
     ap.add_argument("--teammates", default="scripted_v2")
     ap.add_argument("--route-cache", action="store_true", help="exact A* path cache (faster; needs a crate built with it)")
+    ap.add_argument("--sim-param", action="append", default=[], metavar="GROUP.NAME=VALUE", help="extra core parameter, e.g. combat.recoil_scale=1.0")
     ap.add_argument("--perceive", action="store_true", help="observation schema 7 (eyes + brain); every player perceives with the --perc errors; scripted players need the Rust executor")
     ap.add_argument("--radar-dropout", type=float, default=0.0, help="share of episodes with the radar off (--perceive)")
     ap.add_argument("--perc", default="", help="perception errors as name=value,... (see train_sim_options.py)")
@@ -186,6 +187,10 @@ def main() -> None:
     OPTION_GREEDY = not args.option_sampled
     ROUTE_CACHE = args.route_cache
     BOMB = args.bomb
+    for item in args.sim_param:
+        key, value = item.split("=")
+        group, name = key.split(".")
+        PERCEIVE[(group, name)] = float(value)
     if args.perceive:
         PERCEIVE.update({("sim", "perceive"): 1.0, ("sim", "radar_dropout"): args.radar_dropout})
         for item in filter(None, args.perc.split(",")):
