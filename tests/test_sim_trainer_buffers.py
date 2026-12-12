@@ -37,3 +37,18 @@ def test_trainers_store_a_copy_of_the_observation() -> None:
         text = (root / name).read_text()
         assert "obs = torch.tensor(obs_np, device=device)" in text, name
         assert "obs = torch.from_numpy(obs_np).to(device)" not in text, name
+
+
+def test_checkpoints_are_written_atomically(tmp_path) -> None:
+    """A save writes a temporary file and renames it, so a job killed mid-save leaves the old checkpoint readable."""
+    from cs2rl.sim.options import atomic_save
+
+    path = tmp_path / "state.pt"
+    atomic_save({"a": torch.zeros(3)}, path)
+    assert torch.load(path)["a"].shape == (3,)
+    assert not (tmp_path / "state.pt.tmp").exists()
+    for name in ("train_sim_options.py", "train_sim_teacher.py"):
+        from pathlib import Path
+
+        text = (Path(__file__).parents[1] / "scripts" / name).read_text()
+        assert "atomic_save(" in text and 'torch.save(\n            {\n                "policy": policy.state_dict(), "opt"' not in text, name

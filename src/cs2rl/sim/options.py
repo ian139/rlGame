@@ -157,8 +157,18 @@ class OptionMember:
         return m.cpu().numpy(), e.cpu().numpy(), t.cpu().numpy()
 
 
+def atomic_save(obj, path) -> None:
+    """`torch.save` to a temporary file, then rename: a job killed mid-save leaves the old file intact."""
+    import os
+    from pathlib import Path
+
+    tmp = Path(path).with_name(Path(path).name + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
 def save_option_policy(path, policy: OptionPolicy, **meta) -> None:
-    torch.save({"kind": "options", "policy": policy.state_dict(), "objective": policy.net.objective, **meta}, path)
+    atomic_save({"kind": "options", "policy": policy.state_dict(), "objective": policy.net.objective, **meta}, path)
 
 
 def load_option_policy(path, device: torch.device | str = "cpu") -> OptionPolicy:

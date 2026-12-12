@@ -428,7 +428,9 @@ def main() -> None:
     steps_at_start, minutes_before = env_steps, (saved_state["minutes"] if saved_state is not None else 0.0)
 
     def save_state() -> None:
-        torch.save(
+        from cs2rl.sim.options import atomic_save
+
+        atomic_save(
             {
                 "policy": policy.state_dict(), "opt": opt.state_dict(), "update": update, "env_steps": env_steps, "league": league_states,
                 "ref": None if ref_policy is None else ref_policy.state_dict(), "baseline": baseline,

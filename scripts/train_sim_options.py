@@ -45,6 +45,7 @@ from cs2rl.sim.options import (
     EXTRA,
     OptionMember,
     OptionPolicy,
+    atomic_save,
     in_view_count,
     in_view_counts,
     load_option_policy,
@@ -192,8 +193,8 @@ def main() -> None:
         refresh_league()
 
     def save_state() -> None:
-        torch.save({"policy": policy.state_dict(), "opt": opt.state_dict(), "update": update, "env_steps": env_steps, "league": snaps,
-                    "minutes": minutes_before + (time.time() - start) / 60}, state_path)  # fmt: skip
+        atomic_save({"policy": policy.state_dict(), "opt": opt.state_dict(), "update": update, "env_steps": env_steps, "league": snaps,
+                     "minutes": minutes_before + (time.time() - start) / 60}, state_path)  # fmt: skip
         save_option_policy(
             out / "latest.pt", policy, obs_dim=env.obs_dim, obs_fingerprint=fingerprint, update=update, env_steps=env_steps, executor_version=args.executor_version
         )
