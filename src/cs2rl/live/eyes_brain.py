@@ -36,6 +36,9 @@ class PerceivedObsBridge(LiveObsBridge):
 
     `params` are the brain's own sim parameters (`(section, key) -> value`, as in its training
     config: e.g. the nav and aim hints), so the observation is built exactly as in training.
+    `perc_los_frac` drops a detection whose line from the eye is blocked before that fraction of its
+    estimated distance (Sim thread, 2026-12-12: phantom detections otherwise enter enemy memory and the
+    brain chases them; 0.6 leaves room for distance error and drops no real enemy).
     """
 
     def __init__(
@@ -46,6 +49,7 @@ class PerceivedObsBridge(LiveObsBridge):
         params: Mapping[tuple[str, str], float] | None = None,
         radar: bool = True,
         conf_min: float = 0.5,
+        perc_los_frac: float = 0.6,
         **kw,
     ) -> None:
         super().__init__(num_envs, max_players, **kw)
@@ -53,6 +57,7 @@ class PerceivedObsBridge(LiveObsBridge):
             self.core.set_param(section, key, float(value))
         self.core.set_param("sim", "obs_live_compat", 1.0)
         self.core.set_param("sim", "perceive", 1.0)
+        self.core.set_param("sim", "perc_los_frac", float(perc_los_frac))
         self.obs_dim = int(self.core.obs_dim)
         self._obs = np.zeros((self.num_envs, self.max_players, self.obs_dim), dtype=np.float32)
         self.radar = bool(radar)
