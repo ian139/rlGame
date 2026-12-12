@@ -27,6 +27,7 @@ import math
 import os
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -34,7 +35,7 @@ import pandas as pd
 import torch
 
 from cs2rl.data.pack import _encode_h264_mp4
-from cs2rl.data.perception_labels import body_points, project_offsets
+from cs2rl.data.perception_labels import body_points
 
 # Offsets from cs2.c types.h (f871e70 + patches), printed by a compiled offsetof() probe.
 PL = {"pos": 0, "yaw": 24, "pitch": 28, "punch_pitch": 32, "punch_yaw": 36, "duck": 48, "team": 80, "alive": 81,
@@ -146,63 +147,64 @@ def parse_states(raw: np.ndarray) -> dict[str, np.ndarray]:
     }
 
 
-def camera(st: dict[str, np.ndarray], i: int, c: int, w: int, h: int, fov: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """View and projection matrices (dataset layout) and eye for env i's controlled player c."""
-    duck = float(np.clip(st["duck"][i, c], 0.0, 1.0))
-    eye = st["pos"][i, c].astype(np.float64) + np.array([0.0, 0.0, EYE_STAND + (EYE_DUCK - EYE_STAND) * duck + st["eye_z"][i, c]])
-    yaw = math.radians(st["yaw"][i, c] + st["punch_yaw"][i, c] * VIEW_PUNCH)
-    pit = math.radians(st["pitch"][i, c] + st["punch_pitch"][i, c] * VIEW_PUNCH)
-    fwd = np.array([math.cos(pit) * math.cos(yaw), math.cos(pit) * math.sin(yaw), -math.sin(pit)])
-    right = np.array([math.sin(yaw), -math.cos(yaw), 0.0])
+def camera_basis(st: dict[str, np.ndarray], w: int, h: int, fov: float) -> dict[str, np.ndarray]:
+    """Per-env eye, right/up/forward basis and projection scales, as cs2.c's `setup_camera` builds them."""
+    n = st["pos"].shape[0]
+    c = st["controlled"].clip(0, MAX_P - 1)
+    ar = np.arange(n)
+    duck = np.clip(st["duck"][ar, c], 0.0, 1.0).astype(np.float64)
+    eye = st["pos"][ar, c].astype(np.float64)
+    eye[:, 2] += EYE_STAND + (EYE_DUCK - EYE_STAND) * duck + st["eye_z"][ar, c]
+    yaw = np.radians(st["yaw"][ar, c] + st["punch_yaw"][ar, c] * VIEW_PUNCH).astype(np.float64)
+    pit = np.radians(st["pitch"][ar, c] + st["punch_pitch"][ar, c] * VIEW_PUNCH).astype(np.float64)
+    fwd = np.stack([np.cos(pit) * np.cos(yaw), np.cos(pit) * np.sin(yaw), -np.sin(pit)], -1)
+    right = np.stack([np.sin(yaw), -np.cos(yaw), np.zeros_like(yaw)], -1)
     up = np.cross(right, fwd)
-    rot = np.stack([right, up, -fwd])
-    view = np.eye(4)
-    view[:3, :3] = rot
-    view[:3, 3] = -rot @ eye
-    tx = math.tan(math.radians(fov) / 2.0)
-    proj = np.zeros((4, 4))
-    proj[0, 0], proj[1, 1], proj[3, 2] = 1.0 / tx, (1.0 / tx) * w / h, -1.0
-    proj[2, 2], proj[2, 3] = -1.0, -8.0
-    return view, proj, eye
+    p00 = 1.0 / math.tan(math.radians(fov) / 2.0)
+    return {"eye": eye, "fwd": fwd, "right": right, "up": up, "p00": p00, "p11": p00 * w / h, "controlled": c}
 
 
-def label_frame(st, depth, i, w, h, fov, tol_abs: float, tol_rel: float) -> dict[str, np.ndarray]:
-    c = int(st["controlled"][i])
-    view, proj, eye = camera(st, i, c, w, h, fov)
-    pts = body_points(st["pos"][i].astype(np.float64), np.clip(st["duck"][i], 0, 1).astype(np.float64))  # (10, 3, 3)
-    o = project_offsets(view, proj, pts.reshape(-1, 3))
-    yaw, pitch = o["yaw_deg"].reshape(MAX_P, 3), o["pitch_deg"].reshape(MAX_P, 3)
-    frust = o["in_frustum"].reshape(MAX_P, 3)
-    dist = o["dist"].reshape(MAX_P, 3)
-    # Pixel of each point, then the depth test against cs2.c's own depth buffer.
-    u = 0.5 - np.tan(np.radians(np.nan_to_num(yaw))) * proj[0, 0] / 2.0
-    v = 0.5 + np.tan(np.radians(np.nan_to_num(pitch))) * proj[1, 1] / 2.0
-    px = np.clip((u * w).astype(int), 0, w - 1)
-    py = np.clip((v * h).astype(int), 0, h - 1)
-    d_buf = depth[i][py, px]
-    visible = frust & (d_buf >= dist - (tol_abs + tol_rel * dist))
-    near = frust & (np.abs(d_buf / np.maximum(dist, 1.0) - 1.0) < 0.3)
-    n_p = int(st["num_players"][i])
-    exists = (np.arange(MAX_P) < n_p) & st["alive"][i] & (np.arange(MAX_P) != c)
-    visible &= exists[:, None]
-    kind = np.where(visible.any(axis=1), visible.argmax(axis=1), -1).astype(np.int8)
+def label_batch(st: dict[str, np.ndarray], depth: np.ndarray, w: int, h: int, fov: float, tol_abs: float, tol_rel: float) -> dict[str, np.ndarray]:
+    """Per-env, per-slot labels for one step. `depth (n, h, w)` is cs2.c's camera-axis depth (inches)."""
+    n = st["pos"].shape[0]
+    cam = camera_basis(st, w, h, fov)
+    pts = body_points(st["pos"].astype(np.float64), np.clip(st["duck"], 0, 1).astype(np.float64))  # (n, 10, 3, 3)
+    d = pts - cam["eye"][:, None, None, :]
+    x = np.einsum("npkc,nc->npk", d, cam["right"])
+    y = np.einsum("npkc,nc->npk", d, cam["up"])
+    z = np.einsum("npkc,nc->npk", d, cam["fwd"])
+    front = z > 1e-3
+    zs = np.where(front, z, 1.0)
+    ndc_x, ndc_y = x / zs * cam["p00"], y / zs * cam["p11"]
+    frust = front & (np.abs(ndc_x) <= 1.0) & (np.abs(ndc_y) <= 1.0)
+    yaw = np.where(front, -np.degrees(np.arctan(x / zs)), np.nan)
+    pitch = np.where(front, -np.degrees(np.arctan(y / zs)), np.nan)
+    px = np.clip(((ndc_x + 1.0) * 0.5 * w).astype(np.int64), 0, w - 1)
+    py = np.clip(((1.0 - ndc_y) * 0.5 * h).astype(np.int64), 0, h - 1)
+    d_buf = depth[np.arange(n)[:, None, None], py, px]
+    visible = frust & (d_buf >= z - (tol_abs + tol_rel * z))
+    slot = np.arange(MAX_P)[None, :]
+    exists = (slot < st["num_players"][:, None]) & st["alive"] & (slot != cam["controlled"][:, None])
+    visible &= exists[:, :, None]
+    kind = np.where(visible.any(-1), visible.argmax(-1), -1).astype(np.int8)
     pick = np.where(kind >= 0, kind, 0)
-    ar = np.arange(MAX_P)
-    team_c = st["team"][i, c]
+    gn, gs = np.arange(n)[:, None], np.broadcast_to(slot, (n, MAX_P))
+    team_c = st["team"][np.arange(n), cam["controlled"]][:, None]
+    near = frust & (np.abs(d_buf / np.maximum(z, 1.0) - 1.0) < 0.3)
     return {
         "aim_clear": kind >= 0,
         "aim_kind": kind,
-        "aim_yaw": yaw[ar, pick].astype(np.float32),
-        "aim_pitch": pitch[ar, pick].astype(np.float32),
-        "aim_dist": dist[ar, pick].astype(np.float32),
-        "aim_height": (pts[ar, pick, 2] - eye[2]).astype(np.float32),
-        "in_view": (kind >= 0) & frust[ar, pick],
-        "is_enemy": exists & (st["team"][i] != team_c),
-        "is_teammate": exists & (st["team"][i] == team_c),
-        "p00": np.float32(proj[0, 0]),
-        "p11": np.float32(proj[1, 1]),
-        "ego_alive": bool(st["alive"][i, c]),
-        "depth_ratio": (d_buf / np.maximum(dist, 1.0))[near],
+        "aim_yaw": yaw[gn, gs, pick].astype(np.float32),
+        "aim_pitch": pitch[gn, gs, pick].astype(np.float32),
+        "aim_dist": np.linalg.norm(d, axis=-1)[gn, gs, pick].astype(np.float32),
+        "aim_height": (pts[gn, gs, pick, 2] - cam["eye"][:, None, 2]).astype(np.float32),
+        "in_view": (kind >= 0) & frust[gn, gs, pick],
+        "is_enemy": exists & (st["team"] != team_c),
+        "is_teammate": exists & (st["team"] == team_c),
+        "p00": np.full(n, cam["p00"], np.float32),
+        "p11": np.full(n, cam["p11"], np.float32),
+        "ego_alive": st["alive"][np.arange(n), cam["controlled"]],
+        "depth_ratio": (d_buf / np.maximum(z, 1.0))[near],
     }
 
 
@@ -269,6 +271,7 @@ def main() -> int:
     ap.add_argument("--height", type=int, default=252)
     ap.add_argument("--fov", type=float, default=FOV_16_9)
     ap.add_argument("--shard-windows", type=int, default=16)
+    ap.add_argument("--encode-threads", type=int, default=8)
     ap.add_argument("--warmup-steps", type=int, default=24)
     ap.add_argument("--depth-tol-abs", type=float, default=12.0)
     ap.add_argument("--depth-tol-rel", type=float, default=0.02)
@@ -305,14 +308,13 @@ def main() -> int:
             rgb, depth, raw = r.fetch()
             st = parse_states(raw)
             rgb_all[:, t] = rgb
-            for i in range(n):
-                lf = label_frame(st, depth, i, W, H, args.fov, args.depth_tol_abs, args.depth_tol_rel)
-                for k in lab:
-                    lab[k][i, t] = lf[k]
-                p00[i, t], p11[i, t] = lf["p00"], lf["p11"]
-                if rnd == 0:
-                    ratios.append(lf["depth_ratio"])
-                ok[i, t] = lf["ego_alive"] and not bool(st["scoped"][i, int(st["controlled"][i])])
+            lf = label_batch(st, depth, W, H, args.fov, args.depth_tol_abs, args.depth_tol_rel)
+            for k in lab:
+                lab[k][:, t] = lf[k]
+            p00[:, t], p11[:, t] = lf["p00"], lf["p11"]
+            if rnd == 0:
+                ratios.append(lf["depth_ratio"])
+            ok[:, t] = lf["ego_alive"] & ~st["scoped"][np.arange(n), st["controlled"].clip(0, MAX_P - 1)]
             smoke[:, t] = st["smoke_active"]
             ticks[:, t] = st["tick"] + 1
             r.step(ctl.act(st), args.ticks)
@@ -323,7 +325,9 @@ def main() -> int:
                 print(f"[cs2c_render] depth/point-distance near matches: n={len(rr)} p10/p50/p90 {np.quantile(rr, [0.1, 0.5, 0.9]).round(4).tolist()}", flush=True)
             if args.debug_png:
                 _debug_png(args.debug_png, rgb_all, lab, ok)
-        # Shards of `shard_windows` windows each.
+        # Shards of `shard_windows` windows each; H.264 encodes run on threads (libav releases the GIL).
+        pool = ThreadPoolExecutor(max_workers=args.encode_threads)
+        futures = []
         for s0 in range(0, n, args.shard_windows):
             idx = list(range(s0, min(n, s0 + args.shard_windows)))
             name = f"shard_{shard_i:05d}"
@@ -331,7 +335,7 @@ def main() -> int:
             sdir.mkdir(parents=True, exist_ok=True)
             k = len(idx)
             frames = rgb_all[idx].reshape(k * T, H, W, 3).transpose(0, 3, 1, 2)
-            _encode_h264_mp4(np.ascontiguousarray(frames), sdir / "rgb.mp4", fps=16, crf=24, preset="fast", gop_size=T)
+            futures.append(pool.submit(_encode_h264_mp4, np.ascontiguousarray(frames), sdir / "rgb.mp4", fps=16, crf=24, preset="fast", gop_size=T))
             inv = lab["in_view"][idx]
             ens = lab["is_enemy"][idx]
             sm = np.repeat(smoke[idx][..., None], MAX_P, axis=-1)
@@ -367,6 +371,9 @@ def main() -> int:
                     "start_frame": 0, "start_tick": int(ticks[i, 0]),
                 })
             shard_i += 1
+        for f in futures:
+            f.result()
+        pool.shutdown()
         print(f"[cs2c_render] round {rnd + 1}/{args.rounds}: {frames_done} frames, {frames_done / (time.time() - t0):.0f} fps incl. labels+encode", flush=True)
 
     man = pd.DataFrame(rows)
