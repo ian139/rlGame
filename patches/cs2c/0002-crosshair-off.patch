@@ -1,0 +1,51 @@
+diff --git a/src/renderer/raytracer.cu b/src/renderer/raytracer.cu
+index 1c970b7..0283a7e 100644
+--- a/src/renderer/raytracer.cu
++++ b/src/renderer/raytracer.cu
+@@ -584,7 +584,7 @@ render_kernel(RenderParams P, const CS2EnvState* __restrict__ envs, const CS2Cam
+     }
+ 
+     /* crosshair / hit marker (pixel-exact HUD overlay) */
+-    if (C.draw_vm) {
++    if (CS2_DRAW_CROSSHAIR && C.draw_vm) {
+         const int th = P.H >= 300 ? 2 : 1;
+         const int L = max(2, P.H / 36), gap = max(1, P.H / 100);
+         const int dx = px - P.W / 2, dy = py - P.H / 2;
+diff --git a/src/renderer/raytracer.h b/src/renderer/raytracer.h
+index e0d9705..80f5d37 100644
+--- a/src/renderer/raytracer.h
++++ b/src/renderer/raytracer.h
+@@ -1,4 +1,11 @@
+ #pragma once
++
++/* rlGame patch: the crosshair / hit-marker HUD overlay is off by default, matching rlGame live captures
++ * (cl_drawhud 0; crosshair 0). The viewmodel and scope overlay are unaffected. Build with
++ * -DCS2_DRAW_CROSSHAIR=1 to restore it. */
++#ifndef CS2_DRAW_CROSSHAIR
++#define CS2_DRAW_CROSSHAIR 0
++#endif
+ /* cs2sim Lane C: batched CUDA BVH2 raytracer (sm_120), Zero-Crutch V2.
+  *
+  * Conventions
+diff --git a/src/renderer/wavefront.cu b/src/renderer/wavefront.cu
+index fa3b9d8..ffbba6d 100644
+--- a/src/renderer/wavefront.cu
++++ b/src/renderer/wavefront.cu
+@@ -681,7 +681,7 @@ fast_shade_v4_kernel(RenderParams P, const FastEnvPrep* __restrict__ prep,
+     }
+ 
+     /* crosshair / hit marker (pixel-exact HUD overlay) */
+-    if (C.draw_vm) {
++    if (CS2_DRAW_CROSSHAIR && C.draw_vm) {
+         const int th = P.H >= 300 ? 2 : 1;
+         const int L = max(2, P.H / 36), gap = max(1, P.H / 100);
+         const int dx = px - P.W / 2, dy = py - P.H / 2;
+@@ -1165,7 +1165,7 @@ fast_shade_optix_kernel(RenderParams P, const FastEnvPrep* __restrict__ prep,
+     }
+ 
+     /* crosshair / hit marker (pixel-exact HUD overlay) */
+-    if (C.draw_vm) {
++    if (CS2_DRAW_CROSSHAIR && C.draw_vm) {
+         const int th = P.H >= 300 ? 2 : 1;
+         const int L = max(2, P.H / 36), gap = max(1, P.H / 100);
+         const int dx = px - P.W / 2, dy = py - P.H / 2;

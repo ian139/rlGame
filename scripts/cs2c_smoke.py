@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """cs2.c harness smoke test and throughput on one GPU (Unity A40), on the synthetic arena.
 
-1. Creates `CS2CVecEnv` (players and viewmodel off: the stub model pack has no real models).
-2. Sign check: one step turning +10 deg yaw and +5 deg pitch; the legal obs' own yaw/pitch must move by
-   the same signed amounts (our convention: yaw positive = left, pitch positive = down).
+1. Creates `CS2CVecEnv` (players and viewmodel on only with `--draw-players` and a real model pack).
+2. Sign check of cs2.c's raw action units: one step of delta_yaw +10, delta_pitch +5 must change the own
+   yaw by -10 (cs2.c turns right; `ActionMapper` negates our left-positive yaw) and pitch by +5 (down).
 3. Throughput, frames/s = envs x steps / s, for: env only; env + JPEG q50; env + JPEG + the v2 policy
    (DINOv2 encode of every frame, 16-frame temporal head, factorized sampling, action mapping).
 4. Saves a few frames as PNG for a visual check.
@@ -55,6 +55,7 @@ def main() -> None:
     ap.add_argument("--envs", type=int, nargs="+", default=[64, 256])
     ap.add_argument("--backends", nargs="+", default=["native", "cuda_fast"])
     ap.add_argument("--steps", type=int, default=50)
+    ap.add_argument("--draw-players", action="store_true", help="players and viewmodel on (needs a real model pack)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     out = Path(args.out)
@@ -73,14 +74,14 @@ def main() -> None:
     for backend in args.backends:
         for n in args.envs:
             cfg = CS2CEnvConfig(lib_path=args.lib, map_path=args.map, num_envs=n, backend=backend,
-                                draw_players=False, draw_viewmodel=False)  # fmt: skip
+                                draw_players=args.draw_players, draw_viewmodel=args.draw_players)  # fmt: skip
             env = CS2CVecEnv(cfg, device=dev)
             obs = env.reset(seed=1)
             rec: dict = {"backend": backend, "envs": n}
             # Sign check: one step of +10 deg yaw (left) and +5 deg pitch (down), standing still.
             y0, p0 = own_angles(obs["legal"].clone())
             a = torch.zeros((n, 6), device=dev)
-            a[:, 2], a[:, 3] = 10.0, 5.0
+            a[:, 2], a[:, 3] = 10.0, 5.0  # raw cs2.c units: delta_yaw +10 turns right, delta_pitch +5 down
             o = env.step(a)
             y1, p1 = own_angles(o["legal"])
             alive = o["done"] == 0
@@ -124,7 +125,7 @@ def main() -> None:
             env.close()
             torch.cuda.empty_cache()
     ok = all(math.isfinite(r["sign_dyaw_median"]) for r in report["runs"])
-    report["signs_ok"] = ok and all(abs(r["sign_dyaw_median"] - 10.0) < 1.0 and abs(r["sign_dpitch_median"] - 5.0) < 1.0 for r in report["runs"])
+    report["signs_ok"] = ok and all(abs(r["sign_dyaw_median"] + 10.0) < 1.0 and abs(r["sign_dpitch_median"] - 5.0) < 1.0 for r in report["runs"])
     (out / "smoke.json").write_text(json.dumps(report, indent=1))
     print(json.dumps({"signs_ok": report["signs_ok"]}))
 

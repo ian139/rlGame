@@ -21,11 +21,18 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
+
+from cs2rl.live.scenarios import CombatScenario
 
 LEGAL_OBS_DIM = 16
 PRIV_OBS_DIM = 32
 FOV_16_9 = 106.260205  # CS2_DEFAULT_FOV_16_9: 90 deg at 4:3, Hor+ to 16:9
+# Mode-5 bot skill calibrated to our live easy (difficulty 0) bots on eval set v2.1 (2026-12-12,
+# v2, de_dust2, 384 episodes per setting): react 64-112 ticks, aim gain 0.15, aim noise x2.5, no grenades.
+# v2 then dies 0.71 / kills 0.31 / deals 40 damage per episode in cs2.c vs 0.60 / 0.24 / 37 live.
+LIVE_EASY_BOT_SKILL = (64, 112, 0.15, 2.5, False)
 
 
 @dataclass(frozen=True)
@@ -60,6 +67,40 @@ def _bind(lib: ctypes.CDLL) -> None:
     lib.cs2_wm_legal_obs_dim.restype = ci
     lib.cs2_wm_priv_obs_dim.restype = ci
     lib.cs2_wm_api_version.restype = ci
+    lib.cs2_wm_env_state_bytes.restype = ci
+    if hasattr(lib, "cs2_wm_set_scenarios"):  # rlGame patch 0003
+        lib.cs2_wm_set_scenarios.argtypes = [vp, vp, vp, ci, ci, cu32, cu64]
+        lib.cs2_wm_set_bot_skill.argtypes = [vp, ci, ci, ctypes.c_float, ctypes.c_float, ci]
+    lib.cs2_wm_env_states_ptr.restype = vp
+    lib.cs2_wm_env_states_ptr.argtypes = [vp]
+
+
+def _cudart() -> ctypes.CDLL:
+    """The CUDA runtime torch already loaded (for copying cs2.c's device-side env states)."""
+    lib = ctypes.CDLL("libcudart.so.12")
+    lib.cudaMemcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    lib.cudaMemcpy.restype = ctypes.c_int
+    return lib
+
+
+def scenario_table(scenarios: list[CombatScenario], ticks_per_step: int = 4) -> tuple[np.ndarray, np.ndarray]:
+    """cs2.c mode-5 spawn table from our live scenarios (patch 0003).
+
+    Returns `spawns` float32 `[S, P, 6]` = team (0 T, 1 CT), x, y, z, yaw, pitch, with slot 0 the agent
+    (its team's first spawn), then its teammates, then the enemies, each in listed order; and `meta`
+    int32 `[S, 2]` = players, round length in 64 Hz ticks (`max_steps * ticks_per_step`).
+    """
+    p = max(len(sc.spawns) for sc in scenarios)
+    spawns = np.zeros((len(scenarios), p, 6), dtype=np.float32)
+    meta = np.zeros((len(scenarios), 2), dtype=np.int32)
+    for i, sc in enumerate(scenarios):
+        ego = next(k for k, sp in enumerate(sc.spawns) if sp.team == sc.ego_team)
+        order = [sc.spawns[ego]] + [sp for k, sp in enumerate(sc.spawns) if k != ego and sp.team == sc.ego_team]
+        order += [sp for sp in sc.spawns if sp.team != sc.ego_team]
+        for k, sp in enumerate(order):
+            spawns[i, k] = (1.0 if sp.team == "CT" else 0.0, *sp.pos, sp.yaw, sp.pitch)
+        meta[i] = (len(order), int(sc.max_steps) * int(ticks_per_step))
+    return spawns, meta
 
 
 def render_yaml(cfg: CS2CEnvConfig) -> str:
@@ -126,18 +167,56 @@ class CS2CVecEnv:
         self._check(self.lib.cs2_wm_render_into(self.handle, self.rgb.data_ptr(), None, s), "render_into")
         return {"rgb": self.rgb, "legal": self.legal, "priv": self.priv}
 
-    def step(self, actions: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Apply float32 `[N, 6]` actions on the device; the returned tensors are reused each step."""
+    def step(self, actions: torch.Tensor, *, auto_reset: bool = True) -> dict[str, torch.Tensor]:
+        """Apply float32 `[N, 6]` actions on the device; the returned tensors are reused each step.
+
+        With `auto_reset=False` finished envs stay done (reward 0) until `reset`, so their final
+        state can be read with `read_states` (evaluation in waves).
+        """
         a = actions.to(self.device, torch.float32).contiguous()
         if a.shape != (self.n, 6):
             raise ValueError(f"actions must be [{self.n}, 6], got {tuple(a.shape)}")
         rc = self.lib.cs2_wm_step_continuous_into(
-            self.handle, a.data_ptr(), int(self.cfg.ticks_per_step), 1,
+            self.handle, a.data_ptr(), int(self.cfg.ticks_per_step), int(auto_reset),
             self.rgb.data_ptr(), None, self.legal.data_ptr(), self.priv.data_ptr(),
             self.reward.data_ptr(), self.done.data_ptr(), self._stream(),
         )  # fmt: skip
         self._check(rc, "step_continuous_into")
         return {"rgb": self.rgb, "legal": self.legal, "priv": self.priv, "reward": self.reward, "done": self.done}
+
+    def set_scenarios(
+        self,
+        scenarios: list[CombatScenario],
+        seed: int = 0,
+        bot_skill: tuple[int, int, float, float, bool] = LIVE_EASY_BOT_SKILL,
+    ) -> None:
+        """Switch every env to cs2.c mode 5 with these scenarios and bot skill (patch 0003) and reset them."""
+        if not hasattr(self.lib, "cs2_wm_set_scenarios"):
+            raise RuntimeError("this libcs2 build has no cs2_wm_set_scenarios (needs patches/cs2c/0003)")
+        self.set_bot_skill(*bot_skill)
+        spawns, meta = scenario_table(scenarios, self.cfg.ticks_per_step)
+        spawns, meta = np.ascontiguousarray(spawns), np.ascontiguousarray(meta)
+        rc = self.lib.cs2_wm_set_scenarios(self.handle, spawns.ctypes.data, meta.ctypes.data, spawns.shape[0],
+                                           spawns.shape[1], int(seed), self._stream())  # fmt: skip
+        self._check(rc, "set_scenarios")
+
+    def set_bot_skill(self, react_min: int, react_max: int, aim_gain: float, jitter_scale: float, grenades: bool) -> None:
+        """Mode-5 bot skill (patch 0003), from the next reset: reaction ticks in [react_min, react_max],
+        aim gain per tick (upstream 0.35), aim-noise scale (upstream 1), grenades on/off."""
+        rc = self.lib.cs2_wm_set_bot_skill(self.handle, int(react_min), int(react_max), float(aim_gain),
+                                           float(jitter_scale), int(bool(grenades)))  # fmt: skip
+        self._check(rc, "set_bot_skill")
+
+    def read_states(self) -> bytes:
+        """Raw `CS2EnvState` array (`num_envs * cs2_wm_env_state_bytes()` bytes), copied to the host."""
+        n_bytes = self.n * int(self.lib.cs2_wm_env_state_bytes())
+        ptr = self.lib.cs2_wm_env_states_ptr(self.handle)
+        torch.cuda.synchronize(self.device)
+        buf = ctypes.create_string_buffer(n_bytes)
+        rc = _cudart().cudaMemcpy(buf, ctypes.c_void_p(ptr), ctypes.c_size_t(n_bytes), 2)  # device -> host
+        if rc != 0:
+            raise RuntimeError(f"cudaMemcpy of env states failed ({rc})")
+        return buf.raw
 
     def close(self) -> None:
         if self.handle:

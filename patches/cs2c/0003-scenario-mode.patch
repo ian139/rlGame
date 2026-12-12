@@ -1,0 +1,240 @@
+diff --git a/src/engine/cs2.cu b/src/engine/cs2.cu
+index e7e9150..d2d443e 100644
+--- a/src/engine/cs2.cu
++++ b/src/engine/cs2.cu
+@@ -80,6 +80,9 @@ CS2WM_EXPORT void cs2_wm_destroy(void* handle) {
+     cudaDeviceSynchronize();
+     cudaFree(w->d_envs);
+     cudaFree(w->d_acts);
++    cudaFree((void*)w->dmap.scen_spawns);
++    cudaFree((void*)w->dmap.scen_meta);
++    w->dmap.scen_spawns = NULL; w->dmap.scen_meta = NULL; w->dmap.num_scen = 0;
+     cs2_map_free_gpu(&w->dmap);
+     cs2_map_free_host(&w->hmap);
+     free(w);
+@@ -124,6 +127,56 @@ CS2WM_EXPORT void* cs2_wm_create(const char* cs2map_path, int num_envs, int widt
+     return w;
+ }
+ 
++/* rlGame patch: scenario spawn table (mode 5). */
++CS2WM_EXPORT int cs2_wm_set_scenarios(void* handle, const float* spawns_host, const int32_t* meta_host, int num_scen,
++                                      int max_players, uint32_t seed, uint64_t stream_ptr) {
++    CS2WM* w = (CS2WM*)handle;
++    if (!w || !spawns_host || !meta_host || num_scen <= 0 || max_players <= 0 || max_players > CS2_MAX_PLAYERS)
++        return set_err(-1, "cs2_wm_set_scenarios: invalid arguments");
++    for (int s = 0; s < num_scen; ++s)
++        if (meta_host[s * 2] < 1 || meta_host[s * 2] > max_players || meta_host[s * 2 + 1] < 1)
++            return set_err(-1, "cs2_wm_set_scenarios: bad scenario meta");
++    const size_t sb = (size_t)num_scen * max_players * 6 * sizeof(float), mb = (size_t)num_scen * 2 * sizeof(int32_t);
++    float* ds = NULL;
++    int32_t* dm = NULL;
++    int e = (int)cudaMalloc((void**)&ds, sb);
++    if (!e) e = (int)cudaMalloc((void**)&dm, mb);
++    if (!e) e = (int)cudaMemcpy(ds, spawns_host, sb, cudaMemcpyHostToDevice);
++    if (!e) e = (int)cudaMemcpy(dm, meta_host, mb, cudaMemcpyHostToDevice);
++    if (e) { cudaFree(ds); cudaFree(dm); return set_err(e, "cs2_wm_set_scenarios: upload"); }
++    cudaDeviceSynchronize();
++    cudaFree((void*)w->dmap.scen_spawns);
++    cudaFree((void*)w->dmap.scen_meta);
++    w->dmap.scen_spawns = ds;
++    w->dmap.scen_meta = dm;
++    w->dmap.num_scen = num_scen;
++    w->dmap.scen_max_players = max_players;
++    if (w->dmap.bot_aim_gain <= 0.0f) {   /* upstream 1v1 bots until cs2_wm_set_bot_skill */
++        w->dmap.bot_react_min = 20; w->dmap.bot_react_span = 16; w->dmap.bot_aim_gain = 0.35f;
++        w->dmap.bot_jitter_scale = 1.0f; w->dmap.scen_grenades = 1;
++    }
++    w->mode = 5;
++    w->seed = seed;
++    e = cs2_sim_reset_gpu(w->d_envs, w->num_envs, &w->dmap, seed, 5, S(stream_ptr));
++    return e ? set_err(e, "cs2_wm_set_scenarios: reset") : 0;
++}
++
++CS2WM_EXPORT int cs2_wm_set_bot_skill(void* handle, int react_min_ticks, int react_max_ticks, float aim_gain,
++                                      float jitter_scale, int grenades) {
++    CS2WM* w = (CS2WM*)handle;
++    /* react_max <= 127: the bot reaction counter lives in 7 bits (cs2_bot_set_react saturates at 127),
++     * so a longer draw would mean a bot that never fires. */
++    if (!w || react_min_ticks < 0 || react_max_ticks < react_min_ticks || react_max_ticks > 127 || !(aim_gain > 0.0f) || aim_gain > 1.0f ||
++        jitter_scale < 0.0f)
++        return set_err(-1, "cs2_wm_set_bot_skill: invalid arguments");
++    w->dmap.bot_react_min = react_min_ticks;
++    w->dmap.bot_react_span = react_max_ticks - react_min_ticks;
++    w->dmap.bot_aim_gain = aim_gain;
++    w->dmap.bot_jitter_scale = jitter_scale;
++    w->dmap.scen_grenades = grenades ? 1 : 0;
++    return 0;
++}
++
+ CS2WM_EXPORT int cs2_wm_reset(void* handle, uint32_t seed, uint64_t stream_ptr) {
+     CS2WM* w = (CS2WM*)handle;
+     if (!w) return -1;
+diff --git a/src/engine/cs2.h b/src/engine/cs2.h
+index cdec245..1ffb20e 100644
+--- a/src/engine/cs2.h
++++ b/src/engine/cs2.h
+@@ -40,6 +40,19 @@ int   cs2_wm_step_discrete_into(void* handle, const void* d_act_i32, int ticks_p
+                                 void* d_rgb_u8, void* d_depth_u16, void* d_legal_obs_f32, void* d_priv_obs_f32,
+                                 void* d_rewards_f32, void* d_dones_u8, uint64_t stream_ptr);
+ 
++/* rlGame patch: switch every env to mode 5 (scenario) with this spawn table and reset them.
++ * spawns_host: float [num_scen, max_players, 6] = team (0 T, 1 CT), x, y, z, yaw, pitch; slot 0 = agent.
++ * meta_host: int32 [num_scen, 2] = players in the scenario (<= max_players), round length in ticks. */
++int   cs2_wm_set_scenarios(void* handle, const float* spawns_host, const int32_t* meta_host, int num_scen,
++                           int max_players, uint32_t seed, uint64_t stream_ptr);
++
++/* rlGame patch: mode-5 bot skill. Reaction (ticks of sight before a bot may fire) is drawn in
++ * [react_min_ticks, react_max_ticks] (max 127: the counter is 7 bits) per episode and bot; aim_gain is the per-tick fraction of the aim
++ * error corrected (upstream 0.35); jitter_scale multiplies the 1v1 per-tick aim noise (upstream 1);
++ * grenades: 1 = everyone spawns with HE/flash/smoke/molotov (upstream), 0 = none. Applies from the next reset. */
++int   cs2_wm_set_bot_skill(void* handle, int react_min_ticks, int react_max_ticks, float aim_gain, float jitter_scale,
++                           int grenades);
++
+ void  cs2_wm_get_map_info(void* handle, int* out_phys_tris, int* out_vis_tris, int* out_textures);
+ int   cs2_wm_get_map_info_v2(void* handle, int* out_i32, char* out_name);
+ int   cs2_wm_num_envs(void* handle);
+diff --git a/src/engine/types.h b/src/engine/types.h
+index 1d756df..774520b 100644
+--- a/src/engine/types.h
++++ b/src/engine/types.h
+@@ -597,6 +597,21 @@ typedef struct {
+ 
+     void*                file_buf;
+     uint64_t             file_size;
++
++    /* rlGame patch: scenario spawn table for mode 5 (device pointers; set by cs2_wm_set_scenarios).
++     * scen_spawns [num_scen, scen_max_players, 6] = team (0 T, 1 CT), x, y, z, yaw, pitch; slot 0 is the agent.
++     * scen_meta [num_scen, 2] = players in the scenario, round length in ticks. */
++    const float*         scen_spawns;
++    const int32_t*       scen_meta;
++    int32_t              num_scen;
++    int32_t              scen_max_players;
++    /* Mode-5 bot skill (cs2_wm_set_bot_skill): reaction ticks in [react_min, react_min + react_span],
++     * aim gain per tick, aim-noise scale, and whether players spawn with grenades. */
++    int32_t              bot_react_min;
++    int32_t              bot_react_span;
++    float                bot_aim_gain;
++    float                bot_jitter_scale;
++    int32_t              scen_grenades;
+ } CS2Map;
+ 
+ /* =========================================================================
+@@ -783,7 +798,7 @@ typedef struct {
+     float tracer_start[3];
+     float tracer_end[3];
+     uint8_t tracer_ttl;
+-    uint8_t mode;           /* 0=duel_1v1, 1=skirmish_2v2, 2=comp_5v5, 3=free_roam, 4=fullmap_1v1 */
++    uint8_t mode;           /* 0=duel_1v1, 1=skirmish_2v2, 2=comp_5v5, 3=free_roam, 4=fullmap_1v1, 5=scenario (rlGame patch) */
+     uint16_t pad1;
+ 
+     CS2Grenade    grenades[CS2_MAX_GRENADES];
+@@ -793,6 +808,11 @@ typedef struct {
+     CS2DynEntity  dyn_ents[CS2_MAX_DYN_ENTS];
+     uint8_t       num_dyn_ents;
+     uint8_t       pad_dyn[3];
++    /* rlGame patch: mode-5 bot skill, copied at reset from the table in CS2Map.bot_* */
++    int32_t       bot_react_min;
++    int32_t       bot_react_span;
++    float         bot_aim_gain;
++    float         bot_jitter_scale;
+ } CS2EnvState;
+ 
+ /* Legal & Privileged Observation Dimensions */
+diff --git a/src/game/bots.cuh b/src/game/bots.cuh
+index 5f9c13c..b01defa 100644
+--- a/src/game/bots.cuh
++++ b/src/game/bots.cuh
+@@ -11,11 +11,13 @@ CS2_FN float cs2_probe(const CS2Map* map, CS2V3 o, float yaw_deg, float maxd) {
+     return cs2_phys_raycast(map, o3, d3, maxd, &t, n, &sf) >= 0 ? t : maxd;
+ }
+ 
+-/* Visible ticks before a bot may fire. 1v1 modes (0 duel, 4 full-map): 20..36 ticks (0.31..0.56 s),
++/* Visible ticks before a bot may fire. 1v1 modes (0 duel, 4 full-map) and 5 scenario (rlGame patch): 20..36 ticks (0.31..0.56 s),
+  * deterministic per episode/player, so a learning pixel policy gets a few decisions to react; others: 12. */
+ CS2_FN int cs2_bot_reaction_ticks(const CS2EnvState* env, int i) {
+-    if (env->mode != 0 && env->mode != 4) return 12;
+-    return 20 + (int)(cs2_hash_u32(env->ep_count * 0x9E3779B1u + (uint32_t)i * 0x85EBCA6Bu) % 17u);
++    if (env->mode != 0 && env->mode != 4 && env->mode != 5) return 12;
++    const uint32_t h = cs2_hash_u32(env->ep_count * 0x9E3779B1u + (uint32_t)i * 0x85EBCA6Bu);
++    if (env->mode == 5) return env->bot_react_min + (int)(h % (uint32_t)(env->bot_react_span + 1));
++    return 20 + (int)(h % 17u);
+ }
+ /* Bomb-objective modes: 2 comp_5v5, 4 fullmap_1v1. */
+ CS2_FN int cs2_mode_objective(int mode) { return mode == 2 || mode == 4; }
+@@ -45,7 +47,7 @@ CS2_FN void cs2_bot_decide(CS2EnvState* env, int i, const CS2Map* map, CS2Action
+     if (!p->alive) return;
+     const CS2WeaponSpec* w = cs2_weapon_spec(p->weapon_id);
+     const int objective = cs2_mode_objective(env->mode);
+-    const int duelish = env->mode == 0 || env->mode == 4;
++    const int duelish = env->mode == 0 || env->mode == 4 || env->mode == 5;
+     float dist;
+     int e = cs2_nearest_enemy(env, i, &dist);
+     CS2V3 eye = cs2_eye_pos(p);
+@@ -84,8 +86,10 @@ CS2_FN void cs2_bot_decide(CS2EnvState* env, int i, const CS2Map* map, CS2Action
+         float ep = dp - (p->pitch + p->aim_punch_pitch * CS2_BULLET_RECOIL_SCALE);
+         /* 1v1 bots carry extra per-tick aim noise (hand shake) on top of the base jitter */
+         float jy = duelish ? 1.2f : 0.35f, jp = duelish ? 0.8f : 0.25f;
+-        float sy = cs2_clampf(ey * 0.35f, -15.0f, 15.0f) + cs2_rng_range(rng, -jy, jy);
+-        float spt = cs2_clampf(ep * 0.35f, -10.0f, 10.0f) + cs2_rng_range(rng, -jp, jp);
++        float gain = 0.35f;
++        if (env->mode == 5) { jy *= env->bot_jitter_scale; jp *= env->bot_jitter_scale; gain = env->bot_aim_gain; }
++        float sy = cs2_clampf(ey * gain, -15.0f, 15.0f) + cs2_rng_range(rng, -jy, jy);
++        float spt = cs2_clampf(ep * gain, -10.0f, 10.0f) + cs2_rng_range(rng, -jp, jp);
+         out->delta_yaw = -sy;
+         out->delta_pitch = spt;
+         float tol = 1.5f + 400.0f / (dist + 100.0f);
+diff --git a/src/game/tick.cuh b/src/game/tick.cuh
+index e0e6726..9723283 100644
+--- a/src/game/tick.cuh
++++ b/src/game/tick.cuh
+@@ -168,14 +168,15 @@ CS2_FN float cs2_yaw_to(const float* a, const float* b) {
+     return cs2_atan2f(b[1] - a[1], b[0] - a[0]) * CS2_RAD2DEG;
+ }
+ 
+-/* Reset one env. mode: 0 duel_1v1, 1 skirmish_2v2, 2 comp_5v5, 3 free_roam, 4 fullmap_1v1. */
++/* Reset one env. mode: 0 duel_1v1, 1 skirmish_2v2, 2 comp_5v5, 3 free_roam, 4 fullmap_1v1,
++ * 5 scenario (rlGame patch: spawns and round length from map->scen_*, elimination only). */
+ CS2_FN void cs2_env_reset(CS2EnvState* env, const CS2Map* map, uint32_t seed, uint8_t mode) {
+     uint32_t ep = env->ep_count;
+     memset(env, 0, sizeof(CS2EnvState));
+     env->ep_count = ep;
+     env->rng_state = cs2_hash_u32(seed ^ 0x9E3779B9u);
+     uint32_t* rng = &env->rng_state;
+-    env->mode = mode > 4 ? 3 : mode;
++    env->mode = mode > 5 ? 3 : mode;
+     env->controlled_idx = 0;
+     env->bomb_site = (uint8_t)(cs2_rng_u32(rng) & 1u);
+     int agent_team = 0;
+@@ -224,6 +225,23 @@ CS2_FN void cs2_env_reset(CS2EnvState* env, const CS2Map* map, uint32_t seed, ui
+             cs2_spawn_point(map, team[k], k < h ? k : k - h, team[k] == 0 ? off_t : off_ct, rng, pos[k], &yaw[k]);
+         }
+         env->max_ticks = 115 * CS2_TICK_RATE;
++    } else if (env->mode == 5 && map->num_scen > 0) {
++        const int s = (int)(cs2_rng_u32(rng) % (uint32_t)map->num_scen);
++        np = map->scen_meta[s * 2 + 0];
++        if (np > CS2_MAX_PLAYERS) np = CS2_MAX_PLAYERS;
++        if (np > map->scen_max_players) np = map->scen_max_players;
++        for (int k = 0; k < np; ++k) {
++            const float* row = map->scen_spawns + ((size_t)s * map->scen_max_players + k) * 6;
++            team[k] = row[0] > 0.5f ? 1 : 0;
++            pos[k][0] = row[1]; pos[k][1] = row[2]; pos[k][2] = row[3];
++            yaw[k] = row[4];
++            pitch[k] = row[5];
++        }
++        env->max_ticks = map->scen_meta[s * 2 + 1];
++        env->bot_react_min = map->bot_react_min;
++        env->bot_react_span = map->bot_react_span;
++        env->bot_aim_gain = map->bot_aim_gain;
++        env->bot_jitter_scale = map->bot_jitter_scale;
+     } else {
+         np = 1;
+         team[0] = (int)(cs2_rng_u32(rng) & 1u);
+@@ -240,7 +258,7 @@ CS2_FN void cs2_env_reset(CS2EnvState* env, const CS2Map* map, uint32_t seed, ui
+         cs2_spawn_player(&env->players[k], team[k], pos[k], yaw[k], wid, k == 0 ? 0 : 1);
+         CS2PlayerState* p = &env->players[k];
+         p->pitch = pitch[k];
+-        if (env->mode != 3) { p->he_count = 1; p->flash_count = 1; p->smoke_count = 1; p->molotov_count = 1; }
++        if (env->mode != 3 && (env->mode != 5 || map->scen_grenades)) { p->he_count = 1; p->flash_count = 1; p->smoke_count = 1; p->molotov_count = 1; }
+         /* bit 0: T -> the round's bomb site; CT -> alternate defended sites by index */
+         p->nav_goal_site = (uint8_t)(team[k] == 0 ? (env->bomb_site & 1u) : ((uint32_t)k & 1u));
+         if (cs2_categorize(map, v3_ld(p->pos), v3_ld(p->vel), CS2_PLAYER_STAND_H)) p->flags |= CS2_FL_ONGROUND;

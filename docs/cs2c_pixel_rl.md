@@ -8,6 +8,7 @@ runs on the zero-VPK synthetic arena.
 
 | Piece | Where |
 |---|---|
+| Real de_dust2 `.cs2map` + model pack (export + bake steps) | `tools/cs2c/EXPORT.md`; built files on Unity in `$WS/cs2c_assets/cache/`; render check `scripts/cs2c_render_sample.py` |
 | Synthetic arena as files the C API loads (`.cs2map` + stub model pack) | `tools/cs2c/export_synthetic_arena.cpp`; built files on Unity in `$WS/cs2c_rl/arena/` |
 | Batched env over `libcs2.so` (ctypes, torch CUDA buffers, current stream) | `src/cs2rl/cs2c/env.py` (`CS2CVecEnv`) |
 | Policy action -> cs2.c `[N, 6]` rows | `src/cs2rl/cs2c/actions.py` (`ActionMapper`) |
@@ -42,6 +43,82 @@ JPEG q50 before the policy.
 7. **Observations**: legal obs is 16 floats (own state only), privileged obs 32 (adds nearest-enemy
    geometry); there is no per-player or team vector, so the critic uses the 32-dim privileged obs.
 
+Patches (`patches/cs2c/`, applied in order by `tools/cs2c/apply_patches.sh` before `make`):
+- `0001-bullet-recoil-scale-1.75.patch`: bullets and bot recoil compensation use aim punch × 1.75 (live fit).
+- `0002-crosshair-off.patch`: no crosshair / hit-marker overlay (`CS2_DRAW_CROSSHAIR` 0), matching live
+  captures (`cl_drawhud 0; crosshair 0`); the viewmodel and scope overlay stay. Upstream ties the
+  crosshair to `draw_viewmodel`.
+- `0003-scenario-mode.patch`: mode 5 "scenario": `cs2_wm_set_scenarios(handle, spawns, meta, n, max_players, seed, stream)`
+  sets a spawn table (team, x, y, z, yaw, pitch per slot, agent in slot 0; players and round ticks per
+  scenario), switches every env to mode 5 and resets. Elimination only; bots use the 1v1 rules
+  (20-36-tick reactions, hand-shake aim noise) and hunt the nearest enemy over the nav mesh.
+  `CS2CVecEnv.set_scenarios(list[CombatScenario])` builds the table from our live scenarios.
+
+Mode choice (2026-12-12, v2 on de_dust2, A40, eval decoder, 256 episodes per mode,
+`scripts/cs2c_episode_eval.py`): mode 0 duel ends in 0.75 s median with the enemy in sight at spawn every
+time (v2 win 37.5%, damage 51); modes 4 (full-map 1v1) and 2 (5v5, agent T) time out at 115 s with v2
+never finding the enemy (damage ~0). Live v2 vs easy bots on eval set v2.1: 7-9 s rounds, 17-22% wins,
+30-52 damage. None matches, hence mode 5 with the v2.1 spawns.
+
+Mode 5 bot calibration (v2.1 spawns, de_dust2, L40S, 384 episodes per setting; live = v2 vs easy bots, mean
+of 5 Dec 11 evals: died 0.60, kills 0.24, damage 37, win 0.19, 119 steps). Upstream bots (20-36 ticks,
+gain 0.35, grenades): died 0.82, kills 0.05, damage 14. The reaction counter is 7 bits (saturates at
+127 ticks): longer draws make bots that never fire, so `cs2_wm_set_bot_skill` rejects react_max > 127.
+Chosen (`LIVE_EASY_BOT_SKILL`): react 64-112, gain 0.15, noise x2.5, no grenades -> died 0.71, kills
+0.31, damage 40, win 0.29, mean 58 steps. Known gaps: v2 kills with less damage in cs2.c, wins more (bot
+teammates in the multi-player scenarios), and episodes are about half as long as live.
+
+Visual check (2026-12-12, patched p0002 build on de_dust2): crosshair gone; map, players and viewmodel render; the orange arc seen in some frames is cs2.c's bullet tracer, which live also draws (`r_drawtracers_firstperson 1`), so it stays.
+
+## Plan for long training (not started: waits for the coordinator to confirm the transfer gate)
+
+Why an anchor: the Data thread's transfer gate (preliminary, 2026-12-12) found that perception trained on
+real + cs2.c frames beats real only (recall at 0.3: 0.37-0.40 -> 0.51-0.52 at the same false-positive
+rate), but cs2.c-only training gives ~15x the false positives on real frames (0.24 per no-enemy frame,
+0.52 per teammate-only frame). A pixel policy trained only in cs2.c would likely fire at non-enemies in
+real CS2. So real frames constrain the policy from the first update.
+
+1. **Real-frame anchor in every PPO update** (`scripts/train_cs2c_ppo.py`, to build):
+   - Anchor set: our saved live chunks (`runs/dagger_store_fl1/chunks`, 158k frames, plus the overfit-gate
+     store and future sessions' chunks), held-out split as in the offline retrains (updates >= 70 and
+     the gate store never trained on). Each sample is a 16-frame window, as the policy reads it.
+   - Loss 1, distillation: forward KL(pi_v2 || pi) on real windows, all heads, enemy-visible and no-enemy
+     windows alike (v2 is sane on real frames: blind fire 0.015, zero-yaw on 93% of no-enemy steps).
+     Weight lambda_kl starts at 0.5 x the PPO loss scale; tuned so the gates below hold.
+   - Loss 2, no blind fire: BCE(fire, 0) on real windows whose last frame has no enemy in view
+     (`aux_enemy_los` == 0; `gt_players` once chunks carry it) and on teammate-only frames
+     (`aux_teammate_vis` == 1 and no enemy), weight lambda_nf.
+   - Not the stored teacher labels: the fl1 labels come from the v2-rules teacher whose no-enemy sweeps
+     made runs 2-3 spin live (2026-12-11).
+   - Cost: the backbone is frozen, so DINOv2 frame features of the anchor set are computed once and cached
+     (~158k x d_model fp16); the anchor adds only temporal-head passes, a few % of an update.
+   - One frame path everywhere: the anchor windows, cs2.c frames and live use the same processing for
+     the base checkpoint (JPEG q50 for human-data bases, none for v2), so the policy never sees a mix.
+2. **cs2.c side**: mode 5 on eval set v2.1 spawns with the calibrated bots (`LIVE_EASY_BOT_SKILL`),
+   visual randomisation on, PPO from v2 with the fixes above (eval-mode updates, fp32 head).
+3. **Offline gates before any live test** (script to build, extending `scripts/dagger_student_diag.py`), on
+   held-out real chunks, against v2 on the same frames:
+   - fire rate on no-enemy frames <= 1.5x v2's (v2 ~0.015);
+   - fire rate on teammate-only frames <= 1.5x v2's;
+   - share of no-enemy steps with an expected turn > 5 deg <= v2's + 0.05 (the spin check);
+   - enemy-visible aim error and fire F1 not worse than v2's (`dagger_student_diag` metrics);
+   - cs2.c mode-5 eval (`scripts/cs2c_episode_eval.py`) better than v2's (died 0.71, damage 40).
+   Checkpoints every N updates go through the first three; a run stops when they fail twice in a row.
+4. **Live check** (stage 5, needs the user's budget): `eval_ab` of the best gated checkpoint vs v2.
+
+Built (2026-12-12): `scripts/cs2c_anchor_cache.py` + `src/cs2rl/cs2c/anchor.py` (caches on the Mac in
+`runs/cs2c_anchor/`, on Unity in `$WS/cs2c_rl/anchor/`: train 143,655 target steps from fl1 updates < 70;
+held out 14,096 from updates >= 70 and the gate store; the corrupt u0074 chunk skipped), the anchor
+losses in `scripts/train_cs2c_ppo.py` (`--anchor-cache --anchor-kl --anchor-nofire`), and
+`scripts/cs2c_real_gate.py`. Short test (L40S, mode 5, de_dust2, lr 1e-4 to provoke drift, 30 updates of
+4,096 frames; held-out real gates; v2: blind fire 0.007, teammate-only fire 0.050): without the anchor,
+blind fire rose to 0.034 / 0.052 / 0.054 and teammate-only fire to 0.13 / 0.18 / 0.20 at updates
+10 / 20 / 30 (all fail; aim also fails at 30); with KL 1.0 + no-fire 1.0, blind fire stayed at
+0.001-0.002 and teammate-only fire at 0.025-0.039 with aim unchanged (all pass). Cost: the cs2.c return
+rose more slowly with the anchor (episode return 0.94 vs 2.09 at update 30), so the long run tunes
+the weights against the gates.
+
 Build note: cs2.c's Makefile hardcodes `NVCC ?= /usr/local/cuda/bin/nvcc`; on Unity build with
 `module load cuda/12.8` and `make NVCC=$(command -v nvcc)` on an A40/A100/L40S/H100 node
 (`gpu-preempt-highvram,gpu-highvram`). The Data thread owns the build in `$WS/cs2.c`.
+The Makefile builds for the detected GPU only (sm_86 on the A40 build): that `libcs2.so` runs on A40 and L40S (sm_89) but not A100 (sm_80, "no kernel image"), so harness jobs use `--constraint=a40|l40s`. OptiX does not initialise on Unity nodes (Data thread): use `native` or `cuda_fast`.

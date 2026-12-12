@@ -25,7 +25,7 @@ def test_movement_buttons_and_view_map_to_cs2c_rows() -> None:
     p_bin, y_bin = int(torch.argmax(pc)), int(torch.argmin(yc))
     row = m(torch.tensor([p_bin]), torch.tensor([y_bin]), _buttons("forward", "left", "fire", "duck", "jump", "rightclick", "use", "inspect"))[0]
     assert row[0] == 1.0 and row[1] == -1.0  # forward, strafe left
-    assert row[2] == yc[y_bin] and row[3] == pc[p_bin]
+    assert row[2] == -yc[y_bin] and row[3] == pc[p_bin]  # cs2.c yaw positive = right
     assert int(row[4]) == BTN_ATTACK | BTN_DUCK | BTN_JUMP | BTN_ATTACK2 | BTN_USE  # inspect dropped
     assert row[5] == 0.0  # weapon switch: no-op
     both = m(torch.tensor([0]), torch.tensor([0]), _buttons("forward", "back", "left", "right"))[0]
@@ -70,3 +70,45 @@ def test_env_requires_the_library() -> None:
 
     with pytest.raises(OSError):
         CS2CVecEnv(CS2CEnvConfig(lib_path="/nonexistent/libcs2.so", map_path="x"), device="cpu")
+
+
+def test_scenario_table_puts_the_agent_first_and_converts_teams_and_lengths() -> None:
+    from cs2rl.cs2c.env import scenario_table
+    from cs2rl.live.scenarios import CombatScenario, SpawnPoint
+
+    sc = CombatScenario(
+        "t", "skirmish", "de_dust2", "CT",
+        (SpawnPoint("T", (1, 2, 3), 10.0), SpawnPoint("CT", (4, 5, 6), 20.0, pitch=-5.0), SpawnPoint("CT", (7, 8, 9), 30.0)),
+        max_steps=288,
+    )  # fmt: skip
+    spawns, meta = scenario_table([sc])
+    assert meta.tolist() == [[3, 288 * 4]]
+    assert spawns[0, :, 0].tolist() == [1.0, 1.0, 0.0]  # CT agent, CT mate, T enemy
+    assert spawns[0, 0].tolist() == [1.0, 4.0, 5.0, 6.0, 20.0, -5.0]
+
+
+def test_anchor_windows_stop_at_the_chunk_start() -> None:
+    from cs2rl.cs2c.anchor import CTX, windows
+
+    feats = torch.arange(40, dtype=torch.float16).view(20, 2)  # frame i has features (2i, 2i+1)
+    win, valid = windows(feats, torch.tensor([12, 3]), torch.tensor([10, 0]))
+    assert win.shape == (2, CTX, 2)
+    assert valid[0].sum() == 3 and valid[0, -3:].all()  # frames 10, 11, 12 only
+    assert win[0, -1].tolist() == [24.0, 25.0] and not win[0, : CTX - 3].any()
+    assert valid[1].sum() == 4
+
+
+def test_anchor_losses_kl_zero_at_v2_and_nofire_only_on_no_enemy() -> None:
+    from cs2rl.cs2c.anchor import FIRE, anchor_losses
+
+    g = torch.Generator().manual_seed(0)
+    outs = {"pitch_logits": torch.randn(4, 9, generator=g), "yaw_logits": torch.randn(4, 11, generator=g),
+            "button_logits": torch.randn(4, 12, generator=g), "weapon_logits": torch.randn(4, 5, generator=g)}  # fmt: skip
+    b = {f"v2_{k}": v.clone() for k, v in outs.items()}
+    b["enemy"] = torch.tensor([True, True, False, False])
+    kl, nf = anchor_losses(outs, b)
+    assert float(kl) == pytest.approx(0.0, abs=1e-5)
+    fire = outs["button_logits"][2:, FIRE]
+    assert float(nf) == pytest.approx(float(torch.nn.functional.softplus(fire).mean()), rel=1e-5)
+    b["enemy"] = torch.ones(4, dtype=torch.bool)
+    assert float(anchor_losses(outs, b)[1]) == 0.0
