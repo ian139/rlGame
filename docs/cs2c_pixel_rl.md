@@ -64,9 +64,13 @@ Mode 5 bot calibration (v2.1 spawns, de_dust2, L40S, 384 episodes per setting; l
 of 5 Dec 11 evals: died 0.60, kills 0.24, damage 37, win 0.19, 119 steps). Upstream bots (20-36 ticks,
 gain 0.35, grenades): died 0.82, kills 0.05, damage 14. The reaction counter is 7 bits (saturates at
 127 ticks): longer draws make bots that never fire, so `cs2_wm_set_bot_skill` rejects react_max > 127.
-Chosen (`LIVE_EASY_BOT_SKILL`): react 64-112, gain 0.15, noise x2.5, no grenades -> died 0.71, kills
-0.31, damage 40, win 0.29, mean 58 steps. Known gaps: v2 kills with less damage in cs2.c, wins more (bot
-teammates in the multi-player scenarios), and episodes are about half as long as live.
+That first calibration (react 64-112, gain 0.15, noise x2.5) was void: the evaluator then ran every policy
+through a JPEG q50 round trip, which v2 never sees live, and handicapped it (v2 without JPEG died 0.45 and
+won 56% against those bots). Recalibrated on v2's deploy path, no JPEG (384 episodes each): 20-36 / 0.35 /
+x1 -> died 0.48, kills 0.30, damage 40; 12-24 / 0.45 / x0.7 -> 0.51 / 0.20 / 31; grenades on -> 0.46 / 0.41 /
+58. Chosen (`LIVE_EASY_BOT_SKILL`): react 12-24 ticks, gain 0.35, noise x1, no grenades -> died 0.53, kills
+0.26, damage 37, win 0.47, mean 32 steps. Known gaps: v2 wins far more than live (bot teammates in the
+multi-player scenarios) and episodes are shorter than live.
 
 Visual check (2026-12-12, patched p0002 build on de_dust2): crosshair gone; map, players and viewmodel render; the orange arc seen in some frames is cs2.c's bullet tracer, which live also draws (`r_drawtracers_firstperson 1`), so it stays.
 
@@ -101,7 +105,11 @@ real CS2. So real frames constrain the policy from the first update.
    - fire rate on no-enemy frames <= 1.5x v2's (v2 ~0.015);
    - fire rate on teammate-only frames <= 1.5x v2's;
    - share of no-enemy steps with an expected turn > 5 deg <= v2's + 0.05 (the spin check);
-   - enemy-visible aim error and fire F1 not worse than v2's (`dagger_student_diag` metrics);
+   - enemy-visible aim error (p50) <= 1.1x v2's; fire rate on enemy-visible frames >= 0.85x v2's; on-target
+     fire precision (share of those fires whose labelled turn is <= 1.3 deg, the `teacher:v2:fire73:ontarget`
+     relabel rule) >= v2's - 0.02. (Changed 2026-12-12 with the coordinator: fire F1 vs the teacher was
+     dropped because the v2-rules teacher's labels reward firing during turns up to 8 deg off; it stays
+     logged. v2 on the held-out set: fire rate 0.123, on-target precision 0.44.)
    - cs2.c mode-5 eval (`scripts/cs2c_episode_eval.py`) better than v2's (died 0.71, damage 40).
    Checkpoints every N updates go through the first three; a run stops when they fail twice in a row.
 4. **Live check** (stage 5, needs the user's budget): `eval_ab` of the best gated checkpoint vs v2.
