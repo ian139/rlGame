@@ -199,6 +199,7 @@ def _loader(root: str, *, train: bool, args, seed: int = 0) -> DataLoader:
         crop_mode="event_jitter" if train else "center",
         recompress_prob=args.recompress_prob if train else 0.0,
         enemy_crop_prob=args.enemy_crop_prob if train else 0.0,
+        label_rule=args.label_rule,
     )
     if train:
         sampler = ShardGroupedSampler(ds.manifest, seed=seed, ring_shards=4, balanced=True)
@@ -222,6 +223,7 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=500)
     ap.add_argument("--recompress-prob", type=float, default=0.8)
     ap.add_argument("--enemy-crop-prob", type=float, default=0.8, help="train crops placed over an enemy in view")
+    ap.add_argument("--label-rule", choices=("sim", "agree"), default="sim", help="positive definition (see PerceptionShardDataset)")
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--eval-frames", type=int, default=None)
     ap.add_argument("--workers", type=int, default=6)

@@ -10,19 +10,49 @@ import torch
 
 from cs2rl.data.pack import PackedShardDataset
 
-_KEYS = ("in_view", "is_enemy", "is_teammate", "aim_yaw", "aim_pitch", "aim_dist", "aim_height", "cam_ok", "p00", "p11")
+_KEYS = ("in_view", "is_enemy", "is_teammate", "aim_yaw", "aim_pitch", "aim_dist", "aim_height", "aim_kind", "cam_ok", "p00", "p11")
+LABEL_RULES = ("sim", "agree")
+EDGE_SLIVER_MIN_DIST = 1500.0
+
+
+def label_targets(
+    rule: str,
+    enemy: np.ndarray,
+    sim_in: np.ndarray,
+    ds_vis: np.ndarray,
+    smoke: np.ndarray,
+    aim_kind: np.ndarray,
+    aim_dist: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per-slot `(pos, ignore)` masks for a label rule (see `PerceptionShardDataset`)."""
+    sim_in = sim_in & enemy
+    if rule == "agree":
+        return sim_in & ds_vis & ~smoke, enemy & ((sim_in ^ ds_vis) | (sim_in & smoke))
+    if rule != "sim":
+        raise ValueError(f"label_rule must be one of {LABEL_RULES}, got {rule!r}")
+    sliver = (aim_kind == 3) & (aim_dist >= EDGE_SLIVER_MIN_DIST)
+    pos = sim_in & ~smoke & ~sliver
+    return pos, (sim_in & ~pos) | (enemy & ds_vis & ~sim_in)
 
 
 class PerceptionShardDataset(PackedShardDataset):
     """`PackedShardDataset` sample plus per-frame, per-slot perception targets for the same crop.
 
-    Adds `perception`: `pos (T,10)` enemy whose aim point is in view by the sim rule AND visible per
-    the dataset's own flags and not possibly smoked; `ignore (T,10)` enemy where the two disagree or
-    smoke is possible (no loss either way); `teammate_in_view (T,10)`; `yaw, pitch, dist, height
-    (T,10)`; `p00, p11 (T,)`; `frame_ok (T,)` camera, valid frame and annotation present.
+    Adds `perception`: `pos (T,10)`, `ignore (T,10)` (no loss either way), `teammate_in_view (T,10)`,
+    `yaw, pitch, dist, height (T,10)`, `p00, p11 (T,)`, `frame_ok (T,)` (camera, valid frame and
+    annotation present). `label_rule`:
+      "sim"   (default) positive = the sim rule puts the aim point in view (the brain's and the live
+              ground truth's definition), not possibly smoked, and not an edge sliver beyond 1,500 u;
+              ignored = other sim-visible enemies, and enemies only the dataset's flags call visible.
+      "agree" (v0) positive only where the sim rule and the dataset's flags agree; disagreements ignored.
     """
 
-    def __init__(self, *args: Any, perception_cache: int = 8, enemy_crop_prob: float = 0.0, **kwargs: Any) -> None:
+    def __init__(
+        self, *args: Any, perception_cache: int = 8, enemy_crop_prob: float = 0.0, label_rule: str = "sim", **kwargs: Any
+    ) -> None:
+        if label_rule not in LABEL_RULES:
+            raise ValueError(f"label_rule must be one of {LABEL_RULES}, got {label_rule!r}")
+        self.label_rule = label_rule
         super().__init__(*args, **kwargs)
         self._pcache: OrderedDict[str, dict[str, np.ndarray]] = OrderedDict()
         self._pcache_n = int(perception_cache)
@@ -61,10 +91,15 @@ class PerceptionShardDataset(PackedShardDataset):
         ds_vis = (vis["enemy_visible"][0] & vis["box_valid"][0]).numpy()
         smoke = vis["smoke_possible"][0].numpy()
         annotated = vis["annotated"][0].numpy()
-        enemy = p["is_enemy"][w, sl]
-        sim_in = p["in_view"][w, sl] & enemy
-        pos = sim_in & ds_vis & ~smoke
-        ignore = enemy & ((sim_in ^ ds_vis) | (sim_in & smoke))
+        pos, ignore = label_targets(
+            self.label_rule,
+            p["is_enemy"][w, sl],
+            p["in_view"][w, sl],
+            ds_vis,
+            smoke,
+            p["aim_kind"][w, sl],
+            p["aim_dist"][w, sl],
+        )
         frame_ok = p["cam_ok"][w, sl] & out["valid_frames"][0].numpy() & annotated
         out["perception"] = {
             "pos": torch.from_numpy(pos & frame_ok[:, None]),

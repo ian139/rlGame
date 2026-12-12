@@ -103,3 +103,23 @@ def test_enemy_centred_crop_covers_the_enemy_frame() -> None:
     assert ds._adjust_crop_t0({"shard_dir": "s0"}, 1, 5, max_off) == 5
     ds.enemy_crop_prob = 0.0
     assert ds._adjust_crop_t0({"shard_dir": "s0"}, 0, 5, max_off) == 5
+
+
+def test_label_rules() -> None:
+    from cs2rl.data.perception_dataset import label_targets
+
+    # Slots: agreed, sim only, dataset only, smoked, far edge sliver, near edge point, teammate in view.
+    enemy = np.array([1, 1, 1, 1, 1, 1, 0], bool)
+    sim_in = np.array([1, 1, 0, 1, 1, 1, 1], bool)
+    ds_vis = np.array([1, 0, 1, 1, 0, 0, 0], bool)
+    smoke = np.array([0, 0, 0, 1, 0, 0, 0], bool)
+    kind = np.array([0, 1, 0, 0, 3, 3, 0], np.int8)
+    dist = np.array([800, 900, 700, 600, 2400, 900, 500], np.float32)
+    pos, ign = label_targets("sim", enemy, sim_in, ds_vis, smoke, kind, dist)
+    assert pos.tolist() == [True, True, False, False, False, True, False]
+    assert ign.tolist() == [False, False, True, True, True, False, False]
+    pos, ign = label_targets("agree", enemy, sim_in, ds_vis, smoke, kind, dist)
+    assert pos.tolist() == [True, False, False, False, False, False, False]
+    assert ign.tolist() == [False, True, True, True, True, True, False]
+    with pytest.raises(ValueError):
+        label_targets("both", enemy, sim_in, ds_vis, smoke, kind, dist)
