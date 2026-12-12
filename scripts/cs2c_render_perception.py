@@ -231,10 +231,10 @@ class Controller:
     """Scripted ego: alternate between tracking the nearest enemy (noisy, rate-limited) and looking around.
     While tracking, about half the time it also walks at the enemy, so close-range (< 500 u) views occur."""
 
-    def __init__(self, n: int, rng: np.random.Generator) -> None:
-        self.rng, self.n = rng, n
-        self.mode = rng.random(n) < 0.6
-        self.approach = rng.random(n) < 0.5
+    def __init__(self, n: int, rng: np.random.Generator, track_prob: float = 0.6, approach_prob: float = 0.5) -> None:
+        self.rng, self.n, self.track_prob, self.approach_prob = rng, n, track_prob, approach_prob
+        self.mode = rng.random(n) < track_prob
+        self.approach = rng.random(n) < approach_prob
         self.timer = rng.integers(8, 48, n)
         self.yaw_vel = np.zeros(n)
         self.move = rng.integers(-1, 2, (n, 2)).astype(np.float32)
@@ -243,8 +243,8 @@ class Controller:
         a = np.zeros((self.n, 6), np.float32)
         self.timer -= 1
         flip = self.timer <= 0
-        self.mode[flip] = self.rng.random(flip.sum()) < 0.6
-        self.approach[flip] = self.rng.random(flip.sum()) < 0.5
+        self.mode[flip] = self.rng.random(flip.sum()) < self.track_prob
+        self.approach[flip] = self.rng.random(flip.sum()) < self.approach_prob
         self.timer[flip] = self.rng.integers(8, 48, flip.sum())
         newmove = self.rng.random(self.n) < 0.06
         self.move[newmove] = self.rng.integers(-1, 2, (newmove.sum(), 2))
@@ -302,6 +302,9 @@ def main() -> int:
     ap.add_argument("--debug-png", default=None, help="write an overlay of labels on a few frames")
     ap.add_argument("--scenarios", default=None, help="mode-5 spawn table npz (scripts/cs2c_scenarios_from_shards.py); needs a p0003 lib")
     ap.add_argument("--bot-skill", default="64,112,0.15,2.5,0", help="mode 5: react_min,react_max,aim_gain,jitter_scale,grenades")
+    ap.add_argument("--round-ticks", type=int, default=None, help="mode 5: override every scenario's round length (64 ticks/s)")
+    ap.add_argument("--track-prob", type=float, default=0.6, help="scripted ego: share of time spent turning to the nearest enemy")
+    ap.add_argument("--approach-prob", type=float, default=0.5, help="scripted ego: share of tracking spells spent walking at the enemy")
     args = ap.parse_args()
 
     out = Path(args.out_dir)
@@ -311,11 +314,13 @@ def main() -> int:
     r.reset(args.seed)
     if args.scenarios:
         with np.load(args.scenarios) as z:
-            spawns, meta = z["spawns"], z["meta"]
+            spawns, meta = z["spawns"], z["meta"].copy()
+        if args.round_ticks:
+            meta[:, 1] = args.round_ticks
         bs = args.bot_skill.split(",")
         r.set_scenarios(spawns, meta, args.seed, (int(bs[0]), int(bs[1]), float(bs[2]), float(bs[3]), int(bs[4])))
         print(f"[cs2c_render] mode 5: {len(spawns)} scenarios from {args.scenarios}, bot skill {args.bot_skill}", flush=True)
-    ctl = Controller(args.num_envs, rng)
+    ctl = Controller(args.num_envs, rng, args.track_prob, args.approach_prob)
     for _ in range(args.warmup_steps):
         _, _, raw = r.fetch()
         r.step(ctl.act(parse_states(raw)), args.ticks)
