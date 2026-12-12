@@ -101,7 +101,11 @@ real CS2. So real frames constrain the policy from the first update.
    - fire rate on no-enemy frames <= 1.5x v2's (v2 ~0.015);
    - fire rate on teammate-only frames <= 1.5x v2's;
    - share of no-enemy steps with an expected turn > 5 deg <= v2's + 0.05 (the spin check);
-   - enemy-visible aim error and fire F1 not worse than v2's (`dagger_student_diag` metrics);
+   - enemy-visible aim error (p50) <= 1.1x v2's; fire rate on enemy-visible frames >= 0.85x v2's; on-target
+     fire precision (share of those fires whose labelled turn is <= 1.3 deg, the `teacher:v2:fire73:ontarget`
+     relabel rule) >= v2's - 0.02. (Changed 2026-12-12 with the coordinator: fire F1 vs the teacher was
+     dropped because the v2-rules teacher's labels reward firing during turns up to 8 deg off; it stays
+     logged. v2 on the held-out set: fire rate 0.123, on-target precision 0.44.)
    - cs2.c mode-5 eval (`scripts/cs2c_episode_eval.py`) better than v2's (died 0.71, damage 40).
    Checkpoints every N updates go through the first three; a run stops when they fail twice in a row.
 4. **Live check** (stage 5, needs the user's budget): `eval_ab` of the best gated checkpoint vs v2.
