@@ -69,6 +69,9 @@ BOMB_STATES = {0: "absent", 1: "carried", 2: "dropped", 3: "planted", 4: "defuse
 # Constants fitted to recorded traces; the Rust defaults they replace are tagged GUESS.
 # Movement: 64 Hz human demo train split (`cs2rl.sim.validate.fit_movement`, 2026-12-08).
 FITTED_PARAMS: dict[tuple[str, str], float] = {
+    # Bullets follow 1.75 x the aim punch (live recoil check 2026-12-11, `runs/session_dec11/recoil2.json`
+    # regressed on the sim's own per-shot punch: AK-47 1.76, M4A4 1.71, R^2 0.97; the core's 1.0 was inferred).
+    ("combat", "recoil_scale"): 1.75,
     ("move", "duck_rate"): 6.0,
     ("move", "unduck_rate"): 5.5,
     ("move", "jump_gravity_ticks"): 0.75,
