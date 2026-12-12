@@ -112,7 +112,7 @@ def main() -> None:
 
     for u in range(1, args.updates + 1):
         policy.eval()
-        buf_win = torch.zeros((t_len, n, CTX, d), dtype=torch.float16, device=dev)
+        buf_win = torch.zeros((t_len, n, CTX, d), dtype=torch.float32, device=dev)
         buf_valid = torch.zeros((t_len, n, CTX), dtype=torch.bool, device=dev)
         buf_priv = torch.zeros((t_len, n, PRIV_OBS_DIM), device=dev)
         buf_act = {"pitch_bin": [], "yaw_bin": [], "buttons": [], "weapon_class": []}
@@ -127,11 +127,12 @@ def main() -> None:
             ring = torch.roll(ring, -1, dims=1)
             valid = torch.roll(valid, -1, dims=1)
             ring[:, -1], valid[:, -1] = feat, True
-            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            # The temporal head runs in fp32 in rollout and update alike, so the PPO ratio starts at 1.
+            with torch.no_grad():
                 outs = last_step(policy.forward_from_frame_features(ring, valid_frames=valid))
                 action, glp = sample_factorized_action(outs, combat_action_mask=True, return_group_log_probs=True)
                 value = critic(obs["priv"]).float()
-            buf_win[t], buf_valid[t], buf_priv[t] = ring.half(), valid, obs["priv"]
+            buf_win[t], buf_valid[t], buf_priv[t] = ring, valid, obs["priv"]
             for k in buf_act:
                 buf_act[k].append(action[k])
             buf_lp[t], buf_val[t] = glp.float().sum(-1), value
@@ -167,16 +168,18 @@ def main() -> None:
         # Keep eval mode (no dropout) so the update's log-probs match the rollout's; gradients still flow.
         t1 = time.perf_counter()
         stats = {"pg": 0.0, "vf": 0.0, "ent": 0.0, "kl": 0.0, "clipfrac": 0.0}
+        first_ratio_dev = None  # max |ratio - 1| on the first minibatch, before any step: should be ~0
         n_mb = 0
         for _ in range(args.epochs):
             perm = torch.randperm(t_len * n, device=dev)
             for s in range(0, t_len * n, args.minibatch):
                 idx = perm[s : s + args.minibatch]
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    outs = last_step(policy.forward_from_frame_features(win[idx].float(), valid_frames=vmask[idx]))
+                outs = last_step(policy.forward_from_frame_features(win[idx], valid_frames=vmask[idx]))
                 glp, ent, _ = evaluate_factorized_action_groups(outs, {k: v[idx] for k, v in acts.items()}, combat_action_mask=True)
                 lp = glp.sum(-1)
                 ratio = torch.exp(lp - old_lp[idx])
+                if first_ratio_dev is None:
+                    first_ratio_dev = float((ratio.detach() - 1).abs().max())
                 pg = -torch.min(ratio * f_adv[idx], ratio.clamp(1 - args.clip, 1 + args.clip) * f_adv[idx]).mean()
                 loss = pg - args.ent_coef * ent.mean()
                 opt.zero_grad(set_to_none=True)
@@ -208,6 +211,7 @@ def main() -> None:
             "episodes_done": int(buf_done.sum()),
             "mean_finished_return": (sum(finished[-200:]) / len(finished[-200:])) if finished else None,
             "gpu_mem_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2),
+            "first_ratio_dev": first_ratio_dev,
             **{k: round(v / max(1, n_mb), 5) for k, v in stats.items()},
         }
         log.append(rec)

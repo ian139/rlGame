@@ -49,6 +49,8 @@ Patches (`patches/cs2c/`, applied in order by `tools/cs2c/apply_patches.sh` befo
   captures (`cl_drawhud 0; crosshair 0`); the viewmodel and scope overlay stay. Upstream ties the
   crosshair to `draw_viewmodel`.
 
+Visual check (2026-12-12, patched p0002 build on de_dust2): crosshair gone; map, players and viewmodel render; the orange arc seen in some frames is cs2.c's bullet tracer, which live also draws (`r_drawtracers_firstperson 1`), so it stays.
+
 Build note: cs2.c's Makefile hardcodes `NVCC ?= /usr/local/cuda/bin/nvcc`; on Unity build with
 `module load cuda/12.8` and `make NVCC=$(command -v nvcc)` on an A40/A100/L40S/H100 node
 (`gpu-preempt-highvram,gpu-highvram`). The Data thread owns the build in `$WS/cs2.c`.
