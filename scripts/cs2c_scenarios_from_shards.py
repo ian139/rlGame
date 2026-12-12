@@ -69,6 +69,8 @@ def main() -> int:
     ap.add_argument("--enemy-frac", type=float, default=0.8, help="share of scenarios taken from frames with a visible enemy")
     ap.add_argument("--round-ticks", type=int, default=640)
     ap.add_argument("--stratify", action="store_true", help="equal quotas per band of the nearest visible enemy's distance (BANDS)")
+    ap.add_argument("--far-per-shard", type=int, default=0,
+                    help="with --stratify: also take up to this many frames per shard from the last band (rare), on top of --per-shard")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
@@ -98,7 +100,13 @@ def main() -> int:
             if len(cand) == 0:
                 continue
             taken = 0
-            for w, t in cand[rng.choice(len(cand), size=min(len(cand), args.per_shard * 4), replace=False)]:
+            picks = cand[rng.choice(len(cand), size=min(len(cand), args.per_shard * 4), replace=False)]
+            if args.stratify and args.far_per_shard:
+                far = np.argwhere(ok & vis_enemy & (near >= BANDS[-2]))
+                far = far[rng.choice(len(far), size=min(len(far), args.far_per_shard), replace=False)] if len(far) else far
+                picks = np.concatenate([far.reshape(-1, 2), picks])
+            n_far = len(picks) - min(len(cand), args.per_shard * 4)
+            for j, (w, t) in enumerate(picks):
                 kind = -1 if not vis_enemy[w, t] else (int(np.searchsorted(BANDS, near[w, t], side="right") - 1) if args.stratify else 0)
                 if len(got[kind]) >= want[kind]:
                     continue
@@ -106,7 +114,8 @@ def main() -> int:
                 if r is None:
                     continue
                 got[kind].append((r[0], r[1], kind >= 0, keys[w] if w < len(keys) else f"{sh}#{w}", int(t)))
-                taken += 1
+                if j >= n_far:  # the far extras do not count against --per-shard
+                    taken += 1
                 if taken >= args.per_shard:
                     break
     items = [x for k in sorted(got, reverse=True) for x in got[k]]
