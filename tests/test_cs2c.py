@@ -112,3 +112,33 @@ def test_anchor_losses_kl_zero_at_v2_and_nofire_only_on_no_enemy() -> None:
     assert float(nf) == pytest.approx(float(torch.nn.functional.softplus(fire).mean()), rel=1e-5)
     b["enemy"] = torch.ones(4, dtype=torch.bool)
     assert float(anchor_losses(outs, b)[1]) == 0.0
+
+
+def test_behaviour_measures_reaction_first_hit_peeks_and_aim() -> None:
+    from cs2rl.cs2c.episodes import _FIRE, Behaviour, summarize_behaviour
+
+    n = 2
+    beh = Behaviour(n, torch.device("cpu"))
+    live = torch.ones(n, dtype=torch.bool)
+    for t in range(8):
+        pre = torch.zeros(n, 32)
+        pre[:, 19] = 0.5  # enemy 1000 u away
+        if t in (2, 3, 4, 6):  # env 0: LOS from step 2, lost at 5, regained at 6 (two peeks)
+            pre[0, 22] = 1.0
+            pre[0, 20] = 3.0 / 180.0
+        pre[0, 3] = 0.5  # 160 u/s
+        btn = torch.zeros(n, 12)
+        if t >= 3:
+            btn[0, _FIRE] = 1.0
+        beh.pre(pre, btn, t, live)
+        post = torch.zeros(n, 32)
+        post[0, 15] = {4: 1.0, 5: 0.9, 6: 1.0}.get(t, 0.0)  # hit marker rises at 4 and 6
+        beh.post(post, t, live & torch.tensor([t < 7, True]))
+    e0, e1 = beh.episodes()
+    assert (e0["first_los"], e0["first_fire_los"], e0["first_hit"]) == (2.0, 3.0, 4.0)
+    assert e0["n_peeks"] == 2 and e0["n_hits"] == 2 and e0["dist_hit"] == 1000.0
+    assert e0["n_fire"] == 5 and e0["n_fire_los"] == 3 and e0["n_still_fire"] == 0
+    assert e1["first_los"] == -1 and e1["n_fire"] == 0
+    s = summarize_behaviour([e0, e1])
+    assert s["reaction_steps_p50"] == 1.0 and s["los_ever_frac"] == 0.5
+    assert abs(s["aim_err_fire_mean_deg"] - 3.0) < 1e-4 and abs(s["speed_fire_mean"] - 160.0) < 1e-3
