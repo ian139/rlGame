@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 MAX_P = 10
+BANDS = (0.0, 500.0, 1000.0, 2000.0, float("inf"))  # stratification bands for the nearest visible enemy (u)
 TEAM_T, TEAM_CT = 2, 3
 
 
@@ -67,6 +68,7 @@ def main() -> int:
     ap.add_argument("--per-shard", type=int, default=4, help="frames sampled per shard (spread over windows)")
     ap.add_argument("--enemy-frac", type=float, default=0.8, help="share of scenarios taken from frames with a visible enemy")
     ap.add_argument("--round-ticks", type=int, default=640)
+    ap.add_argument("--stratify", action="store_true", help="equal quotas per band of the nearest visible enemy's distance (BANDS)")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
@@ -76,8 +78,10 @@ def main() -> int:
     rng = np.random.default_rng(args.seed)
     rng.shuffle(shards)
     n_enemy = int(round(args.num * args.enemy_frac))
-    want = {True: n_enemy, False: args.num - n_enemy}
-    got: dict[bool, list] = {True: [], False: []}
+    # kind: -1 = no visible enemy; 0 = any visible enemy, or with --stratify the band (0..3) of the nearest one
+    n_kinds = len(BANDS) - 1 if args.stratify else 1
+    want = {-1: args.num - n_enemy, **{k: n_enemy // n_kinds for k in range(n_kinds)}}
+    got: dict[int, list] = {k: [] for k in want}
     for sh in shards:
         if all(len(got[k]) >= want[k] for k in got):
             break
@@ -86,24 +90,26 @@ def main() -> int:
             continue
         with np.load(sdir / "perception_raw.npz") as raw, np.load(sdir / "perception.npz") as per:
             ok = raw["cam_ok"]
-            vis_enemy = (per["in_view"] & per["is_enemy"] & per["aim_clear"]).any(-1)
+            vis = per["in_view"] & per["is_enemy"] & per["aim_clear"]
+            vis_enemy = vis.any(-1)
+            near = np.where(vis, per["aim_dist"], np.inf).min(-1)
             keys = man.loc[man["shard_dir"] == sh].sort_values("index_in_shard")["sample_key"].tolist()
             cand = np.argwhere(ok)
             if len(cand) == 0:
                 continue
             taken = 0
             for w, t in cand[rng.choice(len(cand), size=min(len(cand), args.per_shard * 4), replace=False)]:
-                kind = bool(vis_enemy[w, t])
+                kind = -1 if not vis_enemy[w, t] else (int(np.searchsorted(BANDS, near[w, t], side="right") - 1) if args.stratify else 0)
                 if len(got[kind]) >= want[kind]:
                     continue
                 r = scenario_row(raw["feet"][w, t], raw["team"][w, t], raw["alive"][w, t], raw["is_self"][w, t], raw["view"][w, t])
                 if r is None:
                     continue
-                got[kind].append((r[0], r[1], kind, keys[w] if w < len(keys) else f"{sh}#{w}", int(t)))
+                got[kind].append((r[0], r[1], kind >= 0, keys[w] if w < len(keys) else f"{sh}#{w}", int(t)))
                 taken += 1
                 if taken >= args.per_shard:
                     break
-    items = got[True] + got[False]
+    items = [x for k in sorted(got, reverse=True) for x in got[k]]
     if not items:
         raise SystemExit("no usable frames")
     spawns = np.stack([x[0] for x in items])
@@ -112,7 +118,8 @@ def main() -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out, spawns=spawns, meta=meta, enemy_visible=np.array([x[2] for x in items]),
                         source_key=np.array([x[3] for x in items]), source_frame=np.array([x[4] for x in items], np.int32))
-    summary = {"scenarios": len(items), "enemy_visible": len(got[True]), "no_enemy": len(got[False]),
+    summary = {"scenarios": len(items), "enemy_visible": sum(len(got[k]) for k in got if k >= 0), "no_enemy": len(got[-1]),
+               "per_kind": {str(k): len(v) for k, v in got.items()},
                "players_hist": np.bincount(meta[:, 0], minlength=MAX_P + 1).tolist(), "round_ticks": args.round_ticks,
                "shards_dir": str(root)}
     out.with_suffix(".json").write_text(json.dumps(summary, indent=2) + "\n")
