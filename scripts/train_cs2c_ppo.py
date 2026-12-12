@@ -164,7 +164,7 @@ def main() -> None:
         old_lp, f_adv, f_ret = flat(buf_lp), flat(adv), flat(ret)
         f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
 
-        policy.train()
+        # Keep eval mode (no dropout) so the update's log-probs match the rollout's; gradients still flow.
         t1 = time.perf_counter()
         stats = {"pg": 0.0, "vf": 0.0, "ent": 0.0, "kl": 0.0, "clipfrac": 0.0}
         n_mb = 0
