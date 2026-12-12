@@ -102,6 +102,8 @@ def main() -> None:
     ap.add_argument("--eval-offsets", default=None, help="tools/cs2c/state_offsets JSON for the mode-5 eval")
     ap.add_argument("--eval-envs", type=int, default=128)
     ap.add_argument("--eval-waves", type=int, default=2)
+    ap.add_argument("--init-state", default=None, help="start the policy from this train_cs2c_ppo.py checkpoint (ignored on resume)")
+    ap.add_argument("--init-critic", default=None, help="start the critic from this checkpoint's 'critic' (e.g. the source run's latest.pt)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
@@ -186,6 +188,13 @@ def main() -> None:
         copt.load_state_dict(ck["copt"])
         st.update(ck["state"])
         print(json.dumps({"resumed": str(latest), **st}), flush=True)
+    else:
+        if args.init_state:
+            policy.load_state_dict(torch.load(args.init_state, map_location="cpu", weights_only=False)["policy"])
+        if args.init_critic:
+            critic.load_state_dict(torch.load(args.init_critic, map_location="cpu", weights_only=False)["critic"])
+        if args.init_state or args.init_critic:
+            print(json.dumps({"init_state": args.init_state, "init_critic": args.init_critic}), flush=True)
     log_f = open(out / "updates.jsonl", "a")
     gate_f = open(out / "gates.jsonl", "a")
     t_start = time.time()
@@ -197,7 +206,7 @@ def main() -> None:
                     "copt": copt.state_dict(), "state": dict(st), "args": vars(args)}, latest)  # fmt: skip
 
     if eval_off is not None and args.eval_every_gates and st["v2_eval"] is None:
-        st["v2_eval"] = mode5_eval(seed0=777)  # the starting policy (v2) on the same episodes
+        st["v2_eval"] = mode5_eval(seed0=777)  # the starting policy (v2, or --init-state) on the same episodes
         gate_f.write(json.dumps({"update": 0, "mode5_eval": st["v2_eval"]}) + "\n")
         gate_f.flush()
         print(json.dumps({"v2_mode5_eval": st["v2_eval"]}), flush=True)
