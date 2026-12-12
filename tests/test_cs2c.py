@@ -142,3 +142,22 @@ def test_behaviour_measures_reaction_first_hit_peeks_and_aim() -> None:
     s = summarize_behaviour([e0, e1])
     assert s["reaction_steps_p50"] == 1.0 and s["los_ever_frac"] == 0.5
     assert abs(s["aim_err_fire_mean_deg"] - 3.0) < 1e-4 and abs(s["speed_fire_mean"] - 160.0) < 1e-3
+
+
+def test_mixed_scenario_table_pads_and_weights_the_bank(tmp_path) -> None:
+    from cs2rl.cs2c.env import HELDOUT_SCENARIO_NAMES, mixed_scenario_table
+    from cs2rl.live.scenarios import EVAL_SET_V2_1_SCENARIO_NAMES, resolve_scenarios
+
+    assert not set(HELDOUT_SCENARIO_NAMES) & set(EVAL_SET_V2_1_SCENARIO_NAMES)
+    bank = list(resolve_scenarios(list(EVAL_SET_V2_1_SCENARIO_NAMES)))
+    s0, m0 = mixed_scenario_table(bank, None, 0.3)
+    assert len(m0) == len(bank)
+    real = np.zeros((700, 10, 6), dtype=np.float32)
+    real[:, :, 1] = 7.0
+    np.savez(tmp_path / "real.npz", spawns=real, meta=np.tile(np.array([[10, 640]], dtype=np.int32), (700, 1)))
+    s, m = mixed_scenario_table(bank, str(tmp_path / "real.npz"), 0.3)
+    assert s.shape[1:] == (10, 6) and len(s) == len(m)
+    bank_rows = len(m) - 700
+    assert bank_rows % len(bank) == 0 and abs(bank_rows / len(m) - 0.3) < 0.02
+    assert np.array_equal(s[: len(bank), : s0.shape[1]], s0) and not s[: len(bank), s0.shape[1] :].any()
+    assert (s[bank_rows:, :, 1] == 7.0).all()

@@ -34,6 +34,18 @@ FOV_16_9 = 106.260205  # CS2_DEFAULT_FOV_16_9: 90 deg at 4:3, Hor+ to 16:9
 # x1, no grenades. v2 then dies 0.53 / kills 0.26 / deals 37 damage per episode in cs2.c vs 0.60 / 0.24 / 37
 # live; wins 47% vs 19% (bot teammates in the multi-player scenarios).
 LIVE_EASY_BOT_SKILL = (12, 24, 0.35, 1.0, False)
+# Bank scenarios never trained on in cs2.c: the generalisation test of cs2.c-trained policies and the
+# best-checkpoint criterion (coordinator, 2026-12-12; docs/cs2c_pixel_rl.md).
+HELDOUT_SCENARIO_NAMES = (
+    "dust2_a_long_duel_ct",
+    "dust2_b_retake_3v3_ct",
+    "dust2_b_tunnels_duel_ct",
+    "dust2_mid_doors_duel_ct",
+    "dust2_close_a_long_duel_t",
+    "dust2_close_a_short_duel_t",
+    "dust2_close_b_site_duel_t",
+    "dust2_close_mid_xbox_duel_ct",
+)
 
 
 @dataclass(frozen=True)
@@ -102,6 +114,20 @@ def scenario_table(scenarios: list[CombatScenario], ticks_per_step: int = 4) -> 
             spawns[i, k] = (1.0 if sp.team == "CT" else 0.0, *sp.pos, sp.yaw, sp.pitch)
         meta[i] = (len(order), int(sc.max_steps) * int(ticks_per_step))
     return spawns, meta
+
+
+def mixed_scenario_table(bank: list[CombatScenario], npz: str | None, bank_frac: float) -> tuple[np.ndarray, np.ndarray]:
+    """Mode-5 spawn table: the bank scenarios, plus the real-frame table of `npz` with the bank rows
+    repeated so that about `bank_frac` of the resets (uniform over rows) draw a bank scenario."""
+    spawns, meta = scenario_table(bank)
+    if not npz:
+        return spawns, meta
+    d = np.load(npz)
+    s2, m2 = d["spawns"].astype(np.float32), d["meta"].astype(np.int32)
+    p = max(spawns.shape[1], s2.shape[1])
+    pad = lambda a: np.pad(a, ((0, 0), (0, p - a.shape[1]), (0, 0)))  # noqa: E731
+    k = max(1, round(bank_frac * len(m2) / ((1.0 - bank_frac) * len(meta))))
+    return np.concatenate([np.tile(pad(spawns), (k, 1, 1)), pad(s2)]), np.concatenate([np.tile(meta, (k, 1)), m2])
 
 
 def render_yaml(cfg: CS2CEnvConfig) -> str:
@@ -192,11 +218,21 @@ class CS2CVecEnv:
         bot_skill: tuple[int, int, float, float, bool] = LIVE_EASY_BOT_SKILL,
     ) -> None:
         """Switch every env to cs2.c mode 5 with these scenarios and bot skill (patch 0003) and reset them."""
+        self.set_scenario_table(*scenario_table(scenarios, self.cfg.ticks_per_step), seed=seed, bot_skill=bot_skill)
+
+    def set_scenario_table(
+        self,
+        spawns: np.ndarray,
+        meta: np.ndarray,
+        seed: int = 0,
+        bot_skill: tuple[int, int, float, float, bool] = LIVE_EASY_BOT_SKILL,
+    ) -> None:
+        """`set_scenarios` from a raw spawn table (`scenario_table`'s layout; each reset draws a row uniformly)."""
         if not hasattr(self.lib, "cs2_wm_set_scenarios"):
             raise RuntimeError("this libcs2 build has no cs2_wm_set_scenarios (needs patches/cs2c/0003)")
         self.set_bot_skill(*bot_skill)
-        spawns, meta = scenario_table(scenarios, self.cfg.ticks_per_step)
-        spawns, meta = np.ascontiguousarray(spawns), np.ascontiguousarray(meta)
+        spawns = np.ascontiguousarray(spawns, dtype=np.float32)
+        meta = np.ascontiguousarray(meta, dtype=np.int32)
         rc = self.lib.cs2_wm_set_scenarios(self.handle, spawns.ctypes.data, meta.ctypes.data, spawns.shape[0],
                                            spawns.shape[1], int(seed), self._stream())  # fmt: skip
         self._check(rc, "set_scenarios")

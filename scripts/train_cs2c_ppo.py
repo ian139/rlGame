@@ -28,7 +28,13 @@ import torch.nn as nn
 
 from cs2rl.cs2c.actions import ActionMapper
 from cs2rl.cs2c.anchor import HEADS, AnchorSet, anchor_losses, backbone_hash
-from cs2rl.cs2c.env import PRIV_OBS_DIM, CS2CEnvConfig, CS2CVecEnv
+from cs2rl.cs2c.env import (
+    HELDOUT_SCENARIO_NAMES,
+    PRIV_OBS_DIM,
+    CS2CEnvConfig,
+    CS2CVecEnv,
+    mixed_scenario_table,
+)
 from cs2rl.cs2c.gates import gates, metrics, run_policy
 from cs2rl.cs2c.visual import VisualRandomConfig, VisualRandomizer, jpeg_round_trip
 from cs2rl.live.ppo import (
@@ -78,6 +84,12 @@ def main() -> None:
     ap.add_argument("--backend", default="native")
     ap.add_argument("--mode", type=int, default=0, help="cs2.c mode; 5 = our eval scenarios (patch 0003)")
     ap.add_argument("--scenario-set", default="v2.1")
+    ap.add_argument("--scenario-names", nargs="+", default=None, help="mode-5 bank scenarios to train on (overrides --scenario-set)")
+    ap.add_argument("--scenario-npz", default=None,
+                    help="extra mode-5 spawn table from real frames (scripts/cs2c_scenarios_from_shards.py), mixed with the bank")
+    ap.add_argument("--bank-frac", type=float, default=0.3, help="share of resets drawn from the bank when --scenario-npz is given")
+    ap.add_argument("--eval-scenario-names", nargs="+", default=None,
+                    help="scenarios of the in-run mode-5 eval (default: the held-out set, HELDOUT_SCENARIO_NAMES)")
     ap.add_argument("--draw-players", action="store_true", help="needs a real model pack (not the stub)")
     ap.add_argument("--randomize", action="store_true", help="visual randomisation (colour, blur, noise, recompression)")
     ap.add_argument("--gate-cache", default=None, help="held-out real-frame cache: in-run gates vs v2 (docs/cs2c_pixel_rl.md)")
@@ -111,8 +123,12 @@ def main() -> None:
             resolve_scenarios,
         )
 
-        names = EVAL_SET_V2_1_SCENARIO_NAMES if args.scenario_set == "v2.1" else EVAL_SET_V2_SCENARIO_NAMES
-        env.set_scenarios(list(resolve_scenarios(list(names))), seed=args.seed)  # calibrated live-easy bots
+        names = args.scenario_names or (EVAL_SET_V2_1_SCENARIO_NAMES if args.scenario_set == "v2.1" else EVAL_SET_V2_SCENARIO_NAMES)
+        if set(names) & set(HELDOUT_SCENARIO_NAMES):
+            raise ValueError(f"held-out scenarios are never trained on: {sorted(set(names) & set(HELDOUT_SCENARIO_NAMES))}")
+        spawns, meta = mixed_scenario_table(list(resolve_scenarios(list(names))), args.scenario_npz, args.bank_frac)
+        print(json.dumps({"train_scenarios": {"bank": list(names), "npz": args.scenario_npz, "rows": int(len(meta))}}), flush=True)
+        env.set_scenario_table(spawns, meta, seed=args.seed)  # calibrated live-easy bots
     policy, _ = load_stage2_actor(args.ckpt, device=dev, freeze_backbone=True)
     critic = PrivCritic().to(dev)
     anchor = None
@@ -137,9 +153,9 @@ def main() -> None:
 
     def mode5_eval(seed0: int) -> dict:
         from cs2rl.cs2c.episodes import run_episodes
-        from cs2rl.live.scenarios import EVAL_SET_V2_1_SCENARIO_NAMES, resolve_scenarios
+        from cs2rl.live.scenarios import resolve_scenarios
 
-        scen = list(resolve_scenarios(list(EVAL_SET_V2_1_SCENARIO_NAMES)))
+        scen = list(resolve_scenarios(list(args.eval_scenario_names or HELDOUT_SCENARIO_NAMES)))
         eenv = CS2CVecEnv(CS2CEnvConfig(lib_path=args.lib, map_path=args.map, num_envs=args.eval_envs, backend=args.backend,
                                         draw_players=args.draw_players, draw_viewmodel=args.draw_players), device=dev)  # fmt: skip
         try:
