@@ -52,6 +52,8 @@ def _frames(batch: dict, device: torch.device):
     b, t = rgb.shape[:2]
     rgb = rgb.reshape(b * t, *rgb.shape[2:])
     per = {k: v.reshape(b * t, *v.shape[2:]) for k, v in batch["perception"].items()}
+    per["win"] = torch.arange(b).repeat_interleave(t)  # window within the batch, and step within it
+    per["t"] = torch.arange(t).repeat(b)
     keep = per["frame_ok"]
     return rgb[keep].to(device, non_blocking=True), {k: v[keep].to(device) for k, v in per.items()}
 
@@ -65,8 +67,89 @@ def _amp(device: torch.device):
 
 
 @torch.no_grad()
-def evaluate(net: PerceptionNet, loader, device, *, match_deg: float = 4.0, thresholds=(0.2, 0.3, 0.4, 0.5, 0.6), max_frames: int | None = None) -> dict:
+def _runs(seq: list[bool]) -> tuple[list[int], list[int]]:
+    """Lengths of consecutive True runs and False runs in a sequence."""
+    on, off, n, cur = [], [], 0, None
+    for x in seq:
+        if x == cur:
+            n += 1
+        else:
+            if cur is not None:
+                (on if cur else off).append(n)
+            cur, n = x, 1
+    if cur is not None:
+        (on if cur else off).append(n)
+    return on, off
+
+
+def _run_summary(lengths: list[int]) -> dict:
+    a = np.array(lengths, dtype=np.float64)
+    if not len(a):
+        return {"n": 0}
+    hist = {}
+    for lo, hi in ((1, 1), (2, 2), (3, 4), (5, 8), (9, 16), (17, 10**9)):
+        hist[f"{lo}" if lo == hi else (f"{lo}-{hi}" if hi < 10**9 else f"{lo}+")] = int(((a >= lo) & (a <= hi)).sum())
+    return {"n": int(len(a)), "mean": float(a.mean()), "p50": float(np.median(a)), "p90": float(np.quantile(a, 0.9)), "hist": hist}
+
+
+def temporal_stats(tracks: dict, fp_frames: dict, link_deg: float = 2.0) -> dict:
+    """Miss/detection runs per true-enemy track and persistence of false positives over consecutive frames.
+
+    `tracks[(window, slot)]` = [(t, detected)], `fp_frames[window]` = {t: [(yaw, pitch), ...]}.
+    """
+    miss_runs, hit_runs = [], []
+    trans = np.zeros((2, 2))  # [prev detected][now detected]
+    for seq in tracks.values():
+        seq.sort()
+        seg: list[bool] = []
+        prev_t = None
+        for t, hit in seq:
+            if prev_t is not None and t == prev_t + 1:
+                trans[int(seg[-1]), int(hit)] += 1
+            else:
+                if seg:
+                    h, m = _runs(seg)
+                    hit_runs += h
+                    miss_runs += m
+                seg = []
+            seg.append(bool(hit))
+            prev_t = t
+        if seg:
+            h, m = _runs(seg)
+            hit_runs += h
+            miss_runs += m
+    chains = []
+    for per_t in fp_frames.values():
+        live: list[tuple[float, float, int]] = []  # (yaw, pitch, chain length so far)
+        prev_t = None
+        for t in sorted(per_t):
+            if prev_t is None or t != prev_t + 1:  # a frame without false positives ends every chain
+                chains += [n for (_, _, n) in live]
+                live = []
+            nxt = []
+            for y, p in per_t[t]:
+                n = next((pl + 1 for (py, pp, pl) in live if np.hypot(py - y, pp - p) <= link_deg), 1)
+                nxt.append((y, p, n))
+            chains += [pl for (py, pp, pl) in live if not any(np.hypot(py - y, pp - p) <= link_deg for y, p, _ in nxt)]
+            live, prev_t = nxt, t
+        chains += [n for (_, _, n) in live]
+    p_miss_after_miss = trans[0, 0] / max(1.0, trans[0].sum())
+    p_miss_after_hit = trans[1, 0] / max(1.0, trans[1].sum())
+    return {
+        "miss_runs": _run_summary(miss_runs),
+        "detection_runs": _run_summary(hit_runs),
+        "p_miss_given_prev_miss": float(p_miss_after_miss),
+        "p_miss_given_prev_detected": float(p_miss_after_hit),
+        "transitions": trans.tolist(),
+        "fp_chain_lengths": _run_summary(chains),
+    }
+
+
+def evaluate(net: PerceptionNet, loader, device, *, match_deg: float = 4.0, thresholds=(0.2, 0.3, 0.4, 0.5, 0.6), max_frames: int | None = None, temporal_thr: float | None = None) -> dict:
     net.eval()
+    tracks: dict = {}
+    fp_frames: dict = {}
+    win_base = 0
     amp_dtype, _ = _amp(device)
     recs: list[tuple] = []  # matched GT: (thr, band, yaw_err, pitch_err, dist_rel_err)
     gt_n = {thr: np.zeros(len(BANDS), int) for thr in thresholds}
@@ -105,6 +188,15 @@ def evaluate(net: PerceptionNet, loader, device, *, match_deg: float = 4.0, thre
             for j in range(len(dy)):
                 if matched[j] >= 0 or not near_ignore[j]:
                     calib.append((float(d["score"][j]), matched[j] >= 0))
+            if temporal_thr is not None:
+                keep_t = d["score"] >= temporal_thr
+                w_id, t_id = win_base + int(p["win"][i]), int(p["t"][i])
+                hit_t = set(matched[keep_t][matched[keep_t] >= 0].tolist())
+                for k, slot in enumerate(gpos):
+                    tracks.setdefault((w_id, int(slot)), []).append((t_id, k in hit_t))
+                fps_t = [(float(dy[j]), float(dp[j])) for j in np.nonzero(keep_t)[0] if matched[j] < 0 and not near_ignore[j]]
+                if fps_t:
+                    fp_frames.setdefault(w_id, {})[t_id] = fps_t
             no_enemy = len(gpos) == 0 and len(gign) == 0
             team_only = no_enemy and bool(p["teammate_in_view"][i].any())
             for thr in thresholds:
@@ -128,6 +220,7 @@ def evaluate(net: PerceptionNet, loader, device, *, match_deg: float = 4.0, thre
                         j = int(np.nonzero(matched == k)[0][0])
                         recs.append((thr, band, dy[j] - gy[k], dp[j] - gp[k], (d["dist"][j] - gd[k]) / max(gd[k], 1.0)))
         frames_seen += len(rgb)
+        win_base += int(batch["rgb"].shape[0])
         if max_frames is not None and frames_seen >= max_frames:
             break
 
@@ -167,6 +260,8 @@ def evaluate(net: PerceptionNet, loader, device, *, match_deg: float = 4.0, thre
          "precision": float(c[(c[:, 0] >= lo) & (c[:, 0] < hi), 1].mean()) if ((c[:, 0] >= lo) & (c[:, 0] < hi)).any() else None}
         for lo, hi in zip(edges[:-1], edges[1:])
     ]
+    if temporal_thr is not None:
+        rep["temporal"] = {"threshold": temporal_thr, **temporal_stats(tracks, fp_frames)}
     net.train()
     return rep
 
@@ -195,7 +290,7 @@ def _loader(root: str, *, train: bool, args, seed: int = 0) -> DataLoader:
     ds = PerceptionShardDataset(
         root,
         cache_shards=4,
-        crop_steps=args.crop,
+        crop_steps=args.crop if train or args.eval_crop is None else args.eval_crop,
         crop_mode="event_jitter" if train else "center",
         recompress_prob=args.recompress_prob if train else 0.0,
         enemy_crop_prob=args.enemy_crop_prob if train else 0.0,
@@ -224,6 +319,8 @@ def main() -> int:
     ap.add_argument("--recompress-prob", type=float, default=0.8)
     ap.add_argument("--enemy-crop-prob", type=float, default=0.8, help="train crops placed over an enemy in view")
     ap.add_argument("--label-rule", choices=("sim", "agree"), default="sim", help="positive definition (see PerceptionShardDataset)")
+    ap.add_argument("--temporal-thr", type=float, default=None, help="eval-only: miss/FP run statistics at this score")
+    ap.add_argument("--eval-crop", type=int, default=None, help="eval crop length (consecutive frames); default --crop")
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--eval-frames", type=int, default=None)
     ap.add_argument("--workers", type=int, default=6)
@@ -240,7 +337,7 @@ def main() -> int:
         ck = torch.load(args.eval_only, map_location="cpu", weights_only=False)
         net = PerceptionNet(PerceptionConfig(**ck["config"])).to(device)
         net.load_state_dict(ck["model"])
-        rep = evaluate(net, val_loader, device, max_frames=args.eval_frames)
+        rep = evaluate(net, val_loader, device, max_frames=args.eval_frames, temporal_thr=args.temporal_thr)
         rep["forward_ms_10_frames"] = time_forward(net, device)
         rep["gpu"] = torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu"
         rep["checkpoint"] = args.eval_only
