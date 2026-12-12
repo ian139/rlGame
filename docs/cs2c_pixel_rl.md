@@ -43,6 +43,12 @@ JPEG q50 before the policy.
 7. **Observations**: legal obs is 16 floats (own state only), privileged obs 32 (adds nearest-enemy
    geometry); there is no per-player or team vector, so the critic uses the 32-dim privileged obs.
 
+Patches (`patches/cs2c/`, applied in order by `tools/cs2c/apply_patches.sh` before `make`):
+- `0001-bullet-recoil-scale-1.75.patch`: bullets and bot recoil compensation use aim punch × 1.75 (live fit).
+- `0002-crosshair-off.patch`: no crosshair / hit-marker overlay (`CS2_DRAW_CROSSHAIR` 0), matching live
+  captures (`cl_drawhud 0; crosshair 0`); the viewmodel and scope overlay stay. Upstream ties the
+  crosshair to `draw_viewmodel`.
+
 Build note: cs2.c's Makefile hardcodes `NVCC ?= /usr/local/cuda/bin/nvcc`; on Unity build with
 `module load cuda/12.8` and `make NVCC=$(command -v nvcc)` on an A40/A100/L40S/H100 node
 (`gpu-preempt-highvram,gpu-highvram`). The Data thread owns the build in `$WS/cs2.c`.

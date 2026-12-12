@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """cs2.c harness smoke test and throughput on one GPU (Unity A40), on the synthetic arena.
 
-1. Creates `CS2CVecEnv` (players and viewmodel off: the stub model pack has no real models).
+1. Creates `CS2CVecEnv` (players and viewmodel on only with `--draw-players` and a real model pack).
 2. Sign check of cs2.c's raw action units: one step of delta_yaw +10, delta_pitch +5 must change the own
    yaw by -10 (cs2.c turns right; `ActionMapper` negates our left-positive yaw) and pitch by +5 (down).
 3. Throughput, frames/s = envs x steps / s, for: env only; env + JPEG q50; env + JPEG + the v2 policy
@@ -55,6 +55,7 @@ def main() -> None:
     ap.add_argument("--envs", type=int, nargs="+", default=[64, 256])
     ap.add_argument("--backends", nargs="+", default=["native", "cuda_fast"])
     ap.add_argument("--steps", type=int, default=50)
+    ap.add_argument("--draw-players", action="store_true", help="players and viewmodel on (needs a real model pack)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     out = Path(args.out)
@@ -73,7 +74,7 @@ def main() -> None:
     for backend in args.backends:
         for n in args.envs:
             cfg = CS2CEnvConfig(lib_path=args.lib, map_path=args.map, num_envs=n, backend=backend,
-                                draw_players=False, draw_viewmodel=False)  # fmt: skip
+                                draw_players=args.draw_players, draw_viewmodel=args.draw_players)  # fmt: skip
             env = CS2CVecEnv(cfg, device=dev)
             obs = env.reset(seed=1)
             rec: dict = {"backend": backend, "envs": n}
