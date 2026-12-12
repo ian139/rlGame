@@ -106,6 +106,18 @@ real CS2. So real frames constrain the policy from the first update.
    Checkpoints every N updates go through the first three; a run stops when they fail twice in a row.
 4. **Live check** (stage 5, needs the user's budget): `eval_ab` of the best gated checkpoint vs v2.
 
+Built (2026-12-12): `scripts/cs2c_anchor_cache.py` + `src/cs2rl/cs2c/anchor.py` (caches on the Mac in
+`runs/cs2c_anchor/`, on Unity in `$WS/cs2c_rl/anchor/`: train 143,655 target steps from fl1 updates < 70;
+held out 14,096 from updates >= 70 and the gate store; the corrupt u0074 chunk skipped), the anchor
+losses in `scripts/train_cs2c_ppo.py` (`--anchor-cache --anchor-kl --anchor-nofire`), and
+`scripts/cs2c_real_gate.py`. Short test (L40S, mode 5, de_dust2, lr 1e-4 to provoke drift, 30 updates of
+4,096 frames; held-out real gates; v2: blind fire 0.007, teammate-only fire 0.050): without the anchor,
+blind fire rose to 0.034 / 0.052 / 0.054 and teammate-only fire to 0.13 / 0.18 / 0.20 at updates
+10 / 20 / 30 (all fail; aim also fails at 30); with KL 1.0 + no-fire 1.0, blind fire stayed at
+0.001-0.002 and teammate-only fire at 0.025-0.039 with aim unchanged (all pass). Cost: the cs2.c return
+rose more slowly with the anchor (episode return 0.94 vs 2.09 at update 30), so the long run tunes
+the weights against the gates.
+
 Build note: cs2.c's Makefile hardcodes `NVCC ?= /usr/local/cuda/bin/nvcc`; on Unity build with
 `module load cuda/12.8` and `make NVCC=$(command -v nvcc)` on an A40/A100/L40S/H100 node
 (`gpu-preempt-highvram,gpu-highvram`). The Data thread owns the build in `$WS/cs2.c`.
