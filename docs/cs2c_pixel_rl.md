@@ -1,0 +1,47 @@
+# cs2.c pixel-RL harness (track stage 4, main thread)
+
+Plumbing for training VisualActionPolicy on cs2.c (github.com/Infatoshi/cs2.c, MIT) on Unity GPUs.
+Gate: no long training until the Data thread's transfer gate (stage 3) passes; until then only short
+runs on the zero-VPK synthetic arena.
+
+## Pieces
+
+| Piece | Where |
+|---|---|
+| Synthetic arena as files the C API loads (`.cs2map` + stub model pack) | `tools/cs2c/export_synthetic_arena.cpp`; built files on Unity in `$WS/cs2c_rl/arena/` |
+| Batched env over `libcs2.so` (ctypes, torch CUDA buffers, current stream) | `src/cs2rl/cs2c/env.py` (`CS2CVecEnv`) |
+| Policy action -> cs2.c `[N, 6]` rows | `src/cs2rl/cs2c/actions.py` (`ActionMapper`) |
+| JPEG q50 round trip (nvJPEG) and visual randomisation (colour, blur, noise, recompression) | `src/cs2rl/cs2c/visual.py` |
+| Smoke test: turn signs, frames/s (env, + JPEG, + v2 policy end to end) | `scripts/cs2c_smoke.py`, `$WS/scripts/cs2c_smoke.sbatch` |
+| PPO from v2 (frozen DINOv2, 16-frame ring of frame features, privileged-obs critic) | `scripts/train_cs2c_ppo.py`, `$WS/scripts/cs2c_ppo_smoke.sbatch` |
+
+Settings matched to live capture: 448 × 252, horizontal FOV 106.26° (CS2's 90° 4:3, Hor+ to 16:9),
+no HUD (cs2.c draws none), viewmodel on when real models exist, 4 ticks per decision (16 Hz at 64 Hz),
+JPEG q50 before the policy.
+
+## API mismatches found (cs2.c `f871e70`)
+
+1. **No zero-VPK path through the C API.** `cs2_wm_create` loads a `.cs2map` file and the ~1.1 GB model
+   pack (`cs2_models.cs2mdl` next to the map); the synthetic arena exists only in memory in
+   `src/tools/bench.cu`. Worked around with the exporter (arena map + a valid stub pack, every model one
+   triangle). With the stub, players and the viewmodel must not be drawn; hitboxes/combat against
+   players are not meaningful on it.
+2. **Config yaml replaces the whole render config**, width and height included
+   (`cs2_wm_load_config_yaml`). A yaml whose size differs from the create call would overrun the
+   caller's buffers. The wrapper always writes the create size.
+3. **Weapon selection does not map** (not patched: cs2.c players hold one weapon, with no inventory, so live slot semantics would need new per-player state for primary/pistol/knife and their ammo, not a small change). `weapon_req` is weapon id + 1 and *gives* that weapon
+   (`cs2_give_weapon`) instead of selecting an owned slot; the continuous API clamps it to 0..7, so only
+   ids 0..6 (knife .. AWP) are reachable (C4 is id 7, the roster has 43). The controlled player's team is
+   not in the observation vectors. Our weapon class is therefore a no-op.
+4. **`inspect` has no cs2.c button**; dropped. Grenades in cs2.c are direct throw buttons (bits 7..10),
+   which our action space does not have.
+5. **Mode numbering disagrees inside cs2.c**: `types.h` says 0 duel 1v1, 1 skirmish 2v2, 2 comp 5v5,
+   3 free roam, 4 full-map 1v1; `config.yaml`'s comment says 0 arena, 1 flat, 2 aim, 3 duel,
+   4 full-map 1v1. To check on the GPU.
+6. **Bullet scale**: cs2.c 2.0, live fit 1.75 (`scripts/fit_recoil_scale.py`). Patched: `patches/cs2c/0001-bullet-recoil-scale-1.75.patch` makes bullets (and the bots' recoil compensation) use 1.75; the view kick keeps 2.0 × 0.45, which was never measured live. Apply with `tools/cs2c/apply_patches.sh <cs2.c dir>` before `make`.
+7. **Observations**: legal obs is 16 floats (own state only), privileged obs 32 (adds nearest-enemy
+   geometry); there is no per-player or team vector, so the critic uses the 32-dim privileged obs.
+
+Build note: cs2.c's Makefile hardcodes `NVCC ?= /usr/local/cuda/bin/nvcc`; on Unity build with
+`module load cuda/12.8` and `make NVCC=$(command -v nvcc)` on an A40/A100/L40S/H100 node
+(`gpu-preempt-highvram,gpu-highvram`). The Data thread owns the build in `$WS/cs2.c`.

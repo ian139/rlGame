@@ -1,0 +1,72 @@
+"""cs2.c harness pieces that run without a GPU: action mapping, render yaml, visual randomisation."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+from cs2rl.cs2c.actions import BTN_ATTACK, BTN_ATTACK2, BTN_DUCK, BTN_JUMP, BTN_USE, ActionMapper
+from cs2rl.cs2c.env import FOV_16_9, CS2CEnvConfig, render_yaml
+from cs2rl.cs2c.visual import VisualRandomConfig, VisualRandomizer, _gaussian_blur, jpeg_round_trip
+from cs2rl.data.schema import BUTTON_NAMES
+
+
+def _buttons(*names: str) -> torch.Tensor:
+    b = torch.zeros(1, len(BUTTON_NAMES))
+    for n in names:
+        b[0, BUTTON_NAMES.index(n)] = 1.0
+    return b
+
+
+def test_movement_buttons_and_view_map_to_cs2c_rows() -> None:
+    m = ActionMapper()
+    pc, yc = m.pitch_centers, m.yaw_centers
+    p_bin, y_bin = int(torch.argmax(pc)), int(torch.argmin(yc))
+    row = m(torch.tensor([p_bin]), torch.tensor([y_bin]), _buttons("forward", "left", "fire", "duck", "jump", "rightclick", "use", "inspect"))[0]
+    assert row[0] == 1.0 and row[1] == -1.0  # forward, strafe left
+    assert row[2] == yc[y_bin] and row[3] == pc[p_bin]
+    assert int(row[4]) == BTN_ATTACK | BTN_DUCK | BTN_JUMP | BTN_ATTACK2 | BTN_USE  # inspect dropped
+    assert row[5] == 0.0  # weapon switch: no-op
+    both = m(torch.tensor([0]), torch.tensor([0]), _buttons("forward", "back", "left", "right"))[0]
+    assert both[0] == 0.0 and both[1] == 0.0
+
+
+def test_render_yaml_keeps_the_create_size_and_capture_fov() -> None:
+    y = render_yaml(CS2CEnvConfig(lib_path="x", map_path="y", width=448, height=252, backend="optix"))
+    assert "width: 448" in y and "height: 252" in y and f"fov_deg: {FOV_16_9}" in y and "backend: optix" in y
+
+
+def test_randomizer_is_identity_when_off_and_blur_sigma_zero_is_identity() -> None:
+    rgb = torch.randint(0, 256, (3, 8, 10, 3), dtype=torch.uint8)
+    vr = VisualRandomizer(3, VisualRandomConfig(), device="cpu")
+    assert torch.equal(vr(rgb), rgb)
+    x = rgb.permute(0, 3, 1, 2).float()
+    assert torch.allclose(_gaussian_blur(x, torch.zeros(3)), x)
+    blurred = _gaussian_blur(x, torch.tensor([0.0, 2.0, 0.0]))
+    assert torch.allclose(blurred[0], x[0]) and not torch.allclose(blurred[1], x[1])
+
+
+def test_randomizer_changes_frames_and_resamples_only_done_envs() -> None:
+    rgb = torch.full((2, 8, 8, 3), 128, dtype=torch.uint8)
+    vr = VisualRandomizer(2, VisualRandomConfig(brightness=0.5, noise_std_max=5.0), device="cpu", seed=1)
+    before = {k: v.clone() for k, v in vr.params.items()}
+    assert not torch.equal(vr(rgb), rgb)
+    vr.resample(torch.tensor([True, False]))
+    assert vr.params["bright"][1] == before["bright"][1] and vr.params["bright"][0] != before["bright"][0]
+
+
+def test_cpu_jpeg_round_trip_matches_the_deploy_path() -> None:
+    from cs2rl.live.ppo import jpeg_round_trip as deploy
+
+    rgb = torch.randint(0, 256, (2, 16, 24, 3), dtype=torch.uint8)
+    out = jpeg_round_trip(rgb, 50)
+    assert np.array_equal(out[1].numpy(), deploy(rgb[1].numpy(), 50))
+    assert jpeg_round_trip(rgb, None) is rgb
+
+
+def test_env_requires_the_library() -> None:
+    from cs2rl.cs2c.env import CS2CVecEnv
+
+    with pytest.raises(OSError):
+        CS2CVecEnv(CS2CEnvConfig(lib_path="/nonexistent/libcs2.so", map_path="x"), device="cpu")
