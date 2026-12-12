@@ -322,6 +322,7 @@ def main() -> int:
     ap.add_argument("--temporal-thr", type=float, default=None, help="eval-only: miss/FP run statistics at this score")
     ap.add_argument("--eval-crop", type=int, default=None, help="eval crop length (consecutive frames); default --crop")
     ap.add_argument("--eval-every", type=int, default=2000)
+    ap.add_argument("--save-every-seconds", type=float, default=600.0)
     ap.add_argument("--eval-frames", type=int, default=None)
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--seed", type=int, default=0)
@@ -383,6 +384,7 @@ def main() -> int:
         print(f"[perception] step 0 eval on {rep0['frames']} frames: recall@0.4 {b0['recall']} fp/no-enemy frame {b0['fp_per_frame_no_enemy']:.3f}; forward 10 frames {time_forward(net, device):.1f} ms", flush=True)
     epoch = step // 1000
     t_last = time.time()
+    t_saved = time.time()
     with PreemptionHandler() as pre:
         while step < args.steps and not pre.should_stop:
             loader = _loader(args.shards_dir, train=True, args=args, seed=args.seed + epoch)
@@ -429,6 +431,10 @@ def main() -> int:
                         save(run / "best.pt")
                     save(latest)
                     print(f"[perception] step {step} recall@0.4 {b['recall']} fp/no-enemy frame {b['fp_per_frame_no_enemy']:.3f}", flush=True)
+                if time.time() - t_saved >= args.save_every_seconds:
+                    # Signal-time saves are unreliable on Unity (worker sockets vanish at teardown).
+                    save(latest)
+                    t_saved = time.time()
                 if pre.should_stop or step >= args.steps:
                     break
             epoch += 1
