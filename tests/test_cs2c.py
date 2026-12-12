@@ -70,3 +70,18 @@ def test_env_requires_the_library() -> None:
 
     with pytest.raises(OSError):
         CS2CVecEnv(CS2CEnvConfig(lib_path="/nonexistent/libcs2.so", map_path="x"), device="cpu")
+
+
+def test_scenario_table_puts_the_agent_first_and_converts_teams_and_lengths() -> None:
+    from cs2rl.cs2c.env import scenario_table
+    from cs2rl.live.scenarios import CombatScenario, SpawnPoint
+
+    sc = CombatScenario(
+        "t", "skirmish", "de_dust2", "CT",
+        (SpawnPoint("T", (1, 2, 3), 10.0), SpawnPoint("CT", (4, 5, 6), 20.0, pitch=-5.0), SpawnPoint("CT", (7, 8, 9), 30.0)),
+        max_steps=288,
+    )  # fmt: skip
+    spawns, meta = scenario_table([sc])
+    assert meta.tolist() == [[3, 288 * 4]]
+    assert spawns[0, :, 0].tolist() == [1.0, 1.0, 0.0]  # CT agent, CT mate, T enemy
+    assert spawns[0, 0].tolist() == [1.0, 4.0, 5.0, 6.0, 20.0, -5.0]

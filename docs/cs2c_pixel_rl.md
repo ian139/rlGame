@@ -48,6 +48,17 @@ Patches (`patches/cs2c/`, applied in order by `tools/cs2c/apply_patches.sh` befo
 - `0002-crosshair-off.patch`: no crosshair / hit-marker overlay (`CS2_DRAW_CROSSHAIR` 0), matching live
   captures (`cl_drawhud 0; crosshair 0`); the viewmodel and scope overlay stay. Upstream ties the
   crosshair to `draw_viewmodel`.
+- `0003-scenario-mode.patch`: mode 5 "scenario": `cs2_wm_set_scenarios(handle, spawns, meta, n, max_players, seed, stream)`
+  sets a spawn table (team, x, y, z, yaw, pitch per slot, agent in slot 0; players and round ticks per
+  scenario), switches every env to mode 5 and resets. Elimination only; bots use the 1v1 rules
+  (20-36-tick reactions, hand-shake aim noise) and hunt the nearest enemy over the nav mesh.
+  `CS2CVecEnv.set_scenarios(list[CombatScenario])` builds the table from our live scenarios.
+
+Mode choice (2026-12-12, v2 on de_dust2, A40, eval decoder, 256 episodes per mode,
+`scripts/cs2c_episode_eval.py`): mode 0 duel ends in 0.75 s median with the enemy in sight at spawn every
+time (v2 win 37.5%, damage 51); modes 4 (full-map 1v1) and 2 (5v5, agent T) time out at 115 s with v2
+never finding the enemy (damage ~0). Live v2 vs easy bots on eval set v2.1: 7-9 s rounds, 17-22% wins,
+30-52 damage. None matches, hence mode 5 with the v2.1 spawns.
 
 Visual check (2026-12-12, patched p0002 build on de_dust2): crosshair gone; map, players and viewmodel render; the orange arc seen in some frames is cs2.c's bullet tracer, which live also draws (`r_drawtracers_firstperson 1`), so it stays.
 

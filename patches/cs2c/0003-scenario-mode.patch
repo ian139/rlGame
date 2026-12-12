@@ -1,0 +1,164 @@
+diff --git a/src/engine/cs2.cu b/src/engine/cs2.cu
+index e7e9150..bde1353 100644
+--- a/src/engine/cs2.cu
++++ b/src/engine/cs2.cu
+@@ -80,6 +80,9 @@ CS2WM_EXPORT void cs2_wm_destroy(void* handle) {
+     cudaDeviceSynchronize();
+     cudaFree(w->d_envs);
+     cudaFree(w->d_acts);
++    cudaFree((void*)w->dmap.scen_spawns);
++    cudaFree((void*)w->dmap.scen_meta);
++    w->dmap.scen_spawns = NULL; w->dmap.scen_meta = NULL; w->dmap.num_scen = 0;
+     cs2_map_free_gpu(&w->dmap);
+     cs2_map_free_host(&w->hmap);
+     free(w);
+@@ -124,6 +127,36 @@ CS2WM_EXPORT void* cs2_wm_create(const char* cs2map_path, int num_envs, int widt
+     return w;
+ }
+ 
++/* rlGame patch: scenario spawn table (mode 5). */
++CS2WM_EXPORT int cs2_wm_set_scenarios(void* handle, const float* spawns_host, const int32_t* meta_host, int num_scen,
++                                      int max_players, uint32_t seed, uint64_t stream_ptr) {
++    CS2WM* w = (CS2WM*)handle;
++    if (!w || !spawns_host || !meta_host || num_scen <= 0 || max_players <= 0 || max_players > CS2_MAX_PLAYERS)
++        return set_err(-1, "cs2_wm_set_scenarios: invalid arguments");
++    for (int s = 0; s < num_scen; ++s)
++        if (meta_host[s * 2] < 1 || meta_host[s * 2] > max_players || meta_host[s * 2 + 1] < 1)
++            return set_err(-1, "cs2_wm_set_scenarios: bad scenario meta");
++    const size_t sb = (size_t)num_scen * max_players * 6 * sizeof(float), mb = (size_t)num_scen * 2 * sizeof(int32_t);
++    float* ds = NULL;
++    int32_t* dm = NULL;
++    int e = (int)cudaMalloc((void**)&ds, sb);
++    if (!e) e = (int)cudaMalloc((void**)&dm, mb);
++    if (!e) e = (int)cudaMemcpy(ds, spawns_host, sb, cudaMemcpyHostToDevice);
++    if (!e) e = (int)cudaMemcpy(dm, meta_host, mb, cudaMemcpyHostToDevice);
++    if (e) { cudaFree(ds); cudaFree(dm); return set_err(e, "cs2_wm_set_scenarios: upload"); }
++    cudaDeviceSynchronize();
++    cudaFree((void*)w->dmap.scen_spawns);
++    cudaFree((void*)w->dmap.scen_meta);
++    w->dmap.scen_spawns = ds;
++    w->dmap.scen_meta = dm;
++    w->dmap.num_scen = num_scen;
++    w->dmap.scen_max_players = max_players;
++    w->mode = 5;
++    w->seed = seed;
++    e = cs2_sim_reset_gpu(w->d_envs, w->num_envs, &w->dmap, seed, 5, S(stream_ptr));
++    return e ? set_err(e, "cs2_wm_set_scenarios: reset") : 0;
++}
++
+ CS2WM_EXPORT int cs2_wm_reset(void* handle, uint32_t seed, uint64_t stream_ptr) {
+     CS2WM* w = (CS2WM*)handle;
+     if (!w) return -1;
+diff --git a/src/engine/cs2.h b/src/engine/cs2.h
+index cdec245..275713c 100644
+--- a/src/engine/cs2.h
++++ b/src/engine/cs2.h
+@@ -40,6 +40,12 @@ int   cs2_wm_step_discrete_into(void* handle, const void* d_act_i32, int ticks_p
+                                 void* d_rgb_u8, void* d_depth_u16, void* d_legal_obs_f32, void* d_priv_obs_f32,
+                                 void* d_rewards_f32, void* d_dones_u8, uint64_t stream_ptr);
+ 
++/* rlGame patch: switch every env to mode 5 (scenario) with this spawn table and reset them.
++ * spawns_host: float [num_scen, max_players, 6] = team (0 T, 1 CT), x, y, z, yaw, pitch; slot 0 = agent.
++ * meta_host: int32 [num_scen, 2] = players in the scenario (<= max_players), round length in ticks. */
++int   cs2_wm_set_scenarios(void* handle, const float* spawns_host, const int32_t* meta_host, int num_scen,
++                           int max_players, uint32_t seed, uint64_t stream_ptr);
++
+ void  cs2_wm_get_map_info(void* handle, int* out_phys_tris, int* out_vis_tris, int* out_textures);
+ int   cs2_wm_get_map_info_v2(void* handle, int* out_i32, char* out_name);
+ int   cs2_wm_num_envs(void* handle);
+diff --git a/src/engine/types.h b/src/engine/types.h
+index 1d756df..073daa5 100644
+--- a/src/engine/types.h
++++ b/src/engine/types.h
+@@ -597,6 +597,14 @@ typedef struct {
+ 
+     void*                file_buf;
+     uint64_t             file_size;
++
++    /* rlGame patch: scenario spawn table for mode 5 (device pointers; set by cs2_wm_set_scenarios).
++     * scen_spawns [num_scen, scen_max_players, 6] = team (0 T, 1 CT), x, y, z, yaw, pitch; slot 0 is the agent.
++     * scen_meta [num_scen, 2] = players in the scenario, round length in ticks. */
++    const float*         scen_spawns;
++    const int32_t*       scen_meta;
++    int32_t              num_scen;
++    int32_t              scen_max_players;
+ } CS2Map;
+ 
+ /* =========================================================================
+@@ -783,7 +791,7 @@ typedef struct {
+     float tracer_start[3];
+     float tracer_end[3];
+     uint8_t tracer_ttl;
+-    uint8_t mode;           /* 0=duel_1v1, 1=skirmish_2v2, 2=comp_5v5, 3=free_roam, 4=fullmap_1v1 */
++    uint8_t mode;           /* 0=duel_1v1, 1=skirmish_2v2, 2=comp_5v5, 3=free_roam, 4=fullmap_1v1, 5=scenario (rlGame patch) */
+     uint16_t pad1;
+ 
+     CS2Grenade    grenades[CS2_MAX_GRENADES];
+diff --git a/src/game/bots.cuh b/src/game/bots.cuh
+index 5f9c13c..c764654 100644
+--- a/src/game/bots.cuh
++++ b/src/game/bots.cuh
+@@ -11,10 +11,10 @@ CS2_FN float cs2_probe(const CS2Map* map, CS2V3 o, float yaw_deg, float maxd) {
+     return cs2_phys_raycast(map, o3, d3, maxd, &t, n, &sf) >= 0 ? t : maxd;
+ }
+ 
+-/* Visible ticks before a bot may fire. 1v1 modes (0 duel, 4 full-map): 20..36 ticks (0.31..0.56 s),
++/* Visible ticks before a bot may fire. 1v1 modes (0 duel, 4 full-map) and 5 scenario (rlGame patch): 20..36 ticks (0.31..0.56 s),
+  * deterministic per episode/player, so a learning pixel policy gets a few decisions to react; others: 12. */
+ CS2_FN int cs2_bot_reaction_ticks(const CS2EnvState* env, int i) {
+-    if (env->mode != 0 && env->mode != 4) return 12;
++    if (env->mode != 0 && env->mode != 4 && env->mode != 5) return 12;
+     return 20 + (int)(cs2_hash_u32(env->ep_count * 0x9E3779B1u + (uint32_t)i * 0x85EBCA6Bu) % 17u);
+ }
+ /* Bomb-objective modes: 2 comp_5v5, 4 fullmap_1v1. */
+@@ -45,7 +45,7 @@ CS2_FN void cs2_bot_decide(CS2EnvState* env, int i, const CS2Map* map, CS2Action
+     if (!p->alive) return;
+     const CS2WeaponSpec* w = cs2_weapon_spec(p->weapon_id);
+     const int objective = cs2_mode_objective(env->mode);
+-    const int duelish = env->mode == 0 || env->mode == 4;
++    const int duelish = env->mode == 0 || env->mode == 4 || env->mode == 5;
+     float dist;
+     int e = cs2_nearest_enemy(env, i, &dist);
+     CS2V3 eye = cs2_eye_pos(p);
+diff --git a/src/game/tick.cuh b/src/game/tick.cuh
+index e0e6726..4a1ad17 100644
+--- a/src/game/tick.cuh
++++ b/src/game/tick.cuh
+@@ -168,14 +168,15 @@ CS2_FN float cs2_yaw_to(const float* a, const float* b) {
+     return cs2_atan2f(b[1] - a[1], b[0] - a[0]) * CS2_RAD2DEG;
+ }
+ 
+-/* Reset one env. mode: 0 duel_1v1, 1 skirmish_2v2, 2 comp_5v5, 3 free_roam, 4 fullmap_1v1. */
++/* Reset one env. mode: 0 duel_1v1, 1 skirmish_2v2, 2 comp_5v5, 3 free_roam, 4 fullmap_1v1,
++ * 5 scenario (rlGame patch: spawns and round length from map->scen_*, elimination only). */
+ CS2_FN void cs2_env_reset(CS2EnvState* env, const CS2Map* map, uint32_t seed, uint8_t mode) {
+     uint32_t ep = env->ep_count;
+     memset(env, 0, sizeof(CS2EnvState));
+     env->ep_count = ep;
+     env->rng_state = cs2_hash_u32(seed ^ 0x9E3779B9u);
+     uint32_t* rng = &env->rng_state;
+-    env->mode = mode > 4 ? 3 : mode;
++    env->mode = mode > 5 ? 3 : mode;
+     env->controlled_idx = 0;
+     env->bomb_site = (uint8_t)(cs2_rng_u32(rng) & 1u);
+     int agent_team = 0;
+@@ -224,6 +225,19 @@ CS2_FN void cs2_env_reset(CS2EnvState* env, const CS2Map* map, uint32_t seed, ui
+             cs2_spawn_point(map, team[k], k < h ? k : k - h, team[k] == 0 ? off_t : off_ct, rng, pos[k], &yaw[k]);
+         }
+         env->max_ticks = 115 * CS2_TICK_RATE;
++    } else if (env->mode == 5 && map->num_scen > 0) {
++        const int s = (int)(cs2_rng_u32(rng) % (uint32_t)map->num_scen);
++        np = map->scen_meta[s * 2 + 0];
++        if (np > CS2_MAX_PLAYERS) np = CS2_MAX_PLAYERS;
++        if (np > map->scen_max_players) np = map->scen_max_players;
++        for (int k = 0; k < np; ++k) {
++            const float* row = map->scen_spawns + ((size_t)s * map->scen_max_players + k) * 6;
++            team[k] = row[0] > 0.5f ? 1 : 0;
++            pos[k][0] = row[1]; pos[k][1] = row[2]; pos[k][2] = row[3];
++            yaw[k] = row[4];
++            pitch[k] = row[5];
++        }
++        env->max_ticks = map->scen_meta[s * 2 + 1];
+     } else {
+         np = 1;
+         team[0] = (int)(cs2_rng_u32(rng) & 1u);
