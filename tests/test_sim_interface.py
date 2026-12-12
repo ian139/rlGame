@@ -179,3 +179,55 @@ def test_observe_detections_reproduces_the_sims_own_schema_7_observation() -> No
     live.core.observe_detections(*live_inputs(sim), obs)
     assert np.allclose(obs[:, 0], sim.obs_all[:, 0], atol=2e-3), np.abs(obs[:, 0] - sim.obs_all[:, 0]).max()
     assert (_blocks(sim)[:, :, 3] > 0).any(), "some enemies were in view"
+
+
+def _static_env(**perc) -> FastSimVecEnv:
+    """Ego and a frozen, non-shooting bot facing each other across A long, so the bot stays in view."""
+    from cs2rl.live.scenarios import CombatScenario, SpawnPoint
+
+    sc = CombatScenario(
+        name="perc_static", kind="duel", map_name="de_dust2", ego_team="CT", max_steps=4000,
+        spawns=(SpawnPoint("CT", (1420.0, 1280.0, -4.0), yaw=-105.0, weapon="weapon_m4a1"), SpawnPoint("T", (1300.0, 860.0, 6.0), yaw=75.0, weapon="weapon_ak47")),
+    )  # fmt: skip
+    params = {("sim", "obs_live_compat"): 1.0, ("sim", "obs_nav_hint"): 2.0, ("sim", "obs_aim_hint"): 2.0, ("sim", "perceive"): 1.0,
+              ("sim", "radar_dropout"): 1.0, ("bot", "move_mode"): 0.0, ("bot", "reaction_time"): 1e9}  # fmt: skip
+    params.update({("sim", f"perc_{k}"): float(v) for k, v in perc.items()})
+    env = FastSimVecEnv(FastSimConfig(num_envs=512, scenarios=(sc,), obs_mode="legal", seed=4, auto_reset=False, params=params))
+    env.reset(4)
+    return env
+
+
+def _seen_series(env: FastSimVecEnv, steps: int = 64) -> np.ndarray:
+    z = np.zeros(env.num_envs, np.float32)
+    out = []
+    for _ in range(steps):
+        out.append((_blocks(env)[:, :, 3] > 0).sum(axis=1))
+        env.step({"delta_pitch": z, "delta_yaw": z, "buttons": np.zeros((env.num_envs, 12), np.float32)})
+    return np.stack(out, 1)  # [B, T] detections per step
+
+
+def test_misses_follow_the_two_state_chain() -> None:
+    truth = _seen_series(_static_env())
+    assert truth.min() == 1, "the frozen bot stays in view"
+    seen = _seen_series(_static_env(miss=0.18, miss_run=0.83)) > 0
+    prev, nxt = seen[:, :-1], seen[:, 1:]
+    p_mm = float((~nxt & ~prev).sum() / (~prev).sum())
+    p_dm = float((~nxt & prev).sum() / prev.sum())
+    assert abs(p_mm - 0.83) < 0.02 and abs(p_dm - 0.18) < 0.02, (p_mm, p_dm)
+    assert abs(float((~seen).mean()) - 0.18 / (0.18 + 0.17)) < 0.03, "long-run miss rate of the chain"
+
+
+def test_false_positives_persist_for_the_set_number_of_steps() -> None:
+    fp = _seen_series(_static_env(miss=1.0, fp_rate=0.3, fp_keep=0.5)) > 0
+    runs = []
+    for row in fp:
+        n = 0
+        for v in row:
+            if v:
+                n += 1
+            elif n:
+                runs.append(n)
+                n = 0
+    # A step with a phantom continues the run if it persists (0.5) or a new one starts (0.3):
+    # mean run length 1 / (1 - (0.5 + 0.5 * 0.3)).
+    assert abs(np.mean(runs) - 1.0 / (1.0 - 0.65)) < 0.2, np.mean(runs)

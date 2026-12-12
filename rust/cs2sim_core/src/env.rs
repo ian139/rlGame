@@ -274,6 +274,13 @@ pub struct SimParams {
     pub perc_delay: u32,
     /// Keep sound in schema 7 (the sound ablation only: live has no sound).
     pub perc_sound: bool,
+    /// Misses come in runs (Data thread, v0 on 4 s crops): with `perc_miss_run` > 0 an enemy
+    /// missed last step is missed again with this probability (`perc_miss` and its distance
+    /// term then apply after a detection), and an enemy that just came into view starts from
+    /// the chain's long-run miss rate. 0 = independent draws.
+    pub perc_miss_run: f32,
+    /// Chance a false positive persists to the next step at the same spot (0 = one-step blips).
+    pub perc_fp_keep: f32,
 }
 
 impl Default for SimParams {
@@ -326,6 +333,8 @@ impl Default for SimParams {
             perc_fp_rate: 0.0,
             perc_delay: 0,
             perc_sound: false,
+            perc_miss_run: 0.0,
+            perc_fp_keep: 0.0,
         }
     }
 }
@@ -535,6 +544,11 @@ pub struct Env {
     pseen_pos: [[V3; MAXP]; MAXP],
     pending: [[Option<Det>; MAX_DETS]; MAXP],
     radar_on: bool,
+    /// Miss chain state per (observer, enemy): in view last step, missed last step; and the
+    /// observer's false positive of last step.
+    pinview: [[bool; MAXP]; MAXP],
+    pmissed: [[bool; MAXP]; MAXP],
+    pfp: [Option<Det>; MAXP],
 }
 
 /// One perceived enemy detection: where its aim point is (world, projected with the view of
@@ -708,6 +722,9 @@ impl BatchEnv {
                 pseen_pos: [[V3::ZERO; MAXP]; MAXP],
                 pending: [[None; MAX_DETS]; MAXP],
                 radar_on: true,
+                pinview: [[false; MAXP]; MAXP],
+                pmissed: [[false; MAXP]; MAXP],
+                pfp: [None; MAXP],
             })
             .collect();
         let allowed = (0..scenarios.len()).collect();
@@ -1305,6 +1322,9 @@ impl BatchEnv {
         e.pnow = [[None; MAXP]; MAXP];
         e.pseen_time = [[-1.0; MAXP]; MAXP];
         e.pending = [[None; MAX_DETS]; MAXP];
+        e.pinview = [[false; MAXP]; MAXP];
+        e.pmissed = [[false; MAXP]; MAXP];
+        e.pfp = [None; MAXP];
         e.radar_on = self.sp.radar_spots;
         if self.sp.perceive && self.sp.radar_spots && self.sp.radar_dropout > 0.0 {
             e.radar_on = self.uniform(e, STREAM_PERC) >= self.sp.radar_dropout;
@@ -2008,11 +2028,30 @@ impl BatchEnv {
             for j in 0..e.n {
                 let q = e.players[j];
                 if j == k || !q.alive || q.team == me.team || nd == MAX_DETS {
+                    e.pinview[k][j] = false;
                     continue;
                 }
-                let Some((yaw_err, pitch_err, dist)) = self.own_view_aim(&me, &q) else { continue };
-                let miss = (self.sp.perc_miss + self.sp.perc_miss_per_km * dist / 1000.0).clamp(0.0, 1.0);
-                if miss > 0.0 && self.uniform(e, STREAM_PERC) < miss {
+                let Some((yaw_err, pitch_err, dist)) = self.own_view_aim(&me, &q) else {
+                    e.pinview[k][j] = false;
+                    continue;
+                };
+                let base = (self.sp.perc_miss + self.sp.perc_miss_per_km * dist / 1000.0).clamp(0.0, 1.0);
+                let miss = if self.sp.perc_miss_run > 0.0 {
+                    let missed_before = if e.pinview[k][j] {
+                        e.pmissed[k][j]
+                    } else {
+                        // Newly in view: start from the chain's long-run miss rate.
+                        let stationary = base / (base + 1.0 - self.sp.perc_miss_run).max(1e-6);
+                        self.uniform(e, STREAM_PERC) < stationary
+                    };
+                    if missed_before { self.sp.perc_miss_run } else { base }
+                } else {
+                    base
+                };
+                e.pinview[k][j] = true;
+                let missed = miss > 0.0 && self.uniform(e, STREAM_PERC) < miss;
+                e.pmissed[k][j] = missed;
+                if missed {
                     continue;
                 }
                 let yaw = yaw_err + self.sp.perc_yaw_sd * self.normal(e);
@@ -2022,12 +2061,25 @@ impl BatchEnv {
                 dets[nd] = Some(Det { aim: eye + dir * d, dist: d });
                 nd += 1;
             }
-            if self.sp.perc_fp_rate > 0.0 && nd < MAX_DETS && self.uniform(e, STREAM_PERC) < self.sp.perc_fp_rate {
-                let yaw = (self.uniform(e, STREAM_PERC) * 2.0 - 1.0) * VIEW_HALF_YAW;
-                let pitch = (self.uniform(e, STREAM_PERC) * 2.0 - 1.0) * 15.0;
-                let d = 200.0 + 2300.0 * self.uniform(e, STREAM_PERC);
-                let (dir, _, _) = angle_vectors(me.pitch + pitch, me.yaw + yaw);
-                dets[nd] = Some(Det { aim: eye + dir * d, dist: d });
+            let last_fp = e.pfp[k];
+            let kept = match last_fp {
+                Some(fp) if self.sp.perc_fp_keep > 0.0 && self.uniform(e, STREAM_PERC) < self.sp.perc_fp_keep => Some(fp),
+                _ => None,
+            };
+            e.pfp[k] = None;
+            if nd < MAX_DETS {
+                if let Some(fp) = kept {
+                    // A persisting false positive: the same world spot, re-ranged from here.
+                    dets[nd] = Some(Det { aim: fp.aim, dist: (fp.aim - eye).len() });
+                    e.pfp[k] = dets[nd];
+                } else if self.sp.perc_fp_rate > 0.0 && self.uniform(e, STREAM_PERC) < self.sp.perc_fp_rate {
+                    let yaw = (self.uniform(e, STREAM_PERC) * 2.0 - 1.0) * VIEW_HALF_YAW;
+                    let pitch = (self.uniform(e, STREAM_PERC) * 2.0 - 1.0) * 15.0;
+                    let d = 200.0 + 2300.0 * self.uniform(e, STREAM_PERC);
+                    let (dir, _, _) = angle_vectors(me.pitch + pitch, me.yaw + yaw);
+                    dets[nd] = Some(Det { aim: eye + dir * d, dist: d });
+                    e.pfp[k] = dets[nd];
+                }
             }
             let used = if self.sp.perc_delay > 0 { std::mem::replace(&mut e.pending[k], dets) } else { dets };
             self.ingest(e, k, &used, now);
@@ -2846,6 +2898,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty, bomb, plant_time, defuse_time,
     defuse_time_kit, bomb_timer, defuse_range, pickup_range, obs_bomb, perceive, radar_spots, radar_dropout,
     perc_miss, perc_miss_per_km, perc_yaw_sd, perc_pitch_sd, perc_dist_sd, perc_fp_rate, perc_delay, perc_sound,
+    perc_miss_run, perc_fp_keep,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
