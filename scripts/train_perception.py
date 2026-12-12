@@ -286,7 +286,37 @@ def time_forward(net: PerceptionNet, device: torch.device, n_frames: int = 10, r
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
-def _loader(root: str, *, train: bool, args, seed: int = 0) -> DataLoader:
+def merge_batches(a: dict, b: dict) -> dict:
+    """Stack two collated batches along the window axis (only the keys training reads)."""
+    return {"rgb": torch.cat([a["rgb"], b["rgb"]]),
+            "perception": {k: torch.cat([a["perception"][k], b["perception"][k]]) for k in a["perception"]}}
+
+
+def train_batches(args, epoch: int):
+    """One epoch over the primary shards; with --synth-shards-dir each batch also gets
+    --synth-windows extra windows from the synthetic set (cycled), on top of the primary ones."""
+    real = _loader(args.shards_dir, train=True, args=args, seed=args.seed + epoch)
+    real.sampler.set_epoch(epoch)
+    if not args.synth_shards_dir:
+        yield from real
+        return
+    synth = _loader(args.synth_shards_dir, train=True, args=args, seed=args.seed + 7919 + epoch, batch_windows=args.synth_windows)
+    s_epoch = epoch
+    synth.sampler.set_epoch(s_epoch)
+    s_it = iter(synth)
+    for batch in real:
+        try:
+            s = next(s_it)
+        except StopIteration:
+            s_epoch += 1000
+            synth.sampler.set_epoch(s_epoch)
+            s_it = iter(synth)
+            s = next(s_it)
+        yield merge_batches(batch, s)
+
+
+def _loader(root: str, *, train: bool, args, seed: int = 0, batch_windows: int | None = None) -> DataLoader:
+    bw = batch_windows or args.batch_windows
     ds = PerceptionShardDataset(
         root,
         cache_shards=4,
@@ -298,14 +328,16 @@ def _loader(root: str, *, train: bool, args, seed: int = 0) -> DataLoader:
     )
     if train:
         sampler = ShardGroupedSampler(ds.manifest, seed=seed, ring_shards=4, balanced=True)
-        return DataLoader(ds, batch_size=args.batch_windows, sampler=sampler, num_workers=args.workers,
+        return DataLoader(ds, batch_size=bw, sampler=sampler, num_workers=args.workers,
                           collate_fn=policy_collate_fn, drop_last=True, persistent_workers=args.workers > 0)
-    return DataLoader(ds, batch_size=args.batch_windows, shuffle=False, num_workers=args.workers, collate_fn=policy_collate_fn)
+    return DataLoader(ds, batch_size=bw, shuffle=False, num_workers=args.workers, collate_fn=policy_collate_fn)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--shards-dir")
+    ap.add_argument("--synth-shards-dir", default=None, help="extra (e.g. cs2.c) shards mixed into every batch")
+    ap.add_argument("--synth-windows", type=int, default=2, help="windows per batch from --synth-shards-dir, added to --batch-windows")
     ap.add_argument("--val-shards-dir", required=True)
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--init-policy", default=None, help="VisualActionPolicy checkpoint for the backbone")
@@ -387,9 +419,7 @@ def main() -> int:
     t_saved = time.time()
     with PreemptionHandler() as pre:
         while step < args.steps and not pre.should_stop:
-            loader = _loader(args.shards_dir, train=True, args=args, seed=args.seed + epoch)
-            loader.sampler.set_epoch(epoch)
-            for batch in loader:
+            for batch in train_batches(args, epoch):
                 rgb, per = _frames(batch, device)
                 if len(rgb) == 0:
                     continue

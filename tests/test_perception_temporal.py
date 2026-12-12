@@ -32,3 +32,34 @@ def test_temporal_stats_miss_runs_and_fp_chains() -> None:
     assert r["p_miss_given_prev_miss"] == pytest.approx(2 / 3)
     assert r["p_miss_given_prev_detected"] == pytest.approx(1.0)
     assert sorted(r["fp_chain_lengths"]["hist"].items()) == sorted({"1": 2, "2": 0, "3-4": 1, "5-8": 0, "9-16": 0, "17+": 0}.items())
+
+
+def test_train_batches_adds_synth_windows(monkeypatch) -> None:
+    import types
+
+    import torch
+
+    def fake_loader(root, *, train, args, seed=0, batch_windows=None):
+        n = batch_windows or args.batch_windows
+        fill = 1.0 if root == "real" else 2.0
+        batches = [{"rgb": torch.full((n, 1, 3, 2), fill), "extra": 0,
+                    "perception": {"pos": torch.full((n, 1, 3, 5), fill), "yaw": torch.zeros(n, 1, 3, 5)}} for _ in range(4 if root == "real" else 3)]
+        return types.SimpleNamespace(sampler=types.SimpleNamespace(set_epoch=lambda e: None), __iter__=None, batches=batches)
+
+    class L:
+        def __init__(self, ns):
+            self.sampler, self.batches = ns.sampler, ns.batches
+
+        def __iter__(self):
+            return iter(self.batches)
+
+    monkeypatch.setattr(tp, "_loader", lambda *a, **k: L(fake_loader(*a, **k)))
+    args = types.SimpleNamespace(shards_dir="real", synth_shards_dir=None, synth_windows=2, batch_windows=4, seed=0)
+    plain = list(tp.train_batches(args, 0))
+    assert len(plain) == 4 and plain[0]["rgb"].shape[0] == 4
+    args.synth_shards_dir = "synth"
+    mixed = list(tp.train_batches(args, 0))
+    assert len(mixed) == 4  # one epoch of the real set; the 3-batch synthetic set cycles
+    for b in mixed:
+        assert b["rgb"].shape[0] == 6 and b["perception"]["pos"].shape[0] == 6
+        assert (b["rgb"][:4] == 1).all() and (b["rgb"][4:] == 2).all()
