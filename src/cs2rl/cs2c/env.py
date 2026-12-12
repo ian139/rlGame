@@ -29,6 +29,10 @@ from cs2rl.live.scenarios import CombatScenario
 LEGAL_OBS_DIM = 16
 PRIV_OBS_DIM = 32
 FOV_16_9 = 106.260205  # CS2_DEFAULT_FOV_16_9: 90 deg at 4:3, Hor+ to 16:9
+# Mode-5 bot skill calibrated to our live easy (difficulty 0) bots on eval set v2.1 (2026-12-12,
+# v2, de_dust2, 384 episodes per setting): react 64-112 ticks, aim gain 0.15, aim noise x2.5, no grenades.
+# v2 then dies 0.71 / kills 0.31 / deals 40 damage per episode in cs2.c vs 0.60 / 0.24 / 37 live.
+LIVE_EASY_BOT_SKILL = (64, 112, 0.15, 2.5, False)
 
 
 @dataclass(frozen=True)
@@ -180,10 +184,16 @@ class CS2CVecEnv:
         self._check(rc, "step_continuous_into")
         return {"rgb": self.rgb, "legal": self.legal, "priv": self.priv, "reward": self.reward, "done": self.done}
 
-    def set_scenarios(self, scenarios: list[CombatScenario], seed: int = 0) -> None:
-        """Switch every env to cs2.c mode 5 with these scenarios (patch 0003) and reset them."""
+    def set_scenarios(
+        self,
+        scenarios: list[CombatScenario],
+        seed: int = 0,
+        bot_skill: tuple[int, int, float, float, bool] = LIVE_EASY_BOT_SKILL,
+    ) -> None:
+        """Switch every env to cs2.c mode 5 with these scenarios and bot skill (patch 0003) and reset them."""
         if not hasattr(self.lib, "cs2_wm_set_scenarios"):
             raise RuntimeError("this libcs2 build has no cs2_wm_set_scenarios (needs patches/cs2c/0003)")
+        self.set_bot_skill(*bot_skill)
         spawns, meta = scenario_table(scenarios, self.cfg.ticks_per_step)
         spawns, meta = np.ascontiguousarray(spawns), np.ascontiguousarray(meta)
         rc = self.lib.cs2_wm_set_scenarios(self.handle, spawns.ctypes.data, meta.ctypes.data, spawns.shape[0],

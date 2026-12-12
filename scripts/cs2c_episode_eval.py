@@ -70,7 +70,7 @@ def main() -> None:
     ap.add_argument("--waves", type=int, default=2)
     ap.add_argument("--backend", default="cuda_fast")
     ap.add_argument("--scenario-set", default="v2.1", help="live eval set for mode 5 (patch 0003)")
-    ap.add_argument("--skills", nargs="+", default=["20:36:0.35:1:1"],
+    ap.add_argument("--skills", nargs="+", default=["64:112:0.15:2.5:0"],
                     help="mode-5 bot skills to sweep, each react_min:react_max:aim_gain:jitter_scale:grenades")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -99,8 +99,7 @@ def main() -> None:
             names = EVAL_SET_V2_1_SCENARIO_NAMES if args.scenario_set == "v2.1" else EVAL_SET_V2_SCENARIO_NAMES
             scen = list(resolve_scenarios(list(names)))
             rmin, rmax, gain, jit, gren = skill.split(":")
-            env.set_bot_skill(int(rmin), int(rmax), float(gain), float(jit), bool(int(gren)))
-            env.set_scenarios(scen, seed=5000)
+            env.set_scenarios(scen, seed=5000, bot_skill=(int(rmin), int(rmax), float(gain), float(jit), bool(int(gren))))
             cap = max(sc.max_steps for sc in scen) + 8
         else:
             cap = MAX_TICKS[mode] * 16 + 8

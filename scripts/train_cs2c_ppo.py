@@ -68,7 +68,8 @@ def main() -> None:
     ap.add_argument("--ent-coef", type=float, default=0.001)
     ap.add_argument("--jpeg-quality", type=int, default=50)
     ap.add_argument("--backend", default="native")
-    ap.add_argument("--mode", type=int, default=0)
+    ap.add_argument("--mode", type=int, default=0, help="cs2.c mode; 5 = our eval scenarios (patch 0003)")
+    ap.add_argument("--scenario-set", default="v2.1")
     ap.add_argument("--draw-players", action="store_true", help="needs a real model pack (not the stub)")
     ap.add_argument("--randomize", action="store_true", help="visual randomisation (colour, blur, noise, recompression)")
     ap.add_argument("--out", required=True)
@@ -81,10 +82,19 @@ def main() -> None:
     n, t_len = args.envs, args.rollout
 
     env = CS2CVecEnv(
-        CS2CEnvConfig(lib_path=args.lib, map_path=args.map, num_envs=n, backend=args.backend, mode=args.mode,
+        CS2CEnvConfig(lib_path=args.lib, map_path=args.map, num_envs=n, backend=args.backend, mode=0 if args.mode == 5 else args.mode,
                       draw_players=args.draw_players, draw_viewmodel=args.draw_players, seed=args.seed),
         device=dev,
     )  # fmt: skip
+    if args.mode == 5:
+        from cs2rl.live.scenarios import (
+            EVAL_SET_V2_1_SCENARIO_NAMES,
+            EVAL_SET_V2_SCENARIO_NAMES,
+            resolve_scenarios,
+        )
+
+        names = EVAL_SET_V2_1_SCENARIO_NAMES if args.scenario_set == "v2.1" else EVAL_SET_V2_SCENARIO_NAMES
+        env.set_scenarios(list(resolve_scenarios(list(names))), seed=args.seed)  # calibrated live-easy bots
     policy, _ = load_stage2_actor(args.ckpt, device=dev, freeze_backbone=True)
     critic = PrivCritic().to(dev)
     mapper = ActionMapper(device=dev)

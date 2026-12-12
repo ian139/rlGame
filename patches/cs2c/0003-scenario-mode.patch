@@ -1,5 +1,5 @@
 diff --git a/src/engine/cs2.cu b/src/engine/cs2.cu
-index e7e9150..b82211e 100644
+index e7e9150..d2d443e 100644
 --- a/src/engine/cs2.cu
 +++ b/src/engine/cs2.cu
 @@ -80,6 +80,9 @@ CS2WM_EXPORT void cs2_wm_destroy(void* handle) {
@@ -12,7 +12,7 @@ index e7e9150..b82211e 100644
      cs2_map_free_gpu(&w->dmap);
      cs2_map_free_host(&w->hmap);
      free(w);
-@@ -124,6 +127,54 @@ CS2WM_EXPORT void* cs2_wm_create(const char* cs2map_path, int num_envs, int widt
+@@ -124,6 +127,56 @@ CS2WM_EXPORT void* cs2_wm_create(const char* cs2map_path, int num_envs, int widt
      return w;
  }
  
@@ -53,7 +53,9 @@ index e7e9150..b82211e 100644
 +CS2WM_EXPORT int cs2_wm_set_bot_skill(void* handle, int react_min_ticks, int react_max_ticks, float aim_gain,
 +                                      float jitter_scale, int grenades) {
 +    CS2WM* w = (CS2WM*)handle;
-+    if (!w || react_min_ticks < 0 || react_max_ticks < react_min_ticks || !(aim_gain > 0.0f) || aim_gain > 1.0f ||
++    /* react_max <= 127: the bot reaction counter lives in 7 bits (cs2_bot_set_react saturates at 127),
++     * so a longer draw would mean a bot that never fires. */
++    if (!w || react_min_ticks < 0 || react_max_ticks < react_min_ticks || react_max_ticks > 127 || !(aim_gain > 0.0f) || aim_gain > 1.0f ||
 +        jitter_scale < 0.0f)
 +        return set_err(-1, "cs2_wm_set_bot_skill: invalid arguments");
 +    w->dmap.bot_react_min = react_min_ticks;
@@ -68,7 +70,7 @@ index e7e9150..b82211e 100644
      CS2WM* w = (CS2WM*)handle;
      if (!w) return -1;
 diff --git a/src/engine/cs2.h b/src/engine/cs2.h
-index cdec245..63cd26f 100644
+index cdec245..1ffb20e 100644
 --- a/src/engine/cs2.h
 +++ b/src/engine/cs2.h
 @@ -40,6 +40,19 @@ int   cs2_wm_step_discrete_into(void* handle, const void* d_act_i32, int ticks_p
@@ -82,7 +84,7 @@ index cdec245..63cd26f 100644
 +                           int max_players, uint32_t seed, uint64_t stream_ptr);
 +
 +/* rlGame patch: mode-5 bot skill. Reaction (ticks of sight before a bot may fire) is drawn in
-+ * [react_min_ticks, react_max_ticks] per episode and bot; aim_gain is the per-tick fraction of the aim
++ * [react_min_ticks, react_max_ticks] (max 127: the counter is 7 bits) per episode and bot; aim_gain is the per-tick fraction of the aim
 + * error corrected (upstream 0.35); jitter_scale multiplies the 1v1 per-tick aim noise (upstream 1);
 + * grenades: 1 = everyone spawns with HE/flash/smoke/molotov (upstream), 0 = none. Applies from the next reset. */
 +int   cs2_wm_set_bot_skill(void* handle, int react_min_ticks, int react_max_ticks, float aim_gain, float jitter_scale,
