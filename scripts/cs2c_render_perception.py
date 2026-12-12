@@ -45,6 +45,8 @@ SMOKE_SIZE, SMOKE_ACTIVE, N_SMOKES = 28, 24, 4
 MAX_P = 10
 EYE_STAND, EYE_DUCK, VIEW_PUNCH = 64.0, 46.0, 0.9
 FOV_16_9 = 106.260205
+DIST_EDGES = (0.0, 500.0, 1000.0, 2000.0, 1e9)
+DIST_BANDS = ("0-500", "500-1000", "1000-2000", "2000+")
 
 
 class _CudaPtr:
@@ -209,11 +211,13 @@ def label_batch(st: dict[str, np.ndarray], depth: np.ndarray, w: int, h: int, fo
 
 
 class Controller:
-    """Scripted ego: alternate between tracking the nearest enemy (noisy, rate-limited) and looking around."""
+    """Scripted ego: alternate between tracking the nearest enemy (noisy, rate-limited) and looking around.
+    While tracking, about half the time it also walks at the enemy, so close-range (< 500 u) views occur."""
 
     def __init__(self, n: int, rng: np.random.Generator) -> None:
         self.rng, self.n = rng, n
         self.mode = rng.random(n) < 0.6
+        self.approach = rng.random(n) < 0.5
         self.timer = rng.integers(8, 48, n)
         self.yaw_vel = np.zeros(n)
         self.move = rng.integers(-1, 2, (n, 2)).astype(np.float32)
@@ -223,6 +227,7 @@ class Controller:
         self.timer -= 1
         flip = self.timer <= 0
         self.mode[flip] = self.rng.random(flip.sum()) < 0.6
+        self.approach[flip] = self.rng.random(flip.sum()) < 0.5
         self.timer[flip] = self.rng.integers(8, 48, flip.sum())
         newmove = self.rng.random(self.n) < 0.06
         self.move[newmove] = self.rng.integers(-1, 2, (newmove.sum(), 2))
@@ -244,6 +249,8 @@ class Controller:
                 want_yaw = float(np.clip(self.yaw_vel[i], -15, 15))
                 want_pitch = float(np.clip(-st["pitch"][i, c] * 0.1 + self.rng.normal(0, 0.6), -4, 4))
             a[i, 0], a[i, 1] = self.move[i]
+            if self.mode[i] and self.approach[i] and others.any():
+                a[i, 0] = 1.0  # walk at the tracked enemy (strafe stays random)
             a[i, 2] = -want_yaw  # cs2.c delta_yaw positive turns right; ours positive = left
             a[i, 3] = want_pitch
             btn = 0
@@ -293,6 +300,8 @@ def main() -> int:
     shard_i = 0
     t0 = time.time()
     frames_done = 0
+    dist_counts = np.zeros(len(DIST_BANDS), np.int64)
+    enemy_frames = 0
     n, T, W, H = args.num_envs, args.steps, args.width, args.height
     for rnd in range(args.rounds):
         rgb_all = np.zeros((n, T, H, W, 3), np.uint8)
@@ -371,15 +380,20 @@ def main() -> int:
                     "start_frame": 0, "start_tick": int(ticks[i, 0]),
                 })
             shard_i += 1
+        vis_all = lab["in_view"] & lab["is_enemy"] & ~smoke[..., None] & ok[..., None]
+        dist_counts += np.histogram(lab["aim_dist"][vis_all], bins=DIST_EDGES)[0]
+        enemy_frames += int(vis_all.any(-1).sum())
         for f in futures:
             f.result()
         pool.shutdown()
         print(f"[cs2c_render] round {rnd + 1}/{args.rounds}: {frames_done} frames, {frames_done / (time.time() - t0):.0f} fps incl. labels+encode", flush=True)
 
     man = pd.DataFrame(rows)
+    print(f"[cs2c_render] visible-enemy distance bands {DIST_BANDS}: {dist_counts.tolist()}; frames with an enemy {enemy_frames / max(1, frames_done):.3f}", flush=True)
     man.to_parquet(out / "manifest.parquet", index=False)
     summary = {
         "windows": len(man), "frames": int(len(man) * T), "shards": shard_i, "enemy_window_share": float((man.scenario == "enemy_los").mean()),
+        "enemy_frame_share": enemy_frames / max(1, frames_done), "visible_enemy_dist_bands": dict(zip(map(str, DIST_BANDS), dist_counts.tolist())),
         "seconds": time.time() - t0, "args": vars(args),
     }
     (out / "manifest.json").write_text(json.dumps(summary, indent=2) + "\n")
