@@ -8,6 +8,7 @@ runs on the zero-VPK synthetic arena.
 
 | Piece | Where |
 |---|---|
+| Real de_dust2 `.cs2map` + model pack (export + bake steps) | `tools/cs2c/EXPORT.md`; built files on Unity in `$WS/cs2c_assets/cache/`; render check `scripts/cs2c_render_sample.py` |
 | Synthetic arena as files the C API loads (`.cs2map` + stub model pack) | `tools/cs2c/export_synthetic_arena.cpp`; built files on Unity in `$WS/cs2c_rl/arena/` |
 | Batched env over `libcs2.so` (ctypes, torch CUDA buffers, current stream) | `src/cs2rl/cs2c/env.py` (`CS2CVecEnv`) |
 | Policy action -> cs2.c `[N, 6]` rows | `src/cs2rl/cs2c/actions.py` (`ActionMapper`) |
