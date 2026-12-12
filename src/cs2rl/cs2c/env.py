@@ -29,10 +29,11 @@ from cs2rl.live.scenarios import CombatScenario
 LEGAL_OBS_DIM = 16
 PRIV_OBS_DIM = 32
 FOV_16_9 = 106.260205  # CS2_DEFAULT_FOV_16_9: 90 deg at 4:3, Hor+ to 16:9
-# Mode-5 bot skill calibrated to our live easy (difficulty 0) bots on eval set v2.1 (2026-12-12,
-# v2, de_dust2, 384 episodes per setting): react 64-112 ticks, aim gain 0.15, aim noise x2.5, no grenades.
-# v2 then dies 0.71 / kills 0.31 / deals 40 damage per episode in cs2.c vs 0.60 / 0.24 / 37 live.
-LIVE_EASY_BOT_SKILL = (64, 112, 0.15, 2.5, False)
+# Mode-5 bot skill calibrated to our live easy (difficulty 0) bots on eval set v2.1 (2026-12-12, v2 on its
+# deploy frame path: no JPEG; de_dust2, 384 episodes per setting): react 12-24 ticks, aim gain 0.35, aim noise
+# x1, no grenades. v2 then dies 0.53 / kills 0.26 / deals 37 damage per episode in cs2.c vs 0.60 / 0.24 / 37
+# live; wins 47% vs 19% (bot teammates in the multi-player scenarios).
+LIVE_EASY_BOT_SKILL = (12, 24, 0.35, 1.0, False)
 
 
 @dataclass(frozen=True)
