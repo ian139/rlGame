@@ -85,3 +85,30 @@ def test_scenario_table_puts_the_agent_first_and_converts_teams_and_lengths() ->
     assert meta.tolist() == [[3, 288 * 4]]
     assert spawns[0, :, 0].tolist() == [1.0, 1.0, 0.0]  # CT agent, CT mate, T enemy
     assert spawns[0, 0].tolist() == [1.0, 4.0, 5.0, 6.0, 20.0, -5.0]
+
+
+def test_anchor_windows_stop_at_the_chunk_start() -> None:
+    from cs2rl.cs2c.anchor import CTX, windows
+
+    feats = torch.arange(40, dtype=torch.float16).view(20, 2)  # frame i has features (2i, 2i+1)
+    win, valid = windows(feats, torch.tensor([12, 3]), torch.tensor([10, 0]))
+    assert win.shape == (2, CTX, 2)
+    assert valid[0].sum() == 3 and valid[0, -3:].all()  # frames 10, 11, 12 only
+    assert win[0, -1].tolist() == [24.0, 25.0] and not win[0, : CTX - 3].any()
+    assert valid[1].sum() == 4
+
+
+def test_anchor_losses_kl_zero_at_v2_and_nofire_only_on_no_enemy() -> None:
+    from cs2rl.cs2c.anchor import FIRE, anchor_losses
+
+    g = torch.Generator().manual_seed(0)
+    outs = {"pitch_logits": torch.randn(4, 9, generator=g), "yaw_logits": torch.randn(4, 11, generator=g),
+            "button_logits": torch.randn(4, 12, generator=g), "weapon_logits": torch.randn(4, 5, generator=g)}  # fmt: skip
+    b = {f"v2_{k}": v.clone() for k, v in outs.items()}
+    b["enemy"] = torch.tensor([True, True, False, False])
+    kl, nf = anchor_losses(outs, b)
+    assert float(kl) == pytest.approx(0.0, abs=1e-5)
+    fire = outs["button_logits"][2:, FIRE]
+    assert float(nf) == pytest.approx(float(torch.nn.functional.softplus(fire).mean()), rel=1e-5)
+    b["enemy"] = torch.ones(4, dtype=torch.bool)
+    assert float(anchor_losses(outs, b)[1]) == 0.0

@@ -26,6 +26,7 @@ import torch
 import torch.nn as nn
 
 from cs2rl.cs2c.actions import ActionMapper
+from cs2rl.cs2c.anchor import AnchorSet, anchor_losses, backbone_hash
 from cs2rl.cs2c.env import PRIV_OBS_DIM, CS2CEnvConfig, CS2CVecEnv
 from cs2rl.cs2c.visual import VisualRandomConfig, VisualRandomizer, jpeg_round_trip
 from cs2rl.live.ppo import (
@@ -66,7 +67,12 @@ def main() -> None:
     ap.add_argument("--gamma", type=float, default=0.99)
     ap.add_argument("--lam", type=float, default=0.95)
     ap.add_argument("--ent-coef", type=float, default=0.001)
-    ap.add_argument("--jpeg-quality", type=int, default=50)
+    ap.add_argument("--jpeg-quality", type=int, default=None, help="JPEG round trip before the policy: only for bases trained on compressed video (not v2)")
+    ap.add_argument("--anchor-cache", default=None, help="real-frame anchor cache (scripts/cs2c_anchor_cache.py, train split)")
+    ap.add_argument("--anchor-kl", type=float, default=0.0, help="weight of KL(pi_v2 || pi) on real windows")
+    ap.add_argument("--anchor-nofire", type=float, default=0.0, help="weight of BCE(fire, 0) on real no-enemy windows")
+    ap.add_argument("--anchor-batch", type=int, default=256)
+    ap.add_argument("--save-every", type=int, default=0, help="also save update_NNNN.pt every N updates (for the real-frame gates)")
     ap.add_argument("--backend", default="native")
     ap.add_argument("--mode", type=int, default=0, help="cs2.c mode; 5 = our eval scenarios (patch 0003)")
     ap.add_argument("--scenario-set", default="v2.1")
@@ -97,6 +103,13 @@ def main() -> None:
         env.set_scenarios(list(resolve_scenarios(list(names))), seed=args.seed)  # calibrated live-easy bots
     policy, _ = load_stage2_actor(args.ckpt, device=dev, freeze_backbone=True)
     critic = PrivCritic().to(dev)
+    anchor = None
+    if args.anchor_cache:
+        anchor = AnchorSet(torch.load(args.anchor_cache, map_location="cpu", weights_only=False), dev,
+                           expect_backbone=backbone_hash(policy))  # fmt: skip
+        if anchor.meta["jpeg_quality"] != args.jpeg_quality:
+            raise ValueError("anchor cache and policy input must use the same JPEG setting (one frame path)")
+    agen = torch.Generator(device=dev).manual_seed(args.seed)
     mapper = ActionMapper(device=dev)
     vis_cfg = (
         VisualRandomConfig(brightness=0.2, contrast=0.2, saturation=0.2, blur_sigma_max=1.0, noise_std_max=4.0, extra_jpeg_quality=(40, 90))
@@ -177,7 +190,7 @@ def main() -> None:
 
         # Keep eval mode (no dropout) so the update's log-probs match the rollout's; gradients still flow.
         t1 = time.perf_counter()
-        stats = {"pg": 0.0, "vf": 0.0, "ent": 0.0, "kl": 0.0, "clipfrac": 0.0}
+        stats = {"pg": 0.0, "vf": 0.0, "ent": 0.0, "kl": 0.0, "clipfrac": 0.0, "anchor_kl": 0.0, "anchor_nofire": 0.0, "anchor_fire_no_enemy": 0.0}
         first_ratio_dev = None  # max |ratio - 1| on the first minibatch, before any step: should be ~0
         n_mb = 0
         for _ in range(args.epochs):
@@ -192,6 +205,17 @@ def main() -> None:
                     first_ratio_dev = float((ratio.detach() - 1).abs().max())
                 pg = -torch.min(ratio * f_adv[idx], ratio.clamp(1 - args.clip, 1 + args.clip) * f_adv[idx]).mean()
                 loss = pg - args.ent_coef * ent.mean()
+                if anchor is not None:
+                    ab = anchor.sample(args.anchor_batch, agen)
+                    aouts = last_step(policy.forward_from_frame_features(ab["win"], valid_frames=ab["valid"]))
+                    akl, anf = anchor_losses(aouts, ab)
+                    loss = loss + args.anchor_kl * akl + args.anchor_nofire * anf
+                    with torch.no_grad():
+                        stats["anchor_kl"] += float(akl)
+                        stats["anchor_nofire"] += float(anf)
+                        ne = ~ab["enemy"]
+                        if bool(ne.any()):
+                            stats["anchor_fire_no_enemy"] += float((torch.sigmoid(aouts["button_logits"][ne, 7]) >= 0.35).float().mean())
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
@@ -226,6 +250,9 @@ def main() -> None:
         }
         log.append(rec)
         print(json.dumps(rec), flush=True)
+        if args.save_every and u % args.save_every == 0:
+            torch.save({"policy": policy.state_dict(), "critic": critic.state_dict(), "args": vars(args), "update": u},
+                       out / f"update_{u:04d}.pt")  # fmt: skip
     (out / "ppo_log.json").write_text(json.dumps({"args": vars(args), "updates": log}, indent=1))
     torch.save({"policy": policy.state_dict(), "critic": critic.state_dict(), "args": vars(args)}, out / "latest.pt")
     env.close()
