@@ -268,7 +268,7 @@ def main() -> int:
     ap.add_argument("--map", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--num-envs", type=int, default=64)
-    ap.add_argument("--rounds", type=int, default=1, help="windows rendered per env")
+    ap.add_argument("--rounds", type=int, default=1, help="consecutive windows rendered per env (envs auto-reset when a round ends)")
     ap.add_argument("--steps", type=int, default=128)
     ap.add_argument("--ticks", type=int, default=4)
     ap.add_argument("--mode", type=int, default=2)
@@ -279,7 +279,7 @@ def main() -> int:
     ap.add_argument("--fov", type=float, default=FOV_16_9)
     ap.add_argument("--shard-windows", type=int, default=16)
     ap.add_argument("--encode-threads", type=int, default=8)
-    ap.add_argument("--warmup-steps", type=int, default=24)
+    ap.add_argument("--warmup-steps", type=int, default=160, help="steps before the first window (16/s): teams need ~10 s to leave spawn")
     ap.add_argument("--depth-tol-abs", type=float, default=12.0)
     ap.add_argument("--depth-tol-rel", type=float, default=0.02)
     ap.add_argument("--debug-png", default=None, help="write an overlay of labels on a few frames")
@@ -383,10 +383,11 @@ def main() -> int:
         vis_all = lab["in_view"] & lab["is_enemy"] & ~smoke[..., None] & ok[..., None]
         dist_counts += np.histogram(lab["aim_dist"][vis_all], bins=DIST_EDGES)[0]
         enemy_frames += int(vis_all.any(-1).sum())
+        round_enemy_share = float(vis_all.any(-1).mean())
         for f in futures:
             f.result()
         pool.shutdown()
-        print(f"[cs2c_render] round {rnd + 1}/{args.rounds}: {frames_done} frames, {frames_done / (time.time() - t0):.0f} fps incl. labels+encode", flush=True)
+        print(f"[cs2c_render] round {rnd + 1}/{args.rounds}: {frames_done} frames, {frames_done / (time.time() - t0):.0f} fps incl. labels+encode, frames with an enemy {round_enemy_share:.3f}", flush=True)
 
     man = pd.DataFrame(rows)
     print(f"[cs2c_render] visible-enemy distance bands {DIST_BANDS}: {dist_counts.tolist()}; frames with an enemy {enemy_frames / max(1, frames_done):.3f}", flush=True)
