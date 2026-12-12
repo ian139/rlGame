@@ -40,7 +40,8 @@ from cs2rl.data.perception_labels import body_points
 # Offsets from cs2.c types.h (f871e70 + patches), printed by a compiled offsetof() probe.
 PL = {"pos": 0, "yaw": 24, "pitch": 28, "punch_pitch": 32, "punch_yaw": 36, "duck": 48, "team": 80, "alive": 81,
       "weapon": 83, "scoped": 89, "eye_z": 176, "size": 184}
-ENV = {"num_players": 1840, "controlled": 1844, "tick": 1848, "smokes": 2792, "size": 4220}
+ENV = {"num_players": 1840, "controlled": 1844, "tick": 1848, "smokes": 2792}
+ENV_SIZES = (4220, 4236)  # upstream f871e70 (+0001/0002), +0003 scenario mode
 SMOKE_SIZE, SMOKE_ACTIVE, N_SMOKES = 28, 24, 4
 MAX_P = 10
 EYE_STAND, EYE_DUCK, VIEW_PUNCH = 64.0, 46.0, 0.9
@@ -68,14 +69,18 @@ def _bind(lib: ctypes.CDLL) -> None:
     lib.cs2_wm_env_state_bytes.restype = ci
     lib.cs2_wm_env_states_ptr.restype = vp
     lib.cs2_wm_env_states_ptr.argtypes = [vp]
+    if hasattr(lib, "cs2_wm_set_scenarios"):  # p0003+: mode 5
+        lib.cs2_wm_set_scenarios.argtypes = [vp, vp, vp, ci, ci, cu32, cu64]
+        lib.cs2_wm_set_bot_skill.argtypes = [vp, ci, ci, ctypes.c_float, ctypes.c_float, ci]
 
 
 class Cs2cRenderer:
     def __init__(self, lib_path: str, map_path: str, n: int, w: int, h: int, mode: int, seed: int, backend: str, fov: float):
         self.lib = ctypes.CDLL(lib_path)
         _bind(self.lib)
-        if self.lib.cs2_wm_env_state_bytes() != ENV["size"]:
-            raise RuntimeError(f"cs2.c env state is {self.lib.cs2_wm_env_state_bytes()} bytes, offsets assume {ENV['size']}")
+        self.state_bytes = int(self.lib.cs2_wm_env_state_bytes())
+        if self.state_bytes not in ENV_SIZES:  # p0003 appends 16 bytes of bot skill; every field read here is unchanged
+            raise RuntimeError(f"cs2.c env state is {self.state_bytes} bytes, offsets assume one of {ENV_SIZES}")
         self.n, self.w, self.h, self.fov = n, w, h, fov
         self.handle = self.lib.cs2_wm_create(map_path.encode(), n, w, h, 0, mode, seed)
         if not self.handle:
@@ -97,10 +102,22 @@ class Cs2cRenderer:
         self.priv = torch.zeros((n, 32), dtype=torch.float32, device=dev)
         self.reward = torch.zeros(n, dtype=torch.float32, device=dev)
         self.done = torch.zeros(n, dtype=torch.uint8, device=dev)
-        self.state_view = torch.as_tensor(_CudaPtr(self.lib.cs2_wm_env_states_ptr(self.handle), n * ENV["size"]), device=dev)
+        self.state_view = torch.as_tensor(_CudaPtr(self.lib.cs2_wm_env_states_ptr(self.handle), n * self.state_bytes), device=dev)
 
     def _stream(self) -> int:
         return int(torch.cuda.current_stream().cuda_stream)
+
+    def set_scenarios(self, spawns: np.ndarray, meta: np.ndarray, seed: int, bot_skill: tuple[int, int, float, float, int]) -> None:
+        """Mode 5: spawn table [S, P, 6] (team, x, y, z, yaw, pitch; slot 0 = agent), meta [S, 2] (players, round ticks)."""
+        if not hasattr(self.lib, "cs2_wm_set_scenarios"):
+            raise RuntimeError("this libcs2.so has no scenario mode (needs patch 0003)")
+        if self.lib.cs2_wm_set_bot_skill(self.handle, int(bot_skill[0]), int(bot_skill[1]), float(bot_skill[2]), float(bot_skill[3]), int(bot_skill[4])) != 0:
+            raise RuntimeError(f"set_bot_skill: {self.lib.cs2_wm_last_error()}")
+        sp = np.ascontiguousarray(spawns, np.float32)
+        me = np.ascontiguousarray(meta, np.int32)
+        if self.lib.cs2_wm_set_scenarios(self.handle, sp.ctypes.data, me.ctypes.data, len(sp), sp.shape[1], seed, self._stream()) != 0:
+            raise RuntimeError(f"set_scenarios: {self.lib.cs2_wm_last_error()}")
+        self.lib.cs2_wm_render_into(self.handle, self.rgb.data_ptr(), self.depth.data_ptr(), self._stream())
 
     def reset(self, seed: int) -> None:
         if self.lib.cs2_wm_reset(self.handle, seed, self._stream()) != 0:
@@ -119,7 +136,7 @@ class Cs2cRenderer:
         torch.cuda.synchronize()
         rgb = self.rgb.cpu().numpy()
         depth = self.depth.view(torch.float16).float().cpu().numpy()
-        raw = self.state_view.cpu().numpy().reshape(self.n, ENV["size"])
+        raw = self.state_view.cpu().numpy().reshape(self.n, self.state_bytes)
         return rgb, depth, raw
 
 
@@ -283,6 +300,8 @@ def main() -> int:
     ap.add_argument("--depth-tol-abs", type=float, default=12.0)
     ap.add_argument("--depth-tol-rel", type=float, default=0.02)
     ap.add_argument("--debug-png", default=None, help="write an overlay of labels on a few frames")
+    ap.add_argument("--scenarios", default=None, help="mode-5 spawn table npz (scripts/cs2c_scenarios_from_shards.py); needs a p0003 lib")
+    ap.add_argument("--bot-skill", default="64,112,0.15,2.5,0", help="mode 5: react_min,react_max,aim_gain,jitter_scale,grenades")
     args = ap.parse_args()
 
     out = Path(args.out_dir)
@@ -290,6 +309,12 @@ def main() -> int:
     rng = np.random.default_rng(args.seed)
     r = Cs2cRenderer(args.lib, args.map, args.num_envs, args.width, args.height, args.mode, args.seed, args.backend, args.fov)
     r.reset(args.seed)
+    if args.scenarios:
+        with np.load(args.scenarios) as z:
+            spawns, meta = z["spawns"], z["meta"]
+        bs = args.bot_skill.split(",")
+        r.set_scenarios(spawns, meta, args.seed, (int(bs[0]), int(bs[1]), float(bs[2]), float(bs[3]), int(bs[4])))
+        print(f"[cs2c_render] mode 5: {len(spawns)} scenarios from {args.scenarios}, bot skill {args.bot_skill}", flush=True)
     ctl = Controller(args.num_envs, rng)
     for _ in range(args.warmup_steps):
         _, _, raw = r.fetch()
