@@ -45,3 +45,4 @@ JPEG q50 before the policy.
 Build note: cs2.c's Makefile hardcodes `NVCC ?= /usr/local/cuda/bin/nvcc`; on Unity build with
 `module load cuda/12.8` and `make NVCC=$(command -v nvcc)` on an A40/A100/L40S/H100 node
 (`gpu-preempt-highvram,gpu-highvram`). The Data thread owns the build in `$WS/cs2.c`.
+The Makefile builds for the detected GPU only (sm_86 on the A40 build): that `libcs2.so` runs on A40 and L40S (sm_89) but not A100 (sm_80, "no kernel image"), so harness jobs use `--constraint=a40|l40s`. OptiX does not initialise on Unity nodes (Data thread): use `native` or `cuda_fast`.
