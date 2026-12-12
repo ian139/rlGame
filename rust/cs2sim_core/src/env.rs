@@ -281,6 +281,11 @@ pub struct SimParams {
     pub perc_miss_run: f32,
     /// Chance a false positive persists to the next step at the same spot (0 = one-step blips).
     pub perc_fp_keep: f32,
+    /// Plausibility check in the shared detection pipeline: drop a detection whose line from
+    /// the eye is blocked before `perc_los_frac` x its estimated distance (a real enemy's aim
+    /// point is in clear sight; the fraction leaves room for distance error). 0 = off.
+    /// Without it, false positives become phantom memories that the legal goal chases.
+    pub perc_los_frac: f32,
 }
 
 impl Default for SimParams {
@@ -335,6 +340,7 @@ impl Default for SimParams {
             perc_sound: false,
             perc_miss_run: 0.0,
             perc_fp_keep: 0.0,
+            perc_los_frac: 0.0,
         }
     }
 }
@@ -2095,7 +2101,11 @@ impl BatchEnv {
         let mut taken = [false; MAXP];
         let enemy = |e: &Env, j: usize| j != k && j < e.n && e.players[j].alive && e.players[j].team != me.team;
         let mut left: Vec<(Det, V3)> = Vec::with_capacity(MAX_DETS);
+        let eye = self.eye(&me);
         for d in dets.iter().flatten() {
+            if self.sp.perc_los_frac > 0.0 && self.world.occluded(eye, eye + (d.aim - eye) * self.sp.perc_los_frac, BLOCK_VISION) {
+                continue; // implausible: behind a wall
+            }
             let feet = d.aim - v3(0.0, 0.0, 46.0);
             let near_mate = (0..e.n).any(|m| {
                 m != k && e.players[m].alive && e.players[m].team == me.team && (e.players[m].mv.pos - feet).len2d() <= TEAMMATE_RADIUS
@@ -2898,7 +2908,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty, bomb, plant_time, defuse_time,
     defuse_time_kit, bomb_timer, defuse_range, pickup_range, obs_bomb, perceive, radar_spots, radar_dropout,
     perc_miss, perc_miss_per_km, perc_yaw_sd, perc_pitch_sd, perc_dist_sd, perc_fp_rate, perc_delay, perc_sound,
-    perc_miss_run, perc_fp_keep,
+    perc_miss_run, perc_fp_keep, perc_los_frac,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [

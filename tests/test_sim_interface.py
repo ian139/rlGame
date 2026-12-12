@@ -231,3 +231,11 @@ def test_false_positives_persist_for_the_set_number_of_steps() -> None:
     # A step with a phantom continues the run if it persists (0.5) or a new one starts (0.3):
     # mean run length 1 / (1 - (0.5 + 0.5 * 0.3)).
     assert abs(np.mean(runs) - 1.0 / (1.0 - 0.65)) < 0.2, np.mean(runs)
+
+
+def test_plausibility_check_drops_detections_behind_walls_and_keeps_real_ones() -> None:
+    blips = _seen_series(_static_env(miss=1.0, fp_rate=1.0), steps=32).sum()
+    kept = _seen_series(_static_env(miss=1.0, fp_rate=1.0, los_frac=0.6), steps=32).sum()
+    assert kept < 0.8 * blips, (kept, blips)
+    real = _seen_series(_static_env(los_frac=0.6, dist_sd=0.12), steps=32)
+    assert real.min() == 1, "a real enemy in clear sight is never dropped"

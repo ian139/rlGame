@@ -84,6 +84,8 @@ def main() -> None:
     ap.add_argument("--radar-dropout", type=float, default=0.5, help="share of episodes with the radar's team spotting off (--perceive)")
     ap.add_argument("--perc-sound", action="store_true", help="keep sound in schema 7 (the sound ablation only; live has none)")
     ap.add_argument("--perc", default="", help="perception errors as name=value,... over miss, miss_per_km, yaw_sd, pitch_sd, dist_sd, fp_rate, delay (--perceive)")
+    ap.add_argument("--sim-param", action="append", default=[], metavar="GROUP.NAME=VALUE",
+                    help="extra core parameter, e.g. combat.recoil_scale=1.0 to match runs made before a fitted value changed")
     ap.add_argument("--time-charge", type=float, default=0.0, help="total charged per full round, spread evenly over its steps (0 = off)")
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--gamma", type=float, default=0.995)
@@ -113,6 +115,10 @@ def main() -> None:
     }  # fmt: skip
     if args.route_cache:
         params[("sim", "route_cache")] = 1.0
+    for item in args.sim_param:
+        key, value = item.split("=")
+        group, name = key.split(".")
+        params[(group, name)] = float(value)
     if args.bomb:
         params[("sim", "bomb")] = 1.0
         params[("sim", "obs_bomb")] = 1.0
