@@ -66,6 +66,7 @@ def _bind(lib: ctypes.CDLL) -> None:
     lib.cs2_wm_env_state_bytes.restype = ci
     if hasattr(lib, "cs2_wm_set_scenarios"):  # rlGame patch 0003
         lib.cs2_wm_set_scenarios.argtypes = [vp, vp, vp, ci, ci, cu32, cu64]
+        lib.cs2_wm_set_bot_skill.argtypes = [vp, ci, ci, ctypes.c_float, ctypes.c_float, ci]
     lib.cs2_wm_env_states_ptr.restype = vp
     lib.cs2_wm_env_states_ptr.argtypes = [vp]
 
@@ -188,6 +189,13 @@ class CS2CVecEnv:
         rc = self.lib.cs2_wm_set_scenarios(self.handle, spawns.ctypes.data, meta.ctypes.data, spawns.shape[0],
                                            spawns.shape[1], int(seed), self._stream())  # fmt: skip
         self._check(rc, "set_scenarios")
+
+    def set_bot_skill(self, react_min: int, react_max: int, aim_gain: float, jitter_scale: float, grenades: bool) -> None:
+        """Mode-5 bot skill (patch 0003), from the next reset: reaction ticks in [react_min, react_max],
+        aim gain per tick (upstream 0.35), aim-noise scale (upstream 1), grenades on/off."""
+        rc = self.lib.cs2_wm_set_bot_skill(self.handle, int(react_min), int(react_max), float(aim_gain),
+                                           float(jitter_scale), int(bool(grenades)))  # fmt: skip
+        self._check(rc, "set_bot_skill")
 
     def read_states(self) -> bytes:
         """Raw `CS2EnvState` array (`num_envs * cs2_wm_env_state_bytes()` bytes), copied to the host."""

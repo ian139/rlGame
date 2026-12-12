@@ -70,6 +70,8 @@ def main() -> None:
     ap.add_argument("--waves", type=int, default=2)
     ap.add_argument("--backend", default="cuda_fast")
     ap.add_argument("--scenario-set", default="v2.1", help="live eval set for mode 5 (patch 0003)")
+    ap.add_argument("--skills", nargs="+", default=["20:36:0.35:1:1"],
+                    help="mode-5 bot skills to sweep, each react_min:react_max:aim_gain:jitter_scale:grenades")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     out = Path(args.out)
@@ -81,7 +83,8 @@ def main() -> None:
     mapper = ActionMapper(device=dev)
     report: dict = {"gpu": torch.cuda.get_device_name(0), "ckpt": args.ckpt, "modes": {}}
 
-    for mode in args.modes:
+    runs = [(m, sk) for m in args.modes for sk in (args.skills if m == 5 else [None])]
+    for mode, skill in runs:
         env = CS2CVecEnv(CS2CEnvConfig(lib_path=args.lib, map_path=args.map, num_envs=args.envs, mode=0 if mode == 5 else mode,
                                        backend=args.backend, draw_players=True, draw_viewmodel=True), device=dev)  # fmt: skip
         if int(env.lib.cs2_wm_env_state_bytes()) != off["env_bytes"]:
@@ -95,6 +98,8 @@ def main() -> None:
 
             names = EVAL_SET_V2_1_SCENARIO_NAMES if args.scenario_set == "v2.1" else EVAL_SET_V2_SCENARIO_NAMES
             scen = list(resolve_scenarios(list(names)))
+            rmin, rmax, gain, jit, gren = skill.split(":")
+            env.set_bot_skill(int(rmin), int(rmax), float(gain), float(jit), bool(int(gren)))
             env.set_scenarios(scen, seed=5000)
             cap = max(sc.max_steps for sc in scen) + 8
         else:
@@ -148,8 +153,9 @@ def main() -> None:
             "enemy_los_at_spawn_frac": float(np.mean([e["los_at_spawn"] for e in eps])),
             "agent_team_ct_frac": float(np.mean([e["team"] for e in eps])),
         }
-        report["modes"][str(mode)] = agg
-        print(json.dumps({"mode": mode, **agg}), flush=True)
+        key = str(mode) if skill is None else f"{mode}@{skill}"
+        report["modes"][key] = agg
+        print(json.dumps({"mode": key, **agg}), flush=True)
     (out / "episodes.json").write_text(json.dumps(report, indent=1))
 
 
