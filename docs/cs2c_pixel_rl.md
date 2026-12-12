@@ -70,6 +70,42 @@ teammates in the multi-player scenarios), and episodes are about half as long as
 
 Visual check (2026-12-12, patched p0002 build on de_dust2): crosshair gone; map, players and viewmodel render; the orange arc seen in some frames is cs2.c's bullet tracer, which live also draws (`r_drawtracers_firstperson 1`), so it stays.
 
+## Plan for long training (not started: waits for the coordinator to confirm the transfer gate)
+
+Why an anchor: the Data thread's transfer gate (preliminary, 2026-12-12) found that perception trained on
+real + cs2.c frames beats real only (recall at 0.3: 0.37-0.40 -> 0.51-0.52 at the same false-positive
+rate), but cs2.c-only training gives ~15x the false positives on real frames (0.24 per no-enemy frame,
+0.52 per teammate-only frame). A pixel policy trained only in cs2.c would likely fire at non-enemies in
+real CS2. So real frames constrain the policy from the first update.
+
+1. **Real-frame anchor in every PPO update** (`scripts/train_cs2c_ppo.py`, to build):
+   - Anchor set: our saved live chunks (`runs/dagger_store_fl1/chunks`, 158k frames, plus the overfit-gate
+     store and future sessions' chunks), held-out split as in the offline retrains (updates >= 70 and
+     the gate store never trained on). Each sample is a 16-frame window, as the policy reads it.
+   - Loss 1, distillation: forward KL(pi_v2 || pi) on real windows, all heads, enemy-visible and no-enemy
+     windows alike (v2 is sane on real frames: blind fire 0.015, zero-yaw on 93% of no-enemy steps).
+     Weight lambda_kl starts at 0.5 x the PPO loss scale; tuned so the gates below hold.
+   - Loss 2, no blind fire: BCE(fire, 0) on real windows whose last frame has no enemy in view
+     (`aux_enemy_los` == 0; `gt_players` once chunks carry it) and on teammate-only frames
+     (`aux_teammate_vis` == 1 and no enemy), weight lambda_nf.
+   - Not the stored teacher labels: the fl1 labels come from the v2-rules teacher whose no-enemy sweeps
+     made runs 2-3 spin live (2026-12-11).
+   - Cost: the backbone is frozen, so DINOv2 frame features of the anchor set are computed once and cached
+     (~158k x d_model fp16); the anchor adds only temporal-head passes, a few % of an update.
+   - One frame path everywhere: the anchor windows, cs2.c frames and live use the same processing for
+     the base checkpoint (JPEG q50 for human-data bases, none for v2), so the policy never sees a mix.
+2. **cs2.c side**: mode 5 on eval set v2.1 spawns with the calibrated bots (`LIVE_EASY_BOT_SKILL`),
+   visual randomisation on, PPO from v2 with the fixes above (eval-mode updates, fp32 head).
+3. **Offline gates before any live test** (script to build, extending `scripts/dagger_student_diag.py`), on
+   held-out real chunks, against v2 on the same frames:
+   - fire rate on no-enemy frames <= 1.5x v2's (v2 ~0.015);
+   - fire rate on teammate-only frames <= 1.5x v2's;
+   - share of no-enemy steps with an expected turn > 5 deg <= v2's + 0.05 (the spin check);
+   - enemy-visible aim error and fire F1 not worse than v2's (`dagger_student_diag` metrics);
+   - cs2.c mode-5 eval (`scripts/cs2c_episode_eval.py`) better than v2's (died 0.71, damage 40).
+   Checkpoints every N updates go through the first three; a run stops when they fail twice in a row.
+4. **Live check** (stage 5, needs the user's budget): `eval_ab` of the best gated checkpoint vs v2.
+
 Build note: cs2.c's Makefile hardcodes `NVCC ?= /usr/local/cuda/bin/nvcc`; on Unity build with
 `module load cuda/12.8` and `make NVCC=$(command -v nvcc)` on an A40/A100/L40S/H100 node
 (`gpu-preempt-highvram,gpu-highvram`). The Data thread owns the build in `$WS/cs2.c`.
