@@ -35,7 +35,8 @@ def jpeg_round_trip(rgb: torch.Tensor, quality: int | torch.Tensor | None) -> to
         for q in sorted(set(qs)):
             idx = [i for i, qi in enumerate(qs) if qi == q]
             enc = encode_jpeg([chw[i] for i in idx], quality=q)
-            dec = decode_jpeg(enc, device=rgb.device)
+            # torchvision 0.21 decodes on the GPU but wants the encoded bytes on the CPU (small copy).
+            dec = decode_jpeg([e.cpu() for e in enc], device=rgb.device)
             for i, d in zip(idx, dec, strict=True):
                 out[i] = d.permute(1, 2, 0)
         return out

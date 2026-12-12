@@ -9,8 +9,9 @@ Our policy emits per step a pitch bin, a yaw bin, 12 buttons
 Mapping and known mismatches (see `docs/cs2c_pixel_rl.md`):
 - movement keys become `move_fwd = forward - back`, `move_right = right - left`;
 - `inspect` has no cs2.c button and is dropped;
-- view deltas keep Source signs (pitch positive = down, yaw positive = left), verified on the GPU by
-  `scripts/cs2c_smoke.py`;
+- view deltas: our pitch positive = down matches cs2.c; our yaw positive = left is the opposite of
+  cs2.c's `delta_yaw` (positive turns right), so yaw is negated (measured 2026-12-12 by
+  `scripts/cs2c_smoke.py`: +10 deg commanded turned the player -10 deg);
 - weapon switches are a no-op (`weapon_req` 0): cs2.c's `weapon_req` is weapon id + 1 and *gives*
   that weapon instead of selecting an owned slot, the continuous API clamps it to 0..7 (ids 0..6,
   knife .. AWP), and the controlled player's team is not in the observation vectors, so our slot
@@ -67,7 +68,7 @@ class ActionMapper:
         out = torch.empty((b.shape[0], 6), dtype=torch.float32, device=b.device)
         out[:, 0] = b[:, self.i_fwd] - b[:, self.i_back]
         out[:, 1] = b[:, self.i_right] - b[:, self.i_left]
-        out[:, 2] = self.yaw_centers[yaw_bin.long()]
+        out[:, 2] = -self.yaw_centers[yaw_bin.long()]  # cs2.c delta_yaw: positive = right
         out[:, 3] = self.pitch_centers[pitch_bin.long()]
         out[:, 4] = (b * self.button_bits).sum(dim=1)
         out[:, 5] = 0.0  # weapon switch: no faithful mapping (module docstring)

@@ -2,8 +2,8 @@
 """cs2.c harness smoke test and throughput on one GPU (Unity A40), on the synthetic arena.
 
 1. Creates `CS2CVecEnv` (players and viewmodel off: the stub model pack has no real models).
-2. Sign check: one step turning +10 deg yaw and +5 deg pitch; the legal obs' own yaw/pitch must move by
-   the same signed amounts (our convention: yaw positive = left, pitch positive = down).
+2. Sign check of cs2.c's raw action units: one step of delta_yaw +10, delta_pitch +5 must change the own
+   yaw by -10 (cs2.c turns right; `ActionMapper` negates our left-positive yaw) and pitch by +5 (down).
 3. Throughput, frames/s = envs x steps / s, for: env only; env + JPEG q50; env + JPEG + the v2 policy
    (DINOv2 encode of every frame, 16-frame temporal head, factorized sampling, action mapping).
 4. Saves a few frames as PNG for a visual check.
@@ -80,7 +80,7 @@ def main() -> None:
             # Sign check: one step of +10 deg yaw (left) and +5 deg pitch (down), standing still.
             y0, p0 = own_angles(obs["legal"].clone())
             a = torch.zeros((n, 6), device=dev)
-            a[:, 2], a[:, 3] = 10.0, 5.0
+            a[:, 2], a[:, 3] = 10.0, 5.0  # raw cs2.c units: delta_yaw +10 turns right, delta_pitch +5 down
             o = env.step(a)
             y1, p1 = own_angles(o["legal"])
             alive = o["done"] == 0
@@ -124,7 +124,7 @@ def main() -> None:
             env.close()
             torch.cuda.empty_cache()
     ok = all(math.isfinite(r["sign_dyaw_median"]) for r in report["runs"])
-    report["signs_ok"] = ok and all(abs(r["sign_dyaw_median"] - 10.0) < 1.0 and abs(r["sign_dpitch_median"] - 5.0) < 1.0 for r in report["runs"])
+    report["signs_ok"] = ok and all(abs(r["sign_dyaw_median"] + 10.0) < 1.0 and abs(r["sign_dpitch_median"] - 5.0) < 1.0 for r in report["runs"])
     (out / "smoke.json").write_text(json.dumps(report, indent=1))
     print(json.dumps({"signs_ok": report["signs_ok"]}))
 

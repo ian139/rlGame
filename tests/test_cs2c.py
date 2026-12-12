@@ -25,7 +25,7 @@ def test_movement_buttons_and_view_map_to_cs2c_rows() -> None:
     p_bin, y_bin = int(torch.argmax(pc)), int(torch.argmin(yc))
     row = m(torch.tensor([p_bin]), torch.tensor([y_bin]), _buttons("forward", "left", "fire", "duck", "jump", "rightclick", "use", "inspect"))[0]
     assert row[0] == 1.0 and row[1] == -1.0  # forward, strafe left
-    assert row[2] == yc[y_bin] and row[3] == pc[p_bin]
+    assert row[2] == -yc[y_bin] and row[3] == pc[p_bin]  # cs2.c yaw positive = right
     assert int(row[4]) == BTN_ATTACK | BTN_DUCK | BTN_JUMP | BTN_ATTACK2 | BTN_USE  # inspect dropped
     assert row[5] == 0.0  # weapon switch: no-op
     both = m(torch.tensor([0]), torch.tensor([0]), _buttons("forward", "back", "left", "right"))[0]
