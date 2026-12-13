@@ -121,7 +121,11 @@ def main() -> int:
     ap.add_argument("--ref-windows", type=int, default=320)
     ap.add_argument("--jpeg", type=int, default=50)
     ap.add_argument("--out-json", required=True)
+    ap.add_argument("--thresholds", default=None, help="comma-separated score thresholds (default 0.2,0.3,0.4,0.5)")
     args = ap.parse_args()
+    if args.thresholds:
+        global THRESHOLDS
+        THRESHOLDS = tuple(float(t) for t in args.thresholds.split(","))
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ck = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
