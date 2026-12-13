@@ -297,6 +297,14 @@ pub struct SimParams {
     /// above the no-enemy rate. Teammate suppression in `ingest` is the main thread's
     /// `perc_mate_deg` (off by default).
     pub perc_fp_mate: f32,
+    /// Teammate suppression in the shared detection pipeline (`on_teammate`): drop a detection
+    /// within this many degrees (at least the body's half-width) of a living teammate's body
+    /// whose estimated distance agrees within `perc_mate_dist_tol`. Teammate positions are
+    /// legal (radar / HUD). Live perception false alarms on teammates run ~14x the dataset
+    /// rate (Data thread, 2026-12-12). 0 = off.
+    pub perc_mate_deg: f32,
+    /// Relative distance tolerance of the teammate suppression (|dist - r| <= tol * r).
+    pub perc_mate_dist_tol: f32,
 }
 
 impl Default for SimParams {
@@ -354,6 +362,8 @@ impl Default for SimParams {
             perc_los_frac: 0.0,
             perc_track_hold: 0.0,
             perc_fp_mate: 0.0,
+            perc_mate_deg: 0.0,
+            perc_mate_dist_tol: 0.5,
         }
     }
 }
@@ -582,6 +592,30 @@ pub struct Det {
 pub const MAX_DETS: usize = 5;
 /// Association gate (u) and the teammate-confusion radius (u).
 const ASSOC_GATE: f32 = 300.0;
+/// Half-width of a player's body for the teammate suppression's angular radius at close range.
+const MATE_HALF_WIDTH: f32 = 16.0;
+
+/// Teammate suppression (the shared detection pipeline: sim error model and live glue): whether
+/// a detection with aim point `aim` and estimated distance `dist` seen from `eye` sits on a body
+/// given as the vertical segment `lo`..`hi`. The segment point nearest the detection's ray (at
+/// the body's horizontal range) at distance r must lie within max(`deg`, atan(half-width / r))
+/// of the ray, and `dist` within r * (1 +- `tol`).
+pub fn on_teammate(eye: V3, aim: V3, dist: f32, lo: V3, hi: V3, deg: f32, tol: f32) -> bool {
+    let ray = aim - eye;
+    let h_ray = ray.len2d();
+    let mid = (lo + hi) * 0.5;
+    let h = (mid - eye).len2d();
+    let z = if h_ray > 1e-6 { eye.z + ray.z / h_ray * h } else { mid.z };
+    let p = v3(mid.x, mid.y, z.clamp(lo.z.min(hi.z), lo.z.max(hi.z)));
+    let to = p - eye;
+    let r = to.len();
+    if r < 1e-3 || ray.len() < 1e-3 || (dist - r).abs() > tol * r {
+        return false;
+    }
+    let cos = (ray.normalized().dot(to * (1.0 / r))).clamp(-1.0, 1.0);
+    let radius = deg.max((MATE_HALF_WIDTH / r).atan().to_degrees());
+    cos.acos().to_degrees() <= radius
+}
 const TEAMMATE_RADIUS: f32 = 40.0;
 
 /// Action inputs for one `step`, flat row-major `[B, P, ..]`.
@@ -2138,6 +2172,19 @@ impl BatchEnv {
             if self.sp.perc_los_frac > 0.0 && self.world.occluded(eye, eye + (d.aim - eye) * self.sp.perc_los_frac, BLOCK_VISION) {
                 continue; // implausible: behind a wall
             }
+            if self.sp.perc_mate_deg > 0.0
+                && (0..e.n).any(|m| {
+                    let q = &e.players[m];
+                    if m == k || !q.alive || q.team != me.team {
+                        return false;
+                    }
+                    let lo = q.mv.pos + v3(0.0, 0.0, 8.0);
+                    let hi = q.mv.pos + v3(0.0, 0.0, movement::eye_height(&self.mp, q.mv.duck_amount) + 4.0);
+                    on_teammate(eye, d.aim, d.dist, lo, hi, self.sp.perc_mate_deg, self.sp.perc_mate_dist_tol)
+                })
+            {
+                continue; // on a teammate
+            }
             let feet = d.aim - v3(0.0, 0.0, 46.0);
             let near_mate = (0..e.n).any(|m| {
                 m != k && e.players[m].alive && e.players[m].team == me.team && (e.players[m].mv.pos - feet).len2d() <= TEAMMATE_RADIUS
@@ -2953,7 +3000,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty, bomb, plant_time, defuse_time,
     defuse_time_kit, bomb_timer, defuse_range, pickup_range, obs_bomb, perceive, radar_spots, radar_dropout,
     perc_miss, perc_miss_per_km, perc_yaw_sd, perc_pitch_sd, perc_dist_sd, perc_fp_rate, perc_delay, perc_sound,
-    perc_miss_run, perc_fp_keep, perc_los_frac, perc_track_hold, perc_fp_mate,
+    perc_miss_run, perc_fp_keep, perc_los_frac, perc_track_hold, perc_fp_mate, perc_mate_deg, perc_mate_dist_tol,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
@@ -2971,3 +3018,27 @@ named_params!(set_combat_param, get_combat_param, combat_param_names, CombatPara
     arms_armored, neck_needs_helmet, damage_round_bias, air_spread_scale, jump_impulse,
     recoil_scale, tagging_scale, flinch_recovery_rate, fire_subtick_lead,
 ]);
+
+#[cfg(test)]
+mod mate_tests {
+    use super::*;
+
+    #[test]
+    fn on_teammate_hits_the_body_at_a_consistent_distance_only() {
+        let eye = v3(0.0, 0.0, 64.0);
+        let (lo, hi) = (v3(1000.0, 0.0, 8.0), v3(1000.0, 0.0, 68.0));
+        let chest = v3(1000.0, 0.0, 46.0);
+        assert!(on_teammate(eye, chest, 1000.0, lo, hi, 1.5, 0.5));
+        assert!(on_teammate(eye, chest, 1300.0, lo, hi, 1.5, 0.5)); // 30% distance error
+        assert!(!on_teammate(eye, chest, 2500.0, lo, hi, 1.5, 0.5)); // an enemy far behind the mate
+        // 1.2 deg to the side: inside 1.5 deg; 3 deg: outside (half-width at 1000 u is 0.9 deg)
+        let side = |deg: f32| v3(1000.0, 1000.0 * deg.to_radians().tan(), 46.0);
+        assert!(on_teammate(eye, side(1.2), 1000.0, lo, hi, 1.5, 0.5));
+        assert!(!on_teammate(eye, side(3.0), 1000.0, lo, hi, 1.5, 0.5));
+        // close range: the body's own width sets the radius (atan(16 / 100) = 9.1 deg)
+        let (lo2, hi2) = (v3(100.0, 0.0, 8.0), v3(100.0, 0.0, 68.0));
+        assert!(on_teammate(eye, v3(100.0, 12.0, 46.0), 100.0, lo2, hi2, 1.5, 0.5));
+        // above the head: clamped to the segment top, 20 deg off
+        assert!(!on_teammate(eye, v3(100.0, 0.0, 110.0), 110.0, lo2, hi2, 1.5, 0.5));
+    }
+}

@@ -590,9 +590,35 @@ impl NavMesh {
     }
 }
 
+/// `env::on_teammate` over a batch, for offline checks with the exact pipeline code: `eye`,
+/// `aim` float32 `[N,3]`, `dist` `[N]`, teammate body segments `lo`, `hi` `[N,M,3]` (NaN rows =
+/// no teammate). True where detection i sits on any of its teammates.
+#[pyfunction]
+fn on_teammate_batch(eye: RoF<'_>, aim: RoF<'_>, dist: RoF<'_>, lo: RoF<'_>, hi: RoF<'_>, deg: f32, tol: f32) -> PyResult<Vec<bool>> {
+    let (eye, aim, dist, lo, hi) = (eye.as_slice()?, aim.as_slice()?, dist.as_slice()?, lo.as_slice()?, hi.as_slice()?);
+    let n = dist.len();
+    want("eye", eye.len(), n * 3)?;
+    want("aim", aim.len(), n * 3)?;
+    want("hi", hi.len(), lo.len())?;
+    if n == 0 || lo.len() % (n * 3) != 0 {
+        return Err(PyValueError::new_err("lo / hi must be [N, M, 3]"));
+    }
+    let m = lo.len() / (n * 3);
+    let at = |a: &[f32], i: usize| v3(a[i * 3], a[i * 3 + 1], a[i * 3 + 2]);
+    Ok((0..n)
+        .map(|i| {
+            (0..m).any(|j| {
+                let (l, h) = (at(lo, i * m + j), at(hi, i * m + j));
+                l.x.is_finite() && env::on_teammate(at(eye, i), at(aim, i), dist[i], l, h, deg, tol)
+            })
+        })
+        .collect())
+}
+
 #[pymodule]
 fn cs2rl_sim_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SimCore>()?;
+    m.add_function(wrap_pyfunction!(on_teammate_batch, m)?)?;
     m.add_class::<NavMesh>()?;
     m.add("PLAYER_FEATS", env::PLAYER_FEATS)?;
     m.add("GLOBAL_FEATS", env::GLOBAL_FEATS)?;

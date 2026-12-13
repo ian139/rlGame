@@ -43,6 +43,11 @@ class PerceivedObsBridge(LiveObsBridge):
     trigger after its last detection, so runs of perception misses do not drop the target on every
     blink (Sim thread, 2026-12-12). It acts through the core's perceived picture (`scripted_actions`,
     `in_view_counts`); an executor built outside the core needs the same hold.
+    `perc_mate_deg` drops a detection that sits on a teammate's body (within that angle, at least
+    the body's half-width, and at a distance within `perc_mate_dist_tol` of the teammate's): live
+    perception false alarms on teammates run ~14x the dataset rate (Data thread, 2026-12-12), and
+    teammate positions are legal radar / HUD information. Same code as the sim (`on_teammate` in the
+    core's shared pipeline).
     """
 
     def __init__(
@@ -55,6 +60,8 @@ class PerceivedObsBridge(LiveObsBridge):
         conf_min: float = 0.5,
         perc_los_frac: float = 0.6,
         perc_track_hold: float = 0.4,
+        perc_mate_deg: float = 1.5,
+        perc_mate_dist_tol: float = 0.5,
         **kw,
     ) -> None:
         super().__init__(num_envs, max_players, **kw)
@@ -64,6 +71,8 @@ class PerceivedObsBridge(LiveObsBridge):
         self.core.set_param("sim", "perceive", 1.0)
         self.core.set_param("sim", "perc_los_frac", float(perc_los_frac))
         self.core.set_param("sim", "perc_track_hold", float(perc_track_hold))
+        self.core.set_param("sim", "perc_mate_deg", float(perc_mate_deg))
+        self.core.set_param("sim", "perc_mate_dist_tol", float(perc_mate_dist_tol))
         self.obs_dim = int(self.core.obs_dim)
         self._obs = np.zeros((self.num_envs, self.max_players, self.obs_dim), dtype=np.float32)
         self.radar = bool(radar)

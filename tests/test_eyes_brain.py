@@ -137,3 +137,25 @@ def test_episode_spawn_rows_order_ego_mates_foes_and_find_the_carrier() -> None:
     team, max_st, rows, carrier = episode_spawn_rows(sc)
     assert (team, max_st, carrier) == (2, 500, 1)
     assert rows[:, 1].tolist() == [2.0, 3.0, 1.0] and rows[:, 0].tolist() == [2.0, 2.0, 3.0]
+
+
+def test_a_detection_on_a_teammate_is_dropped_even_with_a_distance_error() -> None:
+    from cs2rl.live.eyes_brain import PerceivedObsBridge
+
+    ego = LivePlayerState(slot=0, team_num=3, player_alive=True, pos_x=1420.0, pos_y=1280.0, pos_z=-4.0, yaw=75.0)
+    yaw = np.radians(75.0)
+    mate = LivePlayerState(slot=1, team_num=3, player_alive=True, pos_x=1420.0 + 300.0 * np.cos(yaw),
+                           pos_y=1280.0 + 300.0 * np.sin(yaw), pos_z=-4.0)  # fmt: skip
+    foe = LivePlayerState(slot=5, team_num=2, player_alive=True, pos_x=1120.0, pos_y=560.0, pos_z=14.0)
+    snap = LiveServerSnapshot(map_name="de_dust2", players=(ego, mate, foe))
+    nodet = np.full((1, core.MAX_DETS, 5), np.nan, np.float32)
+    on_mate = nodet.copy()
+    # the mate's chest, straight ahead and 3.4 deg down, ranged 25% long (beyond the 2D 40 u check)
+    on_mate[0, 0] = (0.0, float(np.degrees(np.arctan2(18.0, 300.0))), 375.0, 46.0, 0.9)
+
+    def obs(dets, deg):
+        bridge = PerceivedObsBridge(1, 3, radar=False, perc_mate_deg=deg)
+        return bridge.observe_perceived([snap], [0], [0], [288], [True], dets, participants=[[0, 1, 5]], scenarios=[DUEL])
+
+    assert np.array_equal(obs(on_mate, 1.5), obs(nodet, 1.5))  # suppressed
+    assert not np.array_equal(obs(on_mate, 0.0), obs(nodet, 0.0))  # off: it becomes a perceived enemy
