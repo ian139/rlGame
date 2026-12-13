@@ -160,6 +160,39 @@ line of sight from true positions, and must accept enemy rows whose position is 
 
 The mode is a flag on the live policy, so `eval_ab` can run both as arms.
 
+### 2.4b Teammate suppression (2026-12-12, main `e56e971`)
+
+Live perception false alarms on teammate-only frames run about 14x the dataset rate (Data thread:
+0.13 at score 0.3, 0.09-0.10 at 0.4). Teammate positions are legal (radar / HUD), so the core's
+shared detection pipeline (`ingest`, used by the sim's error model and `observe_detections` alike)
+drops a detection that sits on a living teammate: its ray passes within max(`perc_mate_deg`,
+atan(16 u / r)) of the teammate's body segment (feet + 8 u to eye height + 4 u) and its estimated
+distance is within `perc_mate_dist_tol` x r of the teammate's (so an enemy well behind a teammate
+survives). Core default off; the glue sets 1.5 deg, tolerance 0.5. The older 2D 40 u check on the
+detection's estimated feet stays; it misses teammate false alarms whose distance is off by more
+than 40 u (12-30% live distance error = 100-300 u at 1,000 u).
+
+Offline check on real labelled frames (`scripts/dump_perception_geometry.py` with the gate model
+`gate_mix_s0`, yardstick Dust2 val, 80,632 frames, 27,268 teammate-only; then
+`scripts/eval_teammate_suppression.py`, which calls the core's own `on_teammate`; results
+`runs/teammate_filter/yardstick_val.json` on the Mac):
+
+| score threshold | teammate-only false alarms | no-enemy false alarms | enemy-frame hit rate | enemy detections dropped |
+|---|---|---|---|---|
+| 0.3 | 0.0126 -> 0.0079 | 0.0172 -> 0.0156 | 0.665 -> 0.665 | 0 of 929 |
+| 0.4 | 0.0056 -> 0.0029 | 0.0075 -> 0.0066 | 0.560 -> 0.560 | 0 of 786 |
+
+The angle setting barely matters (1.0-3.0 deg within 0.0005 of each other). The detections it drops
+lie a median 0.5 deg from a teammate's labelled aim point with distance ratio 0.85-1.26 (p10-p90).
+The teammate-only false alarms it keeps are not on teammates: median 19-20 deg away, only 6-8% within
+3 deg (those are 1.5-2.3x the teammate's distance, outside the tolerance). So on these frames the
+filter removes about 90% of the false alarms that are on a teammate (37-48% of all teammate-only
+false alarms) and drops no enemy detection. Not yet measured live: the saved live chunks predate the
+`gt_players` logging, so the share of live teammate-only false alarms that sit on a teammate is
+unknown; the next live session's chunks answer it. In the sim (Sim thread, p0 vs v5 under live-like
+errors with teammates reported as enemies at 0.08 per frame) the filter changes nothing measurable
+(59.9 / 58.0 on vs 58.3 / 59.3 off); kept on as harmless.
+
 ### 2.5 Tests (before any rental)
 
 - Projection round trip on recorded chunks: ground-truth enemy positions → screen offset → world
