@@ -291,6 +291,12 @@ pub struct SimParams {
     /// re-decision trigger counts it, so a one-frame miss does not drop the target or force
     /// a new decision. The observation still shows per-step detections. 0 = per-step only.
     pub perc_track_hold: f32,
+    /// Chance per step that a teammate in this player's own view is reported as an enemy (a
+    /// false detection at the teammate's aim point, with the usual angle and distance noise).
+    /// Live frames (Data thread, 2026-12-12): about 0.08 per frame on teammate-only frames
+    /// above the no-enemy rate. Teammate suppression in `ingest` is the main thread's
+    /// `perc_mate_deg` (off by default).
+    pub perc_fp_mate: f32,
 }
 
 impl Default for SimParams {
@@ -347,6 +353,7 @@ impl Default for SimParams {
             perc_fp_keep: 0.0,
             perc_los_frac: 0.0,
             perc_track_hold: 0.0,
+            perc_fp_mate: 0.0,
         }
     }
 }
@@ -2073,6 +2080,25 @@ impl BatchEnv {
                 dets[nd] = Some(Det { aim: eye + dir * d, dist: d });
                 nd += 1;
             }
+            if self.sp.perc_fp_mate > 0.0 {
+                for m in 0..e.n {
+                    let mate = e.players[m];
+                    if m == k || !mate.alive || mate.team != me.team || nd == MAX_DETS {
+                        continue;
+                    }
+                    // own_view_aim takes any player: in view with a clear line.
+                    let Some((yaw_err, pitch_err, dist)) = self.own_view_aim(&me, &mate) else { continue };
+                    if self.uniform(e, STREAM_PERC) >= self.sp.perc_fp_mate {
+                        continue;
+                    }
+                    let yaw = yaw_err + self.sp.perc_yaw_sd * self.normal(e);
+                    let pitch = pitch_err + self.sp.perc_pitch_sd * self.normal(e);
+                    let d = (dist * (1.0 + self.sp.perc_dist_sd * self.normal(e))).max(16.0);
+                    let (dir, _, _) = angle_vectors(me.pitch + pitch, me.yaw + yaw);
+                    dets[nd] = Some(Det { aim: eye + dir * d, dist: d });
+                    nd += 1;
+                }
+            }
             let last_fp = e.pfp[k];
             let kept = match last_fp {
                 Some(fp) if self.sp.perc_fp_keep > 0.0 && self.uniform(e, STREAM_PERC) < self.sp.perc_fp_keep => Some(fp),
@@ -2927,7 +2953,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty, bomb, plant_time, defuse_time,
     defuse_time_kit, bomb_timer, defuse_range, pickup_range, obs_bomb, perceive, radar_spots, radar_dropout,
     perc_miss, perc_miss_per_km, perc_yaw_sd, perc_pitch_sd, perc_dist_sd, perc_fp_rate, perc_delay, perc_sound,
-    perc_miss_run, perc_fp_keep, perc_los_frac, perc_track_hold,
+    perc_miss_run, perc_fp_keep, perc_los_frac, perc_track_hold, perc_fp_mate,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
