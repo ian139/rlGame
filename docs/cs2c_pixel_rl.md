@@ -193,6 +193,46 @@ Expected box time (measured parts from the Dec 10-11 sessions; the rest estimate
 | total | 75-95 |
 
 Cost at $1.48/h (the Dec 10-11 rate): about $1.9-2.4; guard budget $3.5 leaves room for one provisioning retry.
+
+### Cost options (2026-12-13; the user has $1.59 of Vast credit)
+
+Inputs. Measured: 10 workers on 2x RTX 4090 played 512 episodes (256 per arm, v2.1, d0) in 762-879 s
+(0.58-0.67 episodes/s, about 0.06 per worker); live per-arm spread win SE 0.024 and damage SE 2.9 at 256 episodes
+(fl2 vs v2, Dec 11). From `vastai search offers` on 2026-12-13 (read only): no 2x RTX 4090 KVM box was offered; the
+cheapest 1-GPU KVM box with >= 24 vCPU was an RTX 3090 (US, 32 vCPU, 47 GB RAM) at $0.388/h plus storage
+($0.20/GB/month, ~$0.04/h for 150 GB), download $0.0008/GB; download prices on the 20 cheapest offers ranged
+$0.0008-0.052/GB. The CS2 install (~60 GB) plus the venv (~6 GB) cost ~$0.60 of bandwidth last time (a ~$0.01/GB
+host). Estimated: a one-GPU box runs 4 workers (4 clients + the policy on one 24 GB card; the launcher puts every
+client on GPU 0 when there is one GPU) at about 0.23-0.27 episodes/s; not yet measured.
+
+SE of the A-B difference (independent arms; win at p ~ 0.5 is the worst case, damage from the measured spread):
+
+| episodes per arm | win difference SE | damage difference SE | smallest win gain seen at 2 SE |
+|---|---|---|---|
+| 64 | 0.088 | 8.2 | 0.18 |
+| 130 | 0.062 | 5.8 | 0.12 |
+| 260 | 0.044 | 4.1 | 0.09 |
+
+(cs2.c's held-out gain was +0.23 win; the live gain will likely be smaller.)
+
+| option | box | episodes | box time | box cost | bandwidth | total |
+|---|---|---|---|---|---|---|
+| (a) full test on 2x4090 | 2x RTX 4090 KVM, 10 workers ($1.48/h on Dec 10-11; none offered today) | v2.1 256 + held-out 260 per arm, clip | 75-95 min | $1.85-2.35 | ~$0.60 | **$2.45-2.95** |
+| (a') full test on one GPU | RTX 3090 KVM, 4 workers (~$0.43/h) | same | 110-130 min | $0.79-0.93 | $0.05-0.60 | **$0.84-1.53** |
+| (b) cheapest held-out answer | RTX 3090 KVM, 4 workers (~$0.43/h) | held-out only, 130 per arm (5 scenarios x 26), no clip | 51-69 min | $0.37-0.50 | $0.05-0.60 | **$0.42-1.10** |
+
+(b)'s time: rent + guard 5, provisioning 20-30 (includes the ~11 min CS2 download at ~800 Mbps), Steam sign-in with
+the user 5-10, preflight + timing 3, eval 16-19 (estimated), fetch 2. Command after provisioning:
+`NUM_WORKERS=4 SETS=heldout HELDOUT_REPEATS=26 BLOCK_REPEATS=2 CLIP=0 scripts/live_session_cs2c_eval.sh run HOST PORT`
+(provision with `scripts/live_session_cs2c_eval.sh provision HOST PORT` and `NUM_WORKERS=4`).
+
+Does (b) fit under $1.59 with a margin? Yes, if the box is chosen for cheap bandwidth: on a host with download at
+<= $0.002/GB, (b) costs about $0.45-0.65, leaving ~$0.95, enough for one failed provisioning attempt (~$0.25).
+On a host like last time's (~$0.01/GB), (b) is up to ~$1.10 and a retry would exhaust the credit. Rules for the
+session: filter offers with `inet_down_cost<=0.002`, start the deadline guard with `--budget 1.2`, destroy on
+any failure that needs a new host. Unmeasured risks: 4 workers' throughput on one 3090 and 47 GB RAM for 4 clients
+(the box has 32 GB of swap from provisioning); the timing step (step 2) shows the real rate within 3 minutes, and
+`HELDOUT_REPEATS` can be cut to 16 (80 per arm, win SE 0.079) if it is slower.
 Disk on the box: game logs about 4 GB per hour of eval for 10 workers (estimated); fine on the 220 GB disk.
 
 Build note: cs2.c's Makefile hardcodes `NVCC ?= /usr/local/cuda/bin/nvcc`; on Unity build with

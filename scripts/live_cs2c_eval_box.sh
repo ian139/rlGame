@@ -16,6 +16,12 @@ OUT=${OUT:-runs/cs2c_live}
 CS2C=${CS2C:-runs/cs2c_live/s2_u780_stage2.pt}
 V2=${V2:-runs/cs2c_live/v2_best.pt}
 NW=${NUM_WORKERS:-10}
+# Cheapest variant (one-GPU box, 4 workers): SETS=heldout HELDOUT_REPEATS=26 BLOCK_REPEATS=2 CLIP=0
+SETS=${SETS:-"v21 heldout"}
+V21_REPEATS=${V21_REPEATS:-32}
+HELDOUT_REPEATS=${HELDOUT_REPEATS:-52}
+BLOCK_REPEATS=${BLOCK_REPEATS:-4}
+CLIP=${CLIP:-1}
 PY=${PY:-.venv/bin/python}
 # Held-out set for live: never trained on in cs2.c. The other three held-out scenarios
 # (a_long_duel_ct, b_tunnels_duel_ct, b_retake_3v3_ct) are decided regardless of policy live (A/A run).
@@ -26,7 +32,8 @@ rm -f "$OUT/DONE" "$OUT/FAILED"
 step() { echo "=== $(date -u +%FT%TZ) $*"; }
 fail() { step "FAILED: $*"; touch "$OUT/FAILED"; exit 1; }
 for f in "$CS2C" "$V2"; do [[ -f "$f" ]] || fail "missing checkpoint $f"; done
-TASKSET=(taskset -c 0-20)
+NCPU=$(nproc)
+TASKSET=(taskset -c 0-$(( NCPU > 24 ? 20 : NCPU / 3 )))
 
 step "1/5 preflight"
 "$PY" scripts/preflight_fleet.py --num-workers "$NW" --skip-input-test || fail "preflight (a client missing? scripts/launch_live_fleet.sh rejoin)"
@@ -34,15 +41,20 @@ step "1/5 preflight"
 step "2/5 timing"
 "${TASKSET[@]}" "$PY" scripts/measure_fleet_timing.py --ckpt "$V2" --repeats 2 --output-json "$OUT/timing.json" || fail "timing"
 
-COMMON=(--difficulties 0 --block-repeats 4 --ckpt-a "$CS2C" --label-a cs2c_s2_u780 --ckpt-b "$V2" --label-b v2 --num-workers "$NW")
-step "3/5 eval_ab v2.1"
-"${TASKSET[@]}" "$PY" scripts/eval_ab.py --eval-set v2.1 --repeats 32 "${COMMON[@]}" \
-  --game-log-dir "$OUT/gamelog_v21" --output-json "$OUT/ab_v21.json" || fail "eval_ab v2.1"
+COMMON=(--difficulties 0 --block-repeats "$BLOCK_REPEATS" --ckpt-a "$CS2C" --label-a cs2c_s2_u780 --ckpt-b "$V2" --label-b v2 --num-workers "$NW")
+if [[ " $SETS " == *" v21 "* ]]; then
+  step "3/5 eval_ab v2.1"
+  "${TASKSET[@]}" "$PY" scripts/eval_ab.py --eval-set v2.1 --repeats "$V21_REPEATS" "${COMMON[@]}" \
+    --game-log-dir "$OUT/gamelog_v21" --output-json "$OUT/ab_v21.json" || fail "eval_ab v2.1"
+fi
 
-step "4/5 eval_ab held-out"
-"${TASKSET[@]}" "$PY" scripts/eval_ab.py --scenarios "${HELDOUT[@]}" --repeats 52 "${COMMON[@]}" \
-  --game-log-dir "$OUT/gamelog_heldout" --output-json "$OUT/ab_heldout.json" || fail "eval_ab held-out"
+if [[ " $SETS " == *" heldout "* ]]; then
+  step "4/5 eval_ab held-out"
+  "${TASKSET[@]}" "$PY" scripts/eval_ab.py --scenarios "${HELDOUT[@]}" --repeats "$HELDOUT_REPEATS" "${COMMON[@]}" \
+    --game-log-dir "$OUT/gamelog_heldout" --output-json "$OUT/ab_heldout.json" || fail "eval_ab held-out"
+fi
 
+[[ "$CLIP" == 1 ]] || { step "done (no clip)"; touch "$OUT/DONE"; exit 0; }
 step "5/5 replay clip (worker 0)"
 for m in cs2c v2; do
   ck=$([[ $m == cs2c ]] && echo "$CS2C" || echo "$V2")

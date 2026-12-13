@@ -8,7 +8,8 @@
 #   scripts/live_session_cs2c_eval.sh fetch HOST PORT       # copy results + game logs to the Mac
 #
 # Env: SSH_KEY (default ~/.ssh/id_ed25519_vast), NUM_WORKERS (10), CS2C_CKPT / V2_CKPT (local paths),
-# DEST (local results dir, default runs/cs2c_live_<UTC date>).
+# DEST (local results dir, default runs/cs2c_live_<UTC date>); SETS, V21_REPEATS, HELDOUT_REPEATS, BLOCK_REPEATS,
+# CLIP are passed to the box runner (cheapest test: NUM_WORKERS=4 SETS=heldout HELDOUT_REPEATS=26 BLOCK_REPEATS=2 CLIP=0).
 set -euo pipefail
 CMD=${1:?provision|run|status|fetch}
 HOST=${2:?HOST}
@@ -34,7 +35,7 @@ case "$CMD" in
     rsync -a -e "$RSYNC_E" "$V2_CKPT" "root@$HOST:$BOX_OUT/v2_best.pt"
     rsync -a -e "$RSYNC_E" "$REPO/scripts/live_cs2c_eval_box.sh" "root@$HOST:/root/rlGame/scripts/"
     # Detached in its own session so a dropped SSH connection does not stop it.
-    "${SSH[@]}" "cd /root/rlGame && NUM_WORKERS=$NUM_WORKERS setsid nohup bash scripts/live_cs2c_eval_box.sh > $BOX_OUT/session.log 2>&1 < /dev/null & echo started"
+    "${SSH[@]}" "cd /root/rlGame && NUM_WORKERS=$NUM_WORKERS SETS='${SETS:-v21 heldout}' V21_REPEATS=${V21_REPEATS:-32} HELDOUT_REPEATS=${HELDOUT_REPEATS:-52} BLOCK_REPEATS=${BLOCK_REPEATS:-4} CLIP=${CLIP:-1} setsid nohup bash scripts/live_cs2c_eval_box.sh > $BOX_OUT/session.log 2>&1 < /dev/null & echo started"
     until "${SSH[@]}" "test -e $BOX_OUT/DONE -o -e $BOX_OUT/FAILED"; do
       sleep 60
       "${SSH[@]}" "grep '^===' $BOX_OUT/session.log | tail -1; grep -h 'completed .* eps/arm' $BOX_OUT/session.log | tail -1" || true
