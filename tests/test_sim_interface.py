@@ -257,3 +257,14 @@ def test_tracked_hold_keeps_a_missed_enemy_as_the_executors_target() -> None:
             env.step({"delta_pitch": z, "delta_yaw": z, "buttons": zero_b})
     b, h = np.stack(counts["blink"]), np.stack(counts["held"])
     assert (h >= b).all() and h.mean() > b.mean() + 0.2, (b.mean(), h.mean())
+
+
+def test_ego_only_errors_leave_the_other_players_perfect() -> None:
+    env = _env(True, miss=1.0, ego_only=1)
+    assert np.all(_blocks(env)[:, :, 3] == 0.0), "the ego (slot 0) misses everything"
+    view = np.zeros((env.num_envs, env.max_players), np.int64)
+    env.core.in_view_counts(env.players, view)
+    ref = _env(True)
+    ref_view = np.zeros_like(view)
+    ref.core.in_view_counts(ref.players, ref_view)
+    assert view[:, 0].sum() == 0 and np.array_equal(view[:, 1:], ref_view[:, 1:]), "the others perceive perfectly"

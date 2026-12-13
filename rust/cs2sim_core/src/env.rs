@@ -297,6 +297,9 @@ pub struct SimParams {
     /// above the no-enemy rate. Teammate suppression in `ingest` is the main thread's
     /// `perc_mate_deg` (off by default).
     pub perc_fp_mate: f32,
+    /// Perception errors for the ego (slot 0) only; everyone else perceives perfectly (still
+    /// schema 7). For evaluation against opponents that see the true state, as live bots do.
+    pub perc_ego_only: bool,
     /// Teammate suppression in the shared detection pipeline (`on_teammate`): drop a detection
     /// within this many degrees (at least the body's half-width) of a living teammate's body
     /// whose estimated distance agrees within `perc_mate_dist_tol`. Teammate positions are
@@ -364,6 +367,7 @@ impl Default for SimParams {
             perc_fp_mate: 0.0,
             perc_mate_deg: 0.0,
             perc_mate_dist_tol: 0.5,
+            perc_ego_only: false,
         }
     }
 }
@@ -2069,11 +2073,16 @@ impl BatchEnv {
         for k in 0..MAXP {
             e.pnow[k] = [None; MAXP];
         }
+        let perfect = SimParams {
+            perc_miss: 0.0, perc_miss_per_km: 0.0, perc_yaw_sd: 0.0, perc_pitch_sd: 0.0, perc_dist_sd: 0.0, perc_fp_rate: 0.0,
+            perc_delay: 0, perc_miss_run: 0.0, perc_fp_keep: 0.0, perc_fp_mate: 0.0, ..self.sp
+        };
         for k in 0..e.n {
             if !e.players[k].alive {
                 e.pending[k] = [None; MAX_DETS];
                 continue;
             }
+            let sp = if self.sp.perc_ego_only && k != 0 { &perfect } else { &self.sp };
             let mut dets = [None; MAX_DETS];
             let mut nd = 0;
             let me = e.players[k];
@@ -2088,16 +2097,16 @@ impl BatchEnv {
                     e.pinview[k][j] = false;
                     continue;
                 };
-                let base = (self.sp.perc_miss + self.sp.perc_miss_per_km * dist / 1000.0).clamp(0.0, 1.0);
-                let miss = if self.sp.perc_miss_run > 0.0 {
+                let base = (sp.perc_miss + sp.perc_miss_per_km * dist / 1000.0).clamp(0.0, 1.0);
+                let miss = if sp.perc_miss_run > 0.0 {
                     let missed_before = if e.pinview[k][j] {
                         e.pmissed[k][j]
                     } else {
                         // Newly in view: start from the chain's long-run miss rate.
-                        let stationary = base / (base + 1.0 - self.sp.perc_miss_run).max(1e-6);
+                        let stationary = base / (base + 1.0 - sp.perc_miss_run).max(1e-6);
                         self.uniform(e, STREAM_PERC) < stationary
                     };
-                    if missed_before { self.sp.perc_miss_run } else { base }
+                    if missed_before { sp.perc_miss_run } else { base }
                 } else {
                     base
                 };
@@ -2107,14 +2116,14 @@ impl BatchEnv {
                 if missed {
                     continue;
                 }
-                let yaw = yaw_err + self.sp.perc_yaw_sd * self.normal(e);
-                let pitch = pitch_err + self.sp.perc_pitch_sd * self.normal(e);
-                let d = (dist * (1.0 + self.sp.perc_dist_sd * self.normal(e))).max(16.0);
+                let yaw = yaw_err + sp.perc_yaw_sd * self.normal(e);
+                let pitch = pitch_err + sp.perc_pitch_sd * self.normal(e);
+                let d = (dist * (1.0 + sp.perc_dist_sd * self.normal(e))).max(16.0);
                 let (dir, _, _) = angle_vectors(me.pitch + pitch, me.yaw + yaw);
                 dets[nd] = Some(Det { aim: eye + dir * d, dist: d });
                 nd += 1;
             }
-            if self.sp.perc_fp_mate > 0.0 {
+            if sp.perc_fp_mate > 0.0 {
                 for m in 0..e.n {
                     let mate = e.players[m];
                     if m == k || !mate.alive || mate.team != me.team || nd == MAX_DETS {
@@ -2122,12 +2131,12 @@ impl BatchEnv {
                     }
                     // own_view_aim takes any player: in view with a clear line.
                     let Some((yaw_err, pitch_err, dist)) = self.own_view_aim(&me, &mate) else { continue };
-                    if self.uniform(e, STREAM_PERC) >= self.sp.perc_fp_mate {
+                    if self.uniform(e, STREAM_PERC) >= sp.perc_fp_mate {
                         continue;
                     }
-                    let yaw = yaw_err + self.sp.perc_yaw_sd * self.normal(e);
-                    let pitch = pitch_err + self.sp.perc_pitch_sd * self.normal(e);
-                    let d = (dist * (1.0 + self.sp.perc_dist_sd * self.normal(e))).max(16.0);
+                    let yaw = yaw_err + sp.perc_yaw_sd * self.normal(e);
+                    let pitch = pitch_err + sp.perc_pitch_sd * self.normal(e);
+                    let d = (dist * (1.0 + sp.perc_dist_sd * self.normal(e))).max(16.0);
                     let (dir, _, _) = angle_vectors(me.pitch + pitch, me.yaw + yaw);
                     dets[nd] = Some(Det { aim: eye + dir * d, dist: d });
                     nd += 1;
@@ -2135,7 +2144,7 @@ impl BatchEnv {
             }
             let last_fp = e.pfp[k];
             let kept = match last_fp {
-                Some(fp) if self.sp.perc_fp_keep > 0.0 && self.uniform(e, STREAM_PERC) < self.sp.perc_fp_keep => Some(fp),
+                Some(fp) if sp.perc_fp_keep > 0.0 && self.uniform(e, STREAM_PERC) < sp.perc_fp_keep => Some(fp),
                 _ => None,
             };
             e.pfp[k] = None;
@@ -2144,7 +2153,7 @@ impl BatchEnv {
                     // A persisting false positive: the same world spot, re-ranged from here.
                     dets[nd] = Some(Det { aim: fp.aim, dist: (fp.aim - eye).len() });
                     e.pfp[k] = dets[nd];
-                } else if self.sp.perc_fp_rate > 0.0 && self.uniform(e, STREAM_PERC) < self.sp.perc_fp_rate {
+                } else if sp.perc_fp_rate > 0.0 && self.uniform(e, STREAM_PERC) < sp.perc_fp_rate {
                     let yaw = (self.uniform(e, STREAM_PERC) * 2.0 - 1.0) * VIEW_HALF_YAW;
                     let pitch = (self.uniform(e, STREAM_PERC) * 2.0 - 1.0) * 15.0;
                     let d = 200.0 + 2300.0 * self.uniform(e, STREAM_PERC);
@@ -2153,7 +2162,7 @@ impl BatchEnv {
                     e.pfp[k] = dets[nd];
                 }
             }
-            let used = if self.sp.perc_delay > 0 { std::mem::replace(&mut e.pending[k], dets) } else { dets };
+            let used = if sp.perc_delay > 0 { std::mem::replace(&mut e.pending[k], dets) } else { dets };
             self.ingest(e, k, &used, now);
         }
     }
@@ -3000,7 +3009,7 @@ named_params!(set_sim_param, get_sim_param, sim_param_names, SimParams, [
     nav_shaping_coef, nav_shaping_gamma, nav_shaping_cap, timeout_penalty, bomb, plant_time, defuse_time,
     defuse_time_kit, bomb_timer, defuse_range, pickup_range, obs_bomb, perceive, radar_spots, radar_dropout,
     perc_miss, perc_miss_per_km, perc_yaw_sd, perc_pitch_sd, perc_dist_sd, perc_fp_rate, perc_delay, perc_sound,
-    perc_miss_run, perc_fp_keep, perc_los_frac, perc_track_hold, perc_fp_mate, perc_mate_deg, perc_mate_dist_tol,
+    perc_miss_run, perc_fp_keep, perc_los_frac, perc_track_hold, perc_fp_mate, perc_ego_only, perc_mate_deg, perc_mate_dist_tol,
 ]);
 
 named_params!(set_reward_param, get_reward_param, reward_param_names, RewardCoef, [
