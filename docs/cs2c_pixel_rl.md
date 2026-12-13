@@ -126,6 +126,35 @@ blind fire rose to 0.034 / 0.052 / 0.054 and teammate-only fire to 0.13 / 0.18 /
 rose more slowly with the anchor (episode return 0.94 vs 2.09 at update 30), so the long run tunes
 the weights against the gates.
 
+## Where the long run's cs2.c win comes from (2026-12-12, update 520 / 1040 vs v2)
+
+`scripts/cs2c_episode_eval.py` with the behaviour block (`cs2rl.cs2c.episodes.Behaviour`), 384 episodes
+per cell, Unity job 3102689, results in `runs/cs2c_overfit/` on the Mac. "Held out" = 8 bank scenarios
+not in v2.1 and never trained on: older spawns of a long / B tunnels / B retake, mid doors, and four close
+duels (three with the agent on T). Bots: calibrated 12-24 ticks (trained against), upstream 20-36 with
+grenades, and 8-16 / gain 0.5 / noise x0.5 with grenades. The last two turned out easier than the
+calibrated set for v2 as well (inferred: grenades cost the bots time), so neither is a harder test.
+
+| win rate (v2 / u520 / u1040) | calibrated | upstream | 8-16 |
+|---|---|---|---|
+| v2.1 (trained spawns) | 0.47 / 0.90 / 0.89 | 0.54 / 0.96 / 0.94 | 0.55 / 0.97 / 0.94 |
+| held out | 0.26 / 0.44 / 0.45 | 0.48 / 0.75 / 0.76 | 0.36 / 0.63 / 0.60 |
+
+- On the trained spawns most of the gain is memorised openings: the first hit lands at step 3
+  (0.19 s) at the distance of first sight, against step 11 for v2, and hits per shot with the enemy in
+  view are 0.83-0.89 against 0.24. The clip shows it on A long: PPO kills in 3 steps, v2 dies at 11.
+- On held-out spawns about half the gain remains (+18 to +27 points of win rate). It comes
+  from engaging, not from per-shot accuracy at the calibrated bots (hits per shot in view 0.34 -> 0.35-0.38): PPO fires
+  more when the enemy is in view (0.27 -> 0.50-0.54), keeps the crosshair nearer the enemy while in
+  view (mean error 16.7 deg -> 10.3 at u520, 5.8 at u1040), lands a first hit more often (0.59 -> 0.74-0.77) and
+  from farther (481 u -> 536-548 u), and fires slower and crouched more (speed when firing 43 -> 28-34 u/s, crouch
+  0.14 -> 0.36). cs2.c models moving and standing inaccuracy as CS2 does, so stopping and crouching to shoot
+  should transfer; the spawn openings will not, except on the same spawns.
+- Peeks per round barely change (about 1.0-1.3 for all). Time to first sight is 0 for all (enemy in
+  view at spawn or on the first step). The win is aim/fire behaviour, not movement or positioning.
+- Consequence for the live check: the live eval set v2.1 uses the very spawns cs2.c trained on, so a
+  live `eval_ab` on v2.1 alone would count memorised openings. Score held-out scenarios alongside.
+
 Build note: cs2.c's Makefile hardcodes `NVCC ?= /usr/local/cuda/bin/nvcc`; on Unity build with
 `module load cuda/12.8` and `make NVCC=$(command -v nvcc)` on an A40/A100/L40S/H100 node
 (`gpu-preempt-highvram,gpu-highvram`). The Data thread owns the build in `$WS/cs2.c`.

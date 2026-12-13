@@ -39,6 +39,10 @@ class PerceivedObsBridge(LiveObsBridge):
     `perc_los_frac` drops a detection whose line from the eye is blocked before that fraction of its
     estimated distance (Sim thread, 2026-12-12: phantom detections otherwise enter enemy memory and the
     brain chases them; 0.6 leaves room for distance error and drops no real enemy).
+    `perc_track_hold` (seconds) keeps an enemy in the executor's targets and the option re-decision
+    trigger after its last detection, so runs of perception misses do not drop the target on every
+    blink (Sim thread, 2026-12-12). It acts through the core's perceived picture (`scripted_actions`,
+    `in_view_counts`); an executor built outside the core needs the same hold.
     """
 
     def __init__(
@@ -50,6 +54,7 @@ class PerceivedObsBridge(LiveObsBridge):
         radar: bool = True,
         conf_min: float = 0.5,
         perc_los_frac: float = 0.6,
+        perc_track_hold: float = 0.4,
         **kw,
     ) -> None:
         super().__init__(num_envs, max_players, **kw)
@@ -58,6 +63,7 @@ class PerceivedObsBridge(LiveObsBridge):
         self.core.set_param("sim", "obs_live_compat", 1.0)
         self.core.set_param("sim", "perceive", 1.0)
         self.core.set_param("sim", "perc_los_frac", float(perc_los_frac))
+        self.core.set_param("sim", "perc_track_hold", float(perc_track_hold))
         self.obs_dim = int(self.core.obs_dim)
         self._obs = np.zeros((self.num_envs, self.max_players, self.obs_dim), dtype=np.float32)
         self.radar = bool(radar)

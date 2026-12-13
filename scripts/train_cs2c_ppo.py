@@ -22,12 +22,20 @@ import json
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 
 from cs2rl.cs2c.actions import ActionMapper
-from cs2rl.cs2c.anchor import AnchorSet, anchor_losses, backbone_hash
-from cs2rl.cs2c.env import PRIV_OBS_DIM, CS2CEnvConfig, CS2CVecEnv
+from cs2rl.cs2c.anchor import HEADS, AnchorSet, anchor_losses, backbone_hash
+from cs2rl.cs2c.env import (
+    HELDOUT_SCENARIO_NAMES,
+    PRIV_OBS_DIM,
+    CS2CEnvConfig,
+    CS2CVecEnv,
+    mixed_scenario_table,
+)
+from cs2rl.cs2c.gates import gates, metrics, run_policy
 from cs2rl.cs2c.visual import VisualRandomConfig, VisualRandomizer, jpeg_round_trip
 from cs2rl.live.ppo import (
     evaluate_factorized_action_groups,
@@ -76,8 +84,26 @@ def main() -> None:
     ap.add_argument("--backend", default="native")
     ap.add_argument("--mode", type=int, default=0, help="cs2.c mode; 5 = our eval scenarios (patch 0003)")
     ap.add_argument("--scenario-set", default="v2.1")
+    ap.add_argument("--scenario-names", nargs="+", default=None, help="mode-5 bank scenarios to train on (overrides --scenario-set)")
+    ap.add_argument("--scenario-npz", default=None,
+                    help="extra mode-5 spawn table from real frames (scripts/cs2c_scenarios_from_shards.py), mixed with the bank")
+    ap.add_argument("--bank-frac", type=float, default=0.3, help="share of resets drawn from the bank when --scenario-npz is given")
+    ap.add_argument("--eval-scenario-names", nargs="+", default=None,
+                    help="scenarios of the in-run mode-5 eval (default: the held-out set, HELDOUT_SCENARIO_NAMES)")
     ap.add_argument("--draw-players", action="store_true", help="needs a real model pack (not the stub)")
     ap.add_argument("--randomize", action="store_true", help="visual randomisation (colour, blur, noise, recompression)")
+    ap.add_argument("--gate-cache", default=None, help="held-out real-frame cache: in-run gates vs v2 (docs/cs2c_pixel_rl.md)")
+    ap.add_argument("--gate-every", type=int, default=0, help="updates between in-run gates (0 = off)")
+    ap.add_argument("--kl-decay", type=float, default=0.8, help="anchor KL weight x this after each passed gate")
+    ap.add_argument("--kl-floor", type=float, default=0.1)
+    ap.add_argument("--max-fails", type=int, default=2, help="stop after this many consecutive failed gates")
+    ap.add_argument("--max-hours", type=float, default=0.0, help="stop cleanly (saving latest.pt) after this long (0 = no limit)")
+    ap.add_argument("--eval-every-gates", type=int, default=0, help="mode-5 episode eval every N gates (0 = off)")
+    ap.add_argument("--eval-offsets", default=None, help="tools/cs2c/state_offsets JSON for the mode-5 eval")
+    ap.add_argument("--eval-envs", type=int, default=128)
+    ap.add_argument("--eval-waves", type=int, default=2)
+    ap.add_argument("--init-state", default=None, help="start the policy from this train_cs2c_ppo.py checkpoint (ignored on resume)")
+    ap.add_argument("--init-critic", default=None, help="start the critic from this checkpoint's 'critic' (e.g. the source run's latest.pt)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
@@ -99,8 +125,12 @@ def main() -> None:
             resolve_scenarios,
         )
 
-        names = EVAL_SET_V2_1_SCENARIO_NAMES if args.scenario_set == "v2.1" else EVAL_SET_V2_SCENARIO_NAMES
-        env.set_scenarios(list(resolve_scenarios(list(names))), seed=args.seed)  # calibrated live-easy bots
+        names = args.scenario_names or (EVAL_SET_V2_1_SCENARIO_NAMES if args.scenario_set == "v2.1" else EVAL_SET_V2_SCENARIO_NAMES)
+        if set(names) & set(HELDOUT_SCENARIO_NAMES):
+            raise ValueError(f"held-out scenarios are never trained on: {sorted(set(names) & set(HELDOUT_SCENARIO_NAMES))}")
+        spawns, meta = mixed_scenario_table(list(resolve_scenarios(list(names))), args.scenario_npz, args.bank_frac)
+        print(json.dumps({"train_scenarios": {"bank": list(names), "npz": args.scenario_npz, "rows": int(len(meta))}}), flush=True)
+        env.set_scenario_table(spawns, meta, seed=args.seed)  # calibrated live-easy bots
     policy, _ = load_stage2_actor(args.ckpt, device=dev, freeze_backbone=True)
     critic = PrivCritic().to(dev)
     anchor = None
@@ -110,6 +140,32 @@ def main() -> None:
         if anchor.meta["jpeg_quality"] != args.jpeg_quality:
             raise ValueError("anchor cache and policy input must use the same JPEG setting (one frame path)")
     agen = torch.Generator(device=dev).manual_seed(args.seed)
+    gate_set = None
+    v2_gate = None
+    if args.gate_cache and args.gate_every:
+        gate_set = AnchorSet(torch.load(args.gate_cache, map_location="cpu", weights_only=False), dev,
+                             expect_backbone=backbone_hash(policy))  # fmt: skip
+        from cs2rl.models.action_space import ActionSpace
+
+        _space = ActionSpace(policy.cfg.action_space)
+        g_yc = torch.as_tensor(np.asarray(_space.yaw_centers), dtype=torch.float32, device=dev)
+        g_pc = torch.as_tensor(np.asarray(_space.pitch_centers), dtype=torch.float32, device=dev)
+        v2_gate = metrics({k: gate_set.t[f"v2_{k}"].float() for k in HEADS}, gate_set, g_yc, g_pc)
+    eval_off = json.loads(Path(args.eval_offsets).read_text()) if args.eval_offsets else None
+
+    def mode5_eval(seed0: int) -> dict:
+        from cs2rl.cs2c.episodes import run_episodes
+        from cs2rl.live.scenarios import resolve_scenarios
+
+        scen = list(resolve_scenarios(list(args.eval_scenario_names or HELDOUT_SCENARIO_NAMES)))
+        eenv = CS2CVecEnv(CS2CEnvConfig(lib_path=args.lib, map_path=args.map, num_envs=args.eval_envs, backend=args.backend,
+                                        draw_players=args.draw_players, draw_viewmodel=args.draw_players), device=dev)  # fmt: skip
+        try:
+            eenv.set_scenarios(scen, seed=5000)
+            return run_episodes(policy, eenv, eval_off, waves=args.eval_waves, cap=max(sc.max_steps for sc in scen) + 8,
+                                seed0=seed0, jpeg_quality=args.jpeg_quality)  # fmt: skip
+        finally:
+            eenv.close()
     mapper = ActionMapper(device=dev)
     vis_cfg = (
         VisualRandomConfig(brightness=0.2, contrast=0.2, saturation=0.2, blur_sigma_max=1.0, noise_std_max=4.0, extra_jpeg_quality=(40, 90))
@@ -120,12 +176,46 @@ def main() -> None:
     copt = torch.optim.AdamW(critic.parameters(), lr=args.critic_lr)
     d = policy.cfg.d_model
 
-    obs = env.reset(seed=args.seed)
+    # Run state (resumed from latest.pt when present: preemption / time-limit restarts continue the run).
+    st = {"update": 0, "anchor_kl": args.anchor_kl, "prev_anchor_kl": args.anchor_kl, "fails": 0, "gates": 0,
+          "v2_eval": None, "hours": 0.0}  # fmt: skip
+    latest = out / "latest.pt"
+    if latest.exists():
+        ck = torch.load(latest, map_location="cpu", weights_only=False)
+        policy.load_state_dict(ck["policy"])
+        critic.load_state_dict(ck["critic"])
+        opt.load_state_dict(ck["opt"])
+        copt.load_state_dict(ck["copt"])
+        st.update(ck["state"])
+        print(json.dumps({"resumed": str(latest), **st}), flush=True)
+    else:
+        if args.init_state:
+            policy.load_state_dict(torch.load(args.init_state, map_location="cpu", weights_only=False)["policy"])
+        if args.init_critic:
+            critic.load_state_dict(torch.load(args.init_critic, map_location="cpu", weights_only=False)["critic"])
+        if args.init_state or args.init_critic:
+            print(json.dumps({"init_state": args.init_state, "init_critic": args.init_critic}), flush=True)
+    log_f = open(out / "updates.jsonl", "a")
+    gate_f = open(out / "gates.jsonl", "a")
+    t_start = time.time()
+    base_hours = st["hours"]
+
+    def save_latest() -> None:
+        st["hours"] = base_hours + (time.time() - t_start) / 3600.0
+        torch.save({"policy": policy.state_dict(), "critic": critic.state_dict(), "opt": opt.state_dict(),
+                    "copt": copt.state_dict(), "state": dict(st), "args": vars(args)}, latest)  # fmt: skip
+
+    if eval_off is not None and args.eval_every_gates and st["v2_eval"] is None:
+        st["v2_eval"] = mode5_eval(seed0=777)  # the starting policy (v2, or --init-state) on the same episodes
+        gate_f.write(json.dumps({"update": 0, "mode5_eval": st["v2_eval"]}) + "\n")
+        gate_f.flush()
+        print(json.dumps({"v2_mode5_eval": st["v2_eval"]}), flush=True)
+
+    obs = env.reset(seed=args.seed + st["update"])
     ring = torch.zeros((n, CTX, d), device=dev)
     valid = torch.zeros((n, CTX), dtype=torch.bool, device=dev)
     ep_ret = torch.zeros(n, device=dev)
     finished: list[float] = []
-    log: list[dict] = []
 
     def encode(rgb: torch.Tensor) -> torch.Tensor:
         x = jpeg_round_trip(vis(rgb), args.jpeg_quality)
@@ -133,7 +223,8 @@ def main() -> None:
             feat, _ = policy.encode_frames(x.permute(0, 3, 1, 2))
         return feat.float()
 
-    for u in range(1, args.updates + 1):
+    stop_reason = "updates"
+    for u in range(st["update"] + 1, args.updates + 1):
         policy.eval()
         buf_win = torch.zeros((t_len, n, CTX, d), dtype=torch.float32, device=dev)
         buf_valid = torch.zeros((t_len, n, CTX), dtype=torch.bool, device=dev)
@@ -209,7 +300,7 @@ def main() -> None:
                     ab = anchor.sample(args.anchor_batch, agen)
                     aouts = last_step(policy.forward_from_frame_features(ab["win"], valid_frames=ab["valid"]))
                     akl, anf = anchor_losses(aouts, ab)
-                    loss = loss + args.anchor_kl * akl + args.anchor_nofire * anf
+                    loss = loss + st["anchor_kl"] * akl + args.anchor_nofire * anf
                     with torch.no_grad():
                         stats["anchor_kl"] += float(akl)
                         stats["anchor_nofire"] += float(anf)
@@ -248,13 +339,46 @@ def main() -> None:
             "first_ratio_dev": first_ratio_dev,
             **{k: round(v / max(1, n_mb), 5) for k, v in stats.items()},
         }
-        log.append(rec)
+        rec["anchor_kl_weight"] = st["anchor_kl"]
+        st["update"] = u
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
         print(json.dumps(rec), flush=True)
         if args.save_every and u % args.save_every == 0:
             torch.save({"policy": policy.state_dict(), "critic": critic.state_dict(), "args": vars(args), "update": u},
                        out / f"update_{u:04d}.pt")  # fmt: skip
-    (out / "ppo_log.json").write_text(json.dumps({"args": vars(args), "updates": log}, indent=1))
-    torch.save({"policy": policy.state_dict(), "critic": critic.state_dict(), "args": vars(args)}, out / "latest.pt")
+        if gate_set is not None and u % args.gate_every == 0:
+            m = metrics(run_policy(policy, gate_set), gate_set, g_yc, g_pc)
+            g = gates(m, v2_gate)
+            ok = all(g.values())
+            st["gates"] += 1
+            grec = {"update": u, "frames": u * n * t_len, "metrics": m, "v2": v2_gate, "gates": g, "pass": ok,
+                    "anchor_kl_weight": st["anchor_kl"]}  # fmt: skip
+            torch.save({"policy": policy.state_dict(), "args": vars(args), "update": u, "gate": grec}, out / f"update_{u:05d}.pt")
+            if ok:
+                st["fails"] = 0
+                st["prev_anchor_kl"] = st["anchor_kl"]
+                st["anchor_kl"] = max(args.kl_floor, st["anchor_kl"] * args.kl_decay)
+            else:
+                st["fails"] += 1
+                st["anchor_kl"] = st["prev_anchor_kl"]  # undo the last decrease
+            if eval_off is not None and args.eval_every_gates and st["gates"] % args.eval_every_gates == 0:
+                grec["mode5_eval"] = mode5_eval(seed0=777)
+            grec["next_anchor_kl_weight"] = st["anchor_kl"]
+            gate_f.write(json.dumps(grec) + "\n")
+            gate_f.flush()
+            print(json.dumps({"gate": grec}), flush=True)
+            save_latest()
+            if st["fails"] >= args.max_fails:
+                stop_reason = f"{st['fails']} consecutive failed gates"
+                break
+        if args.max_hours and (time.time() - t_start) / 3600.0 >= args.max_hours:
+            stop_reason = "max_hours"
+            break
+    save_latest()
+    print(json.dumps({"stopped": stop_reason, **st}), flush=True)
+    log_f.close()
+    gate_f.close()
     env.close()
 
 
