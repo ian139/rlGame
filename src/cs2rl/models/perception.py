@@ -174,6 +174,30 @@ def perception_loss(out: dict[str, torch.Tensor], tg: dict[str, torch.Tensor]) -
     return {"loss": total, "focal": focal, "offset": off_l, "log_dist": dist_l, "height": h_l}
 
 
+def negative_loss(logits: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+    """Focal negative term only (target 0) over cells where `keep` is true, summed per frame and
+    averaged over frames: for frames known to show no enemy outside an ignore mask (live chunks)."""
+    p = torch.sigmoid(logits.float()).clamp(1e-4, 1 - 1e-4)
+    neg_l = -(p**2) * torch.log(1 - p) * keep
+    return neg_l.sum() / max(1, logits.shape[0])
+
+
+def live_keep_mask(heatmap: np.ndarray, out_grid: tuple[int, int], dilate: int = 2) -> np.ndarray:
+    """Cells of the model's `out_grid` that are safe negatives: away from the teacher's enemy heatmap
+    (`heatmap (N, gh, gw)`, nearest-upsampled to the out grid, then dilated by `dilate` cells)."""
+    n, gh, gw = heatmap.shape
+    oh, ow = out_grid
+    ry = (np.arange(oh) * gh // oh).clip(0, gh - 1)
+    rx = (np.arange(ow) * gw // ow).clip(0, gw - 1)
+    hot = heatmap[:, ry][:, :, rx] > 0.0
+    pad = np.pad(hot, ((0, 0), (dilate, dilate), (dilate, dilate)))
+    near = np.zeros_like(hot)
+    for dy in range(2 * dilate + 1):
+        for dx in range(2 * dilate + 1):
+            near |= pad[:, dy : dy + oh, dx : dx + ow]
+    return ~near
+
+
 @torch.no_grad()
 def decode(out: dict[str, torch.Tensor], max_det: int = 5, min_score: float = 0.05) -> list[dict[str, np.ndarray]]:
     """Peaks -> per frame arrays `score, u, v, dist, height` (up to `max_det`, sorted by score)."""
@@ -206,6 +230,8 @@ def angular_error(yaw_a, pitch_a, yaw_b, pitch_b):
 
 
 __all__ = [
+    "negative_loss",
+    "live_keep_mask",
     "PerceptionConfig",
     "PerceptionNet",
     "angles_to_uv",

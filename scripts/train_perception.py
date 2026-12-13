@@ -30,7 +30,9 @@ from cs2rl.models.perception import (
     PerceptionNet,
     build_targets,
     decode,
+    live_keep_mask,
     load_backbone_from_policy,
+    negative_loss,
     perception_loss,
     uv_to_angles,
 )
@@ -286,6 +288,40 @@ def time_forward(net: PerceptionNet, device: torch.device, n_frames: int = 10, r
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
+class LiveNegatives:
+    """Labelled frames of saved live chunks, held in memory, used only as negatives: the score map is
+    pushed to 0 everywhere except near the teacher's enemy heatmap (and invalid frames are dropped)."""
+
+    def __init__(self, dirs: list[str], out_grid: tuple[int, int], jpeg_prob: float, seed: int) -> None:
+        frames, heat = [], []
+        for d in dirs:
+            for f in sorted(Path(d).glob("*.npz")):
+                with np.load(f) as c:
+                    ctx, n = int(c["ctx_len"]), int(c["aux_enemy_los"].shape[0])
+                    ok = c["aux_valid"].astype(bool)
+                    frames.append(c["rgb"][ctx : ctx + n][ok])
+                    heat.append(c["aux_heatmap"][ok])
+        self.frames = np.concatenate(frames)
+        self.keep = live_keep_mask(np.concatenate(heat), out_grid)
+        self.jpeg_prob = jpeg_prob
+        self.rng = np.random.default_rng(seed)
+
+    def sample(self, k: int) -> tuple[np.ndarray, np.ndarray]:
+        idx = self.rng.integers(0, len(self.frames), k)
+        fr = self.frames[idx]
+        if self.jpeg_prob > 0:
+            import io
+
+            from PIL import Image
+
+            for j in np.flatnonzero(self.rng.random(k) < self.jpeg_prob):
+                buf = io.BytesIO()
+                Image.fromarray(fr[j]).save(buf, "JPEG", quality=int(self.rng.integers(30, 96)))
+                buf.seek(0)
+                fr[j] = np.asarray(Image.open(buf).convert("RGB"))
+        return fr, self.keep[idx]
+
+
 def merge_batches(a: dict, b: dict) -> dict:
     """Stack two collated batches along the window axis (only the keys training reads)."""
     return {"rgb": torch.cat([a["rgb"], b["rgb"]]),
@@ -338,6 +374,10 @@ def main() -> int:
     ap.add_argument("--shards-dir")
     ap.add_argument("--synth-shards-dir", default=None, help="extra (e.g. cs2.c) shards mixed into every batch")
     ap.add_argument("--synth-windows", type=int, default=2, help="windows per batch from --synth-shards-dir, added to --batch-windows")
+    ap.add_argument("--live-neg-dir", action="append", default=None, help="saved live chunk dir(s) used as negatives (see LiveNegatives)")
+    ap.add_argument("--live-neg-frames", type=int, default=16, help="live negative frames added to every batch")
+    ap.add_argument("--live-neg-weight", type=float, default=1.0)
+    ap.add_argument("--init-perception", default=None, help="start from this perception checkpoint's weights (fine-tune)")
     ap.add_argument("--val-shards-dir", required=True)
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--init-policy", default=None, help="VisualActionPolicy checkpoint for the backbone")
@@ -385,6 +425,12 @@ def main() -> int:
     if args.init_policy:
         n_loaded = load_backbone_from_policy(net, args.init_policy)
         print(f"[perception] backbone from {args.init_policy}: {n_loaded} tensors", flush=True)
+    if args.init_perception:
+        net.load_state_dict(torch.load(args.init_perception, map_location="cpu", weights_only=False)["model"])
+        print(f"[perception] weights from {args.init_perception}", flush=True)
+    live = LiveNegatives(args.live_neg_dir, net.out_grid, args.recompress_prob, args.seed) if args.live_neg_dir else None
+    if live is not None:
+        print(f"[perception] live negatives: {len(live.frames)} frames, {live.keep.mean():.3f} of cells kept", flush=True)
     bb = [p for n, p in net.named_parameters() if n.startswith("backbone.")]
     hd = [p for n, p in net.named_parameters() if not n.startswith("backbone.")]
     opt = torch.optim.AdamW([{"params": bb, "lr": args.lr * args.backbone_lr_scale}, {"params": hd, "lr": args.lr}], weight_decay=0.01)
@@ -429,9 +475,19 @@ def main() -> int:
                 frac = min(1.0, (step + 1) / max(1, args.warmup)) * 0.5 * (1 + math.cos(math.pi * min(1.0, step / args.steps)))
                 for g, lr0 in zip(opt.param_groups, base_lrs):
                     g["lr"] = lr0 * frac
+                n_main = len(rgb)
+                if live is not None:
+                    lf, lk = live.sample(args.live_neg_frames)
+                    rgb = torch.cat([rgb, torch.from_numpy(lf).permute(0, 3, 1, 2).to(device, non_blocking=True)])
                 with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                     out = net(rgb)
+                if live is not None:
+                    live_logits = out["score"][n_main:]
+                    out = {k: v[:n_main] for k, v in out.items()}
                 losses = perception_loss(out, tg)
+                if live is not None:
+                    losses["live_neg"] = negative_loss(live_logits, torch.from_numpy(lk).to(device))
+                    losses["loss"] = losses["loss"] + args.live_neg_weight * losses["live_neg"]
                 opt.zero_grad(set_to_none=True)
                 if scaler is not None:
                     scaler.scale(losses["loss"]).backward()

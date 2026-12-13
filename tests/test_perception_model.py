@@ -123,3 +123,23 @@ def test_label_rules() -> None:
     assert ign.tolist() == [False, True, True, True, True, True, False]
     with pytest.raises(ValueError):
         label_targets("both", enemy, sim_in, ds_vis, smoke, kind, dist)
+
+
+def test_live_keep_mask_and_negative_loss() -> None:
+    import numpy as np
+    import torch
+
+    from cs2rl.models.perception import live_keep_mask, negative_loss
+
+    heat = np.zeros((2, 18, 32), np.float32)
+    heat[0, 9, 16] = 0.7  # one enemy cell -> out-grid cells 18-19 x 32-33, dilated by 2
+    keep = live_keep_mask(heat, (36, 64), dilate=2)
+    assert keep.shape == (2, 36, 64) and keep[1].all()
+    assert not keep[0, 16:22, 30:36].any() and keep[0, 15, 32] and keep[0, 22, 32] and keep[0, 18, 29]
+    logits = torch.full((2, 36, 64), -2.0, requires_grad=True)
+    loss = negative_loss(logits, torch.from_numpy(keep))
+    p = torch.sigmoid(torch.tensor(-2.0))
+    expected = -(p**2) * torch.log(1 - p) * float(keep.sum()) / 2
+    assert torch.isclose(loss, expected)
+    loss.backward()
+    assert (logits.grad[0, 18, 32] == 0) and (logits.grad[1, 18, 32] > 0)  # ignored near the enemy, pushed down elsewhere
