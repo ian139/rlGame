@@ -8,8 +8,8 @@ then run only the temporal head on real windows.
 
 - `build_cache`: chunks -> cache dict (features computed with the given policy; v2 for anchors).
 - `AnchorSet`: the cache on a device; `sample` returns windows, v2 logits and labels for B target steps.
-- `anchor_losses`: forward KL(pi_v2 || pi) over all heads on real windows, and BCE(fire, 0) on real
-  windows with no enemy in view (teammate-only included).
+- `anchor_losses`: forward KL(pi_v2 || pi) over all heads on real windows, BCE(fire, 0) on real
+  windows with no enemy in view (teammate-only included), and the fire head's KL on enemy windows.
 """
 
 from __future__ import annotations
@@ -137,11 +137,15 @@ class AnchorSet:
         return self.batch(idx)
 
 
-def anchor_losses(outs: Mapping[str, torch.Tensor], b: Mapping[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-    """`(kl, nofire)` for policy outputs `outs` (last step) on anchor batch `b`.
+def anchor_losses(
+    outs: Mapping[str, torch.Tensor], b: Mapping[str, torch.Tensor], *, nofire_v2_max: float = 1.0
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`(kl, nofire, fire_kl_vis)` for policy outputs `outs` (last step) on anchor batch `b`.
 
     kl: forward KL(pi_v2 || pi), summed over the pitch, yaw, 12 button and weapon heads, mean over the batch.
-    nofire: BCE of the fire logit against 0 on windows whose last frame has no enemy in view (0 if none).
+    nofire: BCE of the fire logit against 0 on windows whose last frame has no enemy in view (0 if none),
+    restricted to windows where v2's own fire probability is below `nofire_v2_max` (1 = all of them).
+    fire_kl_vis: the fire head's KL(pi_v2 || pi) on windows with an enemy in view (0 if none).
     """
     kl = (
         _categorical_kl(b["v2_pitch_logits"], outs["pitch_logits"].float())
@@ -149,13 +153,20 @@ def anchor_losses(outs: Mapping[str, torch.Tensor], b: Mapping[str, torch.Tensor
         + _bernoulli_kl(b["v2_button_logits"], outs["button_logits"].float()).sum(-1)
         + _categorical_kl(b["v2_weapon_logits"], outs["weapon_logits"].float())
     ).mean()
-    no_enemy = ~b["enemy"]
     fire_logit = outs["button_logits"][..., FIRE].float()
+    no_enemy = ~b["enemy"]
+    if nofire_v2_max < 1.0:
+        no_enemy = no_enemy & (torch.sigmoid(b["v2_button_logits"][..., FIRE].float()) < nofire_v2_max)
     if bool(no_enemy.any()):
         nofire = F.binary_cross_entropy_with_logits(fire_logit[no_enemy], torch.zeros_like(fire_logit[no_enemy]))
     else:
         nofire = fire_logit.sum() * 0.0
-    return kl, nofire
+    vis = b["enemy"]
+    if bool(vis.any()):
+        fire_kl_vis = _bernoulli_kl(b["v2_button_logits"][vis][..., FIRE : FIRE + 1], outs["button_logits"][vis][..., FIRE : FIRE + 1].float()).mean()
+    else:
+        fire_kl_vis = fire_logit.sum() * 0.0
+    return kl, nofire, fire_kl_vis
 
 
 def split_files(store_dirs: Iterable[str | Path], holdout_min_update: int, holdout_dirs: Iterable[str | Path] = ()) -> tuple[list[Path], list[Path]]:
