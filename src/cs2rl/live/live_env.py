@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 
 from cs2rl.data.parquet_trajectory import NormStats, RewardConfig
+from cs2rl.live.game_log import EpisodeLogWriter
 from cs2rl.live.protocol import (
     CS2ServerBridgeClient,
     EncodedCriticState,
@@ -125,6 +126,10 @@ class LiveCS2EnvConfig:
     shaping_gamma: float = 0.995
     # Post-reset render settle time (s) for real X11 bridges so step-0 captures the teleported view.
     reset_settle_sec: float = 0.12
+    # Whole-episode game logs for the offline closed loop (`cs2rl.live.game_log`): the full snapshot
+    # every step (+ an H.264 video of the frames with `game_log_video`). None = off.
+    game_log_dir: str | None = None
+    game_log_video: bool = True
 
 
     def __post_init__(self) -> None:
@@ -188,6 +193,12 @@ class LiveCS2Env:
         self._last_vis_targets: LiveVisibilityTargets | None = None
         self.shaping_enabled = True
         self._closed = False
+        self._last_cmd: dict[str, Any] | None = None
+        self.game_log = (
+            EpisodeLogWriter(self.cfg.game_log_dir, self.cfg.server_url, video=self.cfg.game_log_video, fps=int(round(self.cfg.step_hz)))
+            if self.cfg.game_log_dir
+            else None
+        )
 
     def _build_obs(self, rgb: np.ndarray, critic_state: EncodedCriticState) -> dict[str, Any]:
         return {
@@ -425,12 +436,17 @@ class LiveCS2Env:
             "snapshot": snap,
             "live_vis_targets": vis_targets,
         }
+        if self.game_log is not None:
+            self.game_log.begin(snapshot=snap, ego_slot=self._ego_slot, max_steps=self._active_max_steps, scenario=scenario)
+            self.game_log.step(snapshot=snap, rgb=rgb, new_episode=True)
         return obs, info
 
     def apply_action_only(self, action: Mapping[str, Any]) -> None:
         """Inject action immediately without sleeping or capturing (used by vectorized collector)."""
         dp, dy, buttons, weapon_class = self._decode_action(action)
         self._last_fire_pressed = bool(buttons[_FIRE_BTN_IDX] >= 0.5)
+        self._last_cmd = {"delta_pitch": float(dp), "delta_yaw": float(dy), "buttons": [float(b) for b in buttons],
+                          "weapon_class": int(weapon_class)}  # fmt: skip
         self.bridge.apply_action(
             delta_pitch=dp,
             delta_yaw=dy,
@@ -670,6 +686,11 @@ class LiveCS2Env:
             "snapshot": snap,
             "live_vis_targets": vis_targets,
         }
+        if self.game_log is not None:
+            self.game_log.step(snapshot=snap, rgb=rgb, new_episode=False, cmd=self._last_cmd)
+            if terminated or truncated:
+                self.game_log.end({k: info[k] for k in ("round_winner", "ego_won_round", "client_dropped", "episode_kills",
+                                                        "episode_deaths", "episode_damage", "episode_step")})  # fmt: skip
         return obs, float(reward), terminated, truncated, info
 
     def step(
@@ -693,4 +714,6 @@ class LiveCS2Env:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            if self.game_log is not None:
+                self.game_log.end({"aborted": "env closed"})
             self.bridge.close()

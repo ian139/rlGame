@@ -4687,3 +4687,42 @@ def test_dagger_chunks_carry_per_player_ground_truth(tmp_path) -> None:
     assert (valid.sum(axis=1) > 0).all()  # every step has the other players' rows
     ch = trainer._extract_chunk_dict(buf, 0, 0, 4)
     assert ch["gt_players"].shape == (4, GT_MAX_OTHERS, len(GT_PLAYER_FIELDS)) and ch["gt_ego"].shape == (4, 3)
+
+
+def test_live_env_game_log_records_whole_episodes_with_snapshots_and_video(tmp_path) -> None:
+    import av
+
+    from cs2rl.live.game_log import read_episode
+
+    class _VisibleFakeServer(_FakeServerBridge):
+        def get_state(self, *, drain: bool = True) -> LiveServerSnapshot:
+            self.tick += 4
+            self.step_in_round += 1
+            return _make_vis_snapshot(enemies=[{"pos_x": 400.0, "pos_y": 0.0, "pos_z": 0.0, "spotted": True, "spotted_by_slots": (0,)}])
+
+    env = LiveCS2Env(
+        LiveCS2EnvConfig(step_hz=16.0, pace_realtime=False, max_episode_steps=5, game_log_dir=str(tmp_path / "log")),
+        server_client=_VisibleFakeServer(),  # type: ignore[arg-type]
+        client_bridge=MockClientBridge(height=252, width=448),
+    )
+    _, info0 = env.reset()
+    act = {"delta_pitch": 1.5, "delta_yaw": -2.0, "buttons": np.zeros(12, dtype=np.float32), "weapon_class": 0}
+    steps = 0
+    done = False
+    while not done:
+        _, _, term, trunc, info = env.step(act)
+        steps += 1
+        done = term or trunc
+    env.close()
+    (path,) = sorted((tmp_path / "log").glob("*/ep_*.jsonl.gz"))
+    header, recs, footer = read_episode(path)
+    assert header["ego_slot"] == info0["ego_slot"] and header["max_steps"] == 5 and header["participants"]
+    assert [r["step"] for r in recs] == list(range(steps + 1)) and recs[0]["new_episode"] and not recs[1]["new_episode"]
+    assert recs[0]["snapshot"] == info0["snapshot"] and recs[-1]["snapshot"] == info["snapshot"]  # full round trip
+    ego0 = next(p for p in recs[0]["snapshot"].players if p.slot == header["ego_slot"])
+    assert recs[1]["render_angles"] == pytest.approx([ego0.pitch + 1.5, ego0.yaw - 2.0])
+    assert recs[1]["cmd"]["delta_yaw"] == -2.0 and footer["steps"] == steps + 1
+    assert footer["summary"]["episode_step"] == steps
+    with av.open(str(path.with_name(header["video"]))) as c:
+        assert sum(1 for _ in c.decode(video=0)) == steps + 1
+    assert [r["frame"] for r in recs] == list(range(steps + 1))

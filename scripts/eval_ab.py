@@ -719,6 +719,9 @@ def main() -> None:
     ap.add_argument("--long", action="store_true", help="Alias for --eval-set long")
     ap.add_argument("--scenarios", nargs="*", default=None)
     ap.add_argument("--output-json", required=True)
+    ap.add_argument("--game-log-dir", default=None,
+                    help="log whole episodes (snapshot every step + frames) for the offline closed loop (cs2rl.live.game_log)")
+    ap.add_argument("--no-game-log-video", action="store_true", help="with --game-log-dir: snapshots only, no frames")
     args = ap.parse_args()
 
     import torch
@@ -777,6 +780,8 @@ def main() -> None:
         terminate_on_ego_death=True,
         use_combat_scenarios=True,
         bot_difficulty=int(args.difficulties[0]),
+        game_log_dir=args.game_log_dir,
+        game_log_video=not args.no_game_log_video,
     )
     bridge_cfg = X11BridgeConfig(target_width=448, target_height=252, focus_window_on_reset=True)
     vec_env = VectorizedLiveCS2Env.from_worker_specs(
@@ -889,6 +894,9 @@ def main() -> None:
                 b_reps = int(blk["repeats"])
                 b_seed = int(blk["seed"])
                 for arm in blk["order"]:
+                    for env in vec_env.envs:
+                        if env.game_log is not None:
+                            env.game_log.tag = f"{arm}:{args.ckpt_a if arm == 'A' else args.ckpt_b}"
                     res = trainers[arm].evaluate_fast_slice(
                         scenarios=scenarios,
                         repeats=b_reps,
