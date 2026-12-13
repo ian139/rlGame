@@ -155,6 +155,46 @@ calibrated set for v2 as well (inferred: grenades cost the bots time), so neithe
 - Consequence for the live check: the live eval set v2.1 uses the very spawns cs2.c trained on, so a
   live `eval_ab` on v2.1 alone would count memorised openings. Score held-out scenarios alongside.
 
+## Live check session (ready 2026-12-13; runs when the user's next budget starts)
+
+Candidate: s2 u780 (held-out mode-5 win 0.49 vs v2 0.26 in cs2.c; every real-frame gate passes), exported as a
+stage-2 checkpoint by `scripts/cs2c_export_policy.py` (`runs/cs2c_longrun_best/s2_u780_stage2.pt`, sha256
+`61ac0104830d41d2`, loads to exactly the PPO weights). v2 = `runs/live_dagger_v2/best.pt` (sha256 `7e79eff8ec59f3d8`).
+
+Commands (nothing in them rents; rent first, as in the fleet runbook):
+1. Rent a KVM 2x RTX 4090 box (<= $1.5/h, not the Romanian host range), then at once
+   `python3 scripts/vast_deadline_guard.py start --instance <ID> --dph <dph> --budget 3.5`.
+2. `scripts/live_session_cs2c_eval.sh provision HOST PORT` (= `provision_vast_fleet.sh`). New boxes have refused
+   the saved Steam session: the user must be reachable for the password and the email code (request_secret,
+   typed over SSH stdin), then re-run provisioning with `SKIP_STEAM_AUTH_RESTORE=1`.
+3. `scripts/live_session_cs2c_eval.sh run HOST PORT`: uploads both checkpoints, starts
+   `scripts/live_cs2c_eval_box.sh` detached on the box, polls until it finishes, and copies everything except the
+   checkpoints to `runs/cs2c_live_<date>/` on the Mac. The box runner: preflight (every worker has its client),
+   timing check, `eval_ab` on v2.1 (256 episodes per arm, d0), `eval_ab` on the live held-out set (5 scenarios x 52 =
+   260 per arm, d0), both with `--game-log-dir` (whole episodes, snapshots every step, video on), then a replay clip
+   (both models on worker 0, 2 v2.1 + 2 held-out duels, stacked).
+4. Destroy the box; confirm with `vastai show instances`; log the invoice in TODO.md.
+
+Live held-out set: `dust2_mid_doors_duel_ct` and the four `dust2_close_*` duels. The other three held-out scenarios
+(`a_long_duel_ct`, `b_tunnels_duel_ct`, `b_retake_3v3_ct`) are decided regardless of policy live (A/A run), so they
+would only dilute the difference. The close duels have not been played live before: a bad spawn shows up as
+dropped episodes in `ab_heldout.json`. Report v2.1 and held-out separately; the held-out difference is the result.
+
+Expected box time (measured parts from the Dec 10-11 sessions; the rest estimated):
+| step | minutes |
+|---|---|
+| rent + deadline guard | 5 |
+| provision (measured 15-25) + Steam sign-in with the user | 30-40 |
+| upload checkpoints (2 x 240 MB), preflight, timing (measured 30-40 s) | 5 |
+| eval_ab v2.1, 256 per arm (measured 762-879 s on Dec 10-11) | 13-15 |
+| eval_ab held-out, 260 per arm (shorter rounds: the close duels cap at 10 s; estimated) | 10-14 |
+| replay clip (8 rounds, 2 models) | 5 |
+| fetch game logs and results (~2-3 GB, estimated) | 5-10 |
+| total | 75-95 |
+
+Cost at $1.48/h (the Dec 10-11 rate): about $1.9-2.4; guard budget $3.5 leaves room for one provisioning retry.
+Disk on the box: game logs about 4 GB per hour of eval for 10 workers (estimated); fine on the 220 GB disk.
+
 Build note: cs2.c's Makefile hardcodes `NVCC ?= /usr/local/cuda/bin/nvcc`; on Unity build with
 `module load cuda/12.8` and `make NVCC=$(command -v nvcc)` on an A40/A100/L40S/H100 node
 (`gpu-preempt-highvram,gpu-highvram`). The Data thread owns the build in `$WS/cs2.c`.
