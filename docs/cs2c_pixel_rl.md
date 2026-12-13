@@ -155,6 +155,30 @@ calibrated set for v2 as well (inferred: grenades cost the bots time), so neithe
 - Consequence for the live check: the live eval set v2.1 uses the very spawns cs2.c trained on, so a
   live `eval_ab` on v2.1 alone would count memorised openings. Score held-out scenarios alongside.
 
+## Fire-rate gate drift (2026-12-13)
+
+Both broad-spawn runs (s1, s2) stopped on the visible-enemy fire-rate gate alone (0.098-0.103 vs the 0.105 floor).
+`scripts/cs2c_fire_drift.py` on 12 checkpoints (`runs/cs2c_firediag/drift.json`): the fire logit falls everywhere
+relative to v2, most on no-enemy frames (-2.4 to -2.9 at the late checkpoints) and teammate-only frames (-2.0 to
+-2.5), less on enemy frames (-0.5 to -0.8; off target -0.9, on target -0.5), and the fall grows as the KL weight
+decays. The no-fire BCE has no floor: no-enemy fire is already 0.000 and it keeps pushing.
+
+Attribution from s2 u780 (fire rate 0.106), broad spawns, KL weight fixed 0.107, 130 updates, gate every 65 (Unity
+jobs 3134827-29, 3134894; the maintenance cut A, B and D at their update-65 gate; results in `runs/cs2c_firediag/`):
+
+| run | change | fire rate (u65) | gate | blind fire | teammate-only fire |
+|---|---|---|---|---|---|
+| A | anchor losses only (`--pg-coef 0`) | 0.112 | pass | 0.0003 | 0.018 |
+| B | PPO + KL, no no-fire loss | 0.128 | pass | 0.0027 | 0.038 |
+| C | control (as s2) | 0.096 (0.097 at u130) | fail | 0.0004 | 0.007 |
+| D | control + fire-head KL to v2 on enemy-visible real windows, weight 1 (`--anchor-fire-kl 1`) | 0.113 | pass | 0.0006 | 0.030 |
+
+Reading: neither loss alone lowers the visible-enemy fire rate (A and B raise it). PPO in cs2.c pushes the fire
+logit up on every frame (B's blind fire rises), the no-fire loss pushes it down through the same output, and the
+push lands on enemy frames too (C). The fire-head KL on enemy windows (D) holds the visible rate at v2's level while
+the no-fire loss still holds blind fire; every gate passes with the floor unchanged. One gate of evidence (u65);
+next long run uses `--anchor-fire-kl 1` and confirms it over many gates.
+
 ## Live check session (ready 2026-12-13; runs when the user's next budget starts)
 
 Candidate: s2 u780 (held-out mode-5 win 0.49 vs v2 0.26 in cs2.c; every real-frame gate passes), exported as a

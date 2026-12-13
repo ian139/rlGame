@@ -53,6 +53,9 @@ T0=$(date +%s)
 echo "=== [1/6] Base packages, swap, and user groups on ${HOST}:${PORT} ==="
 ssh "${SSH_OPTS[@]}" "root@${HOST}" 'set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
+# Fresh KVM images run unattended-upgrades on boot and hold the dpkg lock for 10+ min (2026-12-13).
+systemctl mask --now apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service >/dev/null 2>&1 || true
+for _ in $(seq 1 60); do fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break; sleep 5; done
 apt-get update -qq
 apt-get install -y -qq xvfb xdotool x11-utils x11-apps dbus-x11 libva2 libva-x11-2 libva-drm2 libcurl4 libvulkan1 mesa-vulkan-drivers git curl rsync unzip ca-certificates build-essential pkg-config libssl-dev lib32gcc-s1 lib32stdc++6 libsdl2-2.0-0
 id -u user >/dev/null 2>&1 || useradd -m -s /bin/bash -G users,video user
@@ -96,7 +99,7 @@ scp "${SCP_OPTS[@]}" \
   "${LOCAL_REPO}/data/cs2_extract/"*.json \
   "root@${HOST}:/root/rlGame/data/cs2_extract/"
 
-ssh "${SSH_OPTS[@]}" "root@${HOST}" 'set -euo pipefail
+ssh "${SSH_OPTS[@]}" "root@${HOST}" "SKIP_TESTS=${SKIP_TESTS:-0}; "'set -euo pipefail
 if ! command -v cargo >/dev/null 2>&1 && [[ ! -x "$HOME/.cargo/bin/cargo" ]]; then
   curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 fi
@@ -104,7 +107,7 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 cd /root/rlGame/rust/cs2sim_core
 VIRTUAL_ENV=/root/rlGame/.venv /root/rlGame/.venv/bin/maturin develop --release
 cd /root/rlGame
-PYTHONPATH=src .venv/bin/pytest tests/test_live_cs2.py tests/test_eval_ab.py tests/test_sim_bridge.py tests/test_sim_fingerprint.py tests/test_sim_nav.py -q
+if [[ "${SKIP_TESTS:-0}" != 1 ]]; then PYTHONPATH=src .venv/bin/pytest tests/test_live_cs2.py tests/test_eval_ab.py tests/test_sim_bridge.py tests/test_sim_fingerprint.py tests/test_sim_nav.py -q; else echo 'SKIP_TESTS=1: test gate skipped'; fi
 PYTHONPATH=src .venv/bin/python -m cs2rl.sim.fingerprint --show --max-players 6
 '
 
