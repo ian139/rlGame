@@ -81,6 +81,10 @@ class PerceivedObsBridge(LiveObsBridge):
         self._obs = np.zeros((self.num_envs, self.max_players, self.obs_dim), dtype=np.float32)
         self.radar = bool(radar)
         self.conf_min = float(conf_min)
+        # Plugin plant / defuse progress is a 0-1 fraction; the core reads seconds (PF["bomb_progress"]).
+        self._plant_s = float(self.core.get_param("sim", "plant_time"))
+        self._defuse_s = float(self.core.get_param("sim", "defuse_time"))
+        self._defuse_kit_s = float(self.core.get_param("sim", "defuse_time_kit"))
 
     def observe_perceived(
         self,
@@ -132,6 +136,10 @@ class PerceivedObsBridge(LiveObsBridge):
             slots = self._slots[b]
             sim_of = {live: i for i, live in enumerate(slots)}
             by_slot = {p.slot: p for p in snap.players}
+            for i, live in enumerate(slots):
+                p = by_slot.get(live)
+                if p is not None:
+                    self._players[b, i, PF["bomb_progress"]] = self._progress_seconds(p)
             ego_team = self._players[b, 0, PF["team"]]
             for i, live in enumerate(slots):
                 row = self._players[b, i]
@@ -156,6 +164,14 @@ class PerceivedObsBridge(LiveObsBridge):
             self._meta[b] = (int(steps[b]), int(max_steps[b]), float(bool(new_episode[b])))
         self.core.observe_detections(self._players, self._meta, dets, spotted, bomb, self._obs, conf_min=self.conf_min)
         return self._obs[:, 0].copy()
+
+    def _progress_seconds(self, p) -> float:
+        """Seconds of the plant or defuse this player has in progress (0 when none)."""
+        if p.plant_progress > 0.0:
+            return float(p.plant_progress) * self._plant_s
+        if p.defuse_progress > 0.0:
+            return float(p.defuse_progress) * (self._defuse_kit_s if p.has_defuser else self._defuse_s)
+        return 0.0
 
     @staticmethod
     def _bomb_row(snap: LiveServerSnapshot, sim_of: dict[int, int]) -> np.ndarray:

@@ -58,9 +58,22 @@ def _snapshot_from_sim(env, b: int, spotted: np.ndarray) -> LiveServerSnapshot:
                 ammo_reserve=float(r[PF["reserve"]]),
                 is_reloading=bool(r[PF["reloading"]] > 0),
                 spotted_by_slots=tuple(j for j in range(env.max_players) if (int(spotted[b, i]) >> j) & 1),
+                has_bomb=bool(int(env.globals[b, GF["bomb_carrier"]]) == i),
+                plant_progress=float(r[PF["bomb_progress"]]) / env.core.get_param("sim", "plant_time")
+                if (int(r[PF["team"]]) == 2) else 0.0,
+                defuse_progress=float(r[PF["bomb_progress"]]) / env.core.get_param("sim", "defuse_time")
+                if (int(r[PF["team"]]) == 3) else 0.0,
             )
         )
-    return LiveServerSnapshot(map_name="de_dust2", players=tuple(players))
+    g = env.globals[b]
+    state = int(g[GF["bomb_state"]]) if "bomb_state" in GF else 0
+    return LiveServerSnapshot(
+        map_name="de_dust2", players=tuple(players), bomb_state=state,
+        bomb_carrier_slot=int(g[GF["bomb_carrier"]]) if "bomb_carrier" in GF else -1,
+        bomb_pos=tuple(float(x) for x in g[GF["bomb_pos"] : GF["bomb_pos"] + 3]) if "bomb_pos" in GF else (0.0, 0.0, 0.0),
+        bomb_site={1: "A", 2: "B"}.get(int(g[GF["bomb_site"]]), "") if "bomb_site" in GF else "",
+        time_since_plant_sec=float(g[GF["bomb_time"]]) if "bomb_time" in GF else 0.0,
+    )  # fmt: skip
 
 
 def _glue_vs_sim() -> tuple[np.ndarray, np.ndarray]:
@@ -177,3 +190,41 @@ def test_obs_bomb_adds_the_bomb_block_and_sees_a_planted_bomb() -> None:
         obs[state] = b.observe_perceived([snap], [0], [0], [288], [True], nodet, participants=[[0, 5]], scenarios=[DUEL])
     assert obs[0].shape == (1, bomb.obs_dim)
     assert not np.array_equal(obs[0], obs[3])  # the planted bomb shows up in the observation
+
+
+def test_glue_reproduces_the_sims_bomb_observation_while_planting_and_after() -> None:
+    """Glue side of the Sim thread's bomb round trip: a T carrier plants on A; the live snapshot (with the
+    plugin's 0-1 plant progress and bomb fields) through PerceivedObsBridge(obs_bomb=True) equals the sim's
+    own observation mid-plant and after the plant."""
+    from cs2rl.live.eyes_brain import PerceivedObsBridge
+    from cs2rl.live.scenarios import CombatScenario, SpawnPoint
+    from cs2rl.sim.env import FastSimConfig, FastSimVecEnv
+
+    sc = CombatScenario(
+        name="bomb_rt", kind="duel", map_name="de_dust2", ego_team="T", max_steps=2000,
+        spawns=(SpawnPoint("T", (1112.0, 2480.0, 97.0), yaw=0.0, weapon="weapon_ak47", has_bomb=True), SpawnPoint("CT", (-1536.0, 2680.0, 1.0), yaw=0.0, weapon="weapon_m4a1")),
+    )  # fmt: skip
+    params = {("sim", "obs_live_compat"): 1.0, ("sim", "obs_nav_hint"): 2.0, ("sim", "obs_aim_hint"): 2.0, ("sim", "perceive"): 1.0, ("sim", "radar_dropout"): 0.0,
+              ("sim", "bomb"): 1.0, ("sim", "obs_bomb"): 1.0, ("sim", "terminate_on_ego_death"): 0.0}  # fmt: skip
+    sim = FastSimVecEnv(FastSimConfig(num_envs=1, scenarios=(sc,), obs_mode="legal", seed=0, auto_reset=False, params=params))
+    sim.set_controlled_slots([0, 1])
+    sim.reset(0)
+    brain = {k: v for k, v in params.items() if k[1] not in ("perceive", "obs_live_compat", "obs_bomb")}
+    bridge = PerceivedObsBridge(1, sim.max_players, params=brain, obs_bomb=True, radar=True)
+    z = np.zeros((1, 2), np.float32)
+    buttons = np.zeros((1, 2, 12), np.float32)
+    buttons[0, 0, 11] = 1.0  # the carrier holds use
+    checked = []
+    for t in range(70):
+        sim.step({"delta_pitch": z, "delta_yaw": z, "buttons": buttons})
+        if t in (20, 65):
+            _, meta, dets, spotted, _ = sim_interface.live_inputs(sim)
+            snap = _snapshot_from_sim(sim, 0, spotted)
+            first = not checked
+            obs = bridge.observe_perceived(
+                [snap], [0], [int(meta[0, 0])], [int(meta[0, 1])], [first], dets,
+                participants=[[p.slot for p in snap.players]], scenarios=[sc],
+            )  # fmt: skip
+            assert np.allclose(obs[0], sim.obs_all[0, 0], atol=2e-3), (t, np.abs(obs[0] - sim.obs_all[0, 0]).max())
+            checked.append(snap.bomb_state)
+    assert checked == [1, 3], "compared mid-plant (carried, progress > 0) and after the plant"
