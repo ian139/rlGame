@@ -106,10 +106,22 @@ def test_anchor_losses_kl_zero_at_v2_and_nofire_only_on_no_enemy() -> None:
             "button_logits": torch.randn(4, 12, generator=g), "weapon_logits": torch.randn(4, 5, generator=g)}  # fmt: skip
     b = {f"v2_{k}": v.clone() for k, v in outs.items()}
     b["enemy"] = torch.tensor([True, True, False, False])
-    kl, nf = anchor_losses(outs, b)
-    assert float(kl) == pytest.approx(0.0, abs=1e-5)
+    kl, nf, fkl = anchor_losses(outs, b)
+    assert float(kl) == pytest.approx(0.0, abs=1e-5) and float(fkl) == pytest.approx(0.0, abs=1e-5)
     fire = outs["button_logits"][2:, FIRE]
     assert float(nf) == pytest.approx(float(torch.nn.functional.softplus(fire).mean()), rel=1e-5)
+    # nofire_v2_max: only no-enemy windows where v2 is confident it should not fire
+    b["v2_button_logits"][2, FIRE], b["v2_button_logits"][3, FIRE] = -5.0, 2.0
+    _, nf_conf, _ = anchor_losses(outs, b, nofire_v2_max=0.1)
+    assert float(nf_conf) == pytest.approx(float(torch.nn.functional.softplus(fire[0])), rel=1e-5)
+    # fire_kl_vis: only the fire head, only on enemy windows
+    moved = {k: v.clone() for k, v in outs.items()}
+    moved["button_logits"][0, FIRE] -= 3.0
+    _, _, fkl = anchor_losses(moved, b)
+    assert float(fkl) > 0.0
+    moved = {k: v.clone() for k, v in outs.items()}
+    moved["button_logits"][2, FIRE] -= 3.0  # a no-enemy window
+    assert float(anchor_losses(moved, b)[2]) == pytest.approx(0.0, abs=1e-5)
     b["enemy"] = torch.ones(4, dtype=torch.bool)
     assert float(anchor_losses(outs, b)[1]) == 0.0
 

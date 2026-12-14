@@ -155,6 +155,110 @@ calibrated set for v2 as well (inferred: grenades cost the bots time), so neithe
 - Consequence for the live check: the live eval set v2.1 uses the very spawns cs2.c trained on, so a
   live `eval_ab` on v2.1 alone would count memorised openings. Score held-out scenarios alongside.
 
+## Fire-rate gate drift (2026-12-13)
+
+Both broad-spawn runs (s1, s2) stopped on the visible-enemy fire-rate gate alone (0.098-0.103 vs the 0.105 floor).
+`scripts/cs2c_fire_drift.py` on 12 checkpoints (`runs/cs2c_firediag/drift.json`): the fire logit falls everywhere
+relative to v2, most on no-enemy frames (-2.4 to -2.9 at the late checkpoints) and teammate-only frames (-2.0 to
+-2.5), less on enemy frames (-0.5 to -0.8; off target -0.9, on target -0.5), and the fall grows as the KL weight
+decays. The no-fire BCE has no floor: no-enemy fire is already 0.000 and it keeps pushing.
+
+Attribution from s2 u780 (fire rate 0.106), broad spawns, KL weight fixed 0.107, 130 updates, gate every 65 (Unity
+jobs 3134827-29, 3134894; the maintenance cut A, B and D at their update-65 gate; results in `runs/cs2c_firediag/`):
+
+| run | change | fire rate (u65) | gate | blind fire | teammate-only fire |
+|---|---|---|---|---|---|
+| A | anchor losses only (`--pg-coef 0`) | 0.112 | pass | 0.0003 | 0.018 |
+| B | PPO + KL, no no-fire loss | 0.128 | pass | 0.0027 | 0.038 |
+| C | control (as s2) | 0.096 (0.097 at u130) | fail | 0.0004 | 0.007 |
+| D | control + fire-head KL to v2 on enemy-visible real windows, weight 1 (`--anchor-fire-kl 1`) | 0.113 | pass | 0.0006 | 0.030 |
+
+Reading: neither loss alone lowers the visible-enemy fire rate (A and B raise it). PPO in cs2.c pushes the fire
+logit up on every frame (B's blind fire rises), the no-fire loss pushes it down through the same output, and the
+push lands on enemy frames too (C). The fire-head KL on enemy windows (D) holds the visible rate at v2's level while
+the no-fire loss still holds blind fire; every gate passes with the floor unchanged. One gate of evidence (u65);
+next long run uses `--anchor-fire-kl 1` and confirms it over many gates.
+
+## Live check session (ready 2026-12-13; runs when the user's next budget starts)
+
+Candidate: s2 u780 (held-out mode-5 win 0.49 vs v2 0.26 in cs2.c; every real-frame gate passes), exported as a
+stage-2 checkpoint by `scripts/cs2c_export_policy.py` (`runs/cs2c_longrun_best/s2_u780_stage2.pt`, sha256
+`61ac0104830d41d2`, loads to exactly the PPO weights). v2 = `runs/live_dagger_v2/best.pt` (sha256 `7e79eff8ec59f3d8`).
+
+Commands (nothing in them rents; rent first, as in the fleet runbook):
+1. Rent a KVM 2x RTX 4090 box (<= $1.5/h, not the Romanian host range), then at once
+   `python3 scripts/vast_deadline_guard.py start --instance <ID> --dph <dph> --budget 3.5`.
+2. `scripts/live_session_cs2c_eval.sh provision HOST PORT` (= `provision_vast_fleet.sh`). New boxes have refused
+   the saved Steam session: the user must be reachable for the password and the email code (request_secret,
+   typed over SSH stdin), then re-run provisioning with `SKIP_STEAM_AUTH_RESTORE=1`.
+3. `scripts/live_session_cs2c_eval.sh run HOST PORT`: uploads both checkpoints, starts
+   `scripts/live_cs2c_eval_box.sh` detached on the box, polls until it finishes, and copies everything except the
+   checkpoints to `runs/cs2c_live_<date>/` on the Mac. The box runner: preflight (every worker has its client),
+   timing check, `eval_ab` on v2.1 (256 episodes per arm, d0), `eval_ab` on the live held-out set (5 scenarios x 52 =
+   260 per arm, d0), both with `--game-log-dir` (whole episodes, snapshots every step, video on), then a replay clip
+   (both models on worker 0, 2 v2.1 + 2 held-out duels, stacked).
+4. Destroy the box; confirm with `vastai show instances`; log the invoice in TODO.md.
+
+Live held-out set: `dust2_mid_doors_duel_ct` and the four `dust2_close_*` duels. The other three held-out scenarios
+(`a_long_duel_ct`, `b_tunnels_duel_ct`, `b_retake_3v3_ct`) are decided regardless of policy live (A/A run), so they
+would only dilute the difference. The close duels have not been played live before: a bad spawn shows up as
+dropped episodes in `ab_heldout.json`. Report v2.1 and held-out separately; the held-out difference is the result.
+
+Expected box time (measured parts from the Dec 10-11 sessions; the rest estimated):
+| step | minutes |
+|---|---|
+| rent + deadline guard | 5 |
+| provision (measured 15-25) + Steam sign-in with the user | 30-40 |
+| upload checkpoints (2 x 240 MB), preflight, timing (measured 30-40 s) | 5 |
+| eval_ab v2.1, 256 per arm (measured 762-879 s on Dec 10-11) | 13-15 |
+| eval_ab held-out, 260 per arm (shorter rounds: the close duels cap at 10 s; estimated) | 10-14 |
+| replay clip (8 rounds, 2 models) | 5 |
+| fetch game logs and results (~2-3 GB, estimated) | 5-10 |
+| total | 75-95 |
+
+Cost at $1.48/h (the Dec 10-11 rate): about $1.9-2.4; guard budget $3.5 leaves room for one provisioning retry.
+
+### Cost options (2026-12-13; the user has $1.59 of Vast credit)
+
+Inputs. Measured: 10 workers on 2x RTX 4090 played 512 episodes (256 per arm, v2.1, d0) in 762-879 s
+(0.58-0.67 episodes/s, about 0.06 per worker); live per-arm spread win SE 0.024 and damage SE 2.9 at 256 episodes
+(fl2 vs v2, Dec 11). From `vastai search offers` on 2026-12-13 (read only): no 2x RTX 4090 KVM box was offered; the
+cheapest 1-GPU KVM box with >= 24 vCPU was an RTX 3090 (US, 32 vCPU, 47 GB RAM) at $0.388/h plus storage
+($0.20/GB/month, ~$0.04/h for 150 GB), download $0.0008/GB; download prices on the 20 cheapest offers ranged
+$0.0008-0.052/GB. The CS2 install (~60 GB) plus the venv (~6 GB) cost ~$0.60 of bandwidth last time (a ~$0.01/GB
+host). Estimated: a one-GPU box runs 4 workers (4 clients + the policy on one 24 GB card; the launcher puts every
+client on GPU 0 when there is one GPU) at about 0.23-0.27 episodes/s; not yet measured.
+
+SE of the A-B difference (independent arms; win at p ~ 0.5 is the worst case, damage from the measured spread):
+
+| episodes per arm | win difference SE | damage difference SE | smallest win gain seen at 2 SE |
+|---|---|---|---|
+| 64 | 0.088 | 8.2 | 0.18 |
+| 130 | 0.062 | 5.8 | 0.12 |
+| 260 | 0.044 | 4.1 | 0.09 |
+
+(cs2.c's held-out gain was +0.23 win; the live gain will likely be smaller.)
+
+| option | box | episodes | box time | box cost | bandwidth | total |
+|---|---|---|---|---|---|---|
+| (a) full test on 2x4090 | 2x RTX 4090 KVM, 10 workers ($1.48/h on Dec 10-11; none offered today) | v2.1 256 + held-out 260 per arm, clip | 75-95 min | $1.85-2.35 | ~$0.60 | **$2.45-2.95** |
+| (a') full test on one GPU | RTX 3090 KVM, 4 workers (~$0.43/h) | same | 110-130 min | $0.79-0.93 | $0.05-0.60 | **$0.84-1.53** |
+| (b) cheapest held-out answer | RTX 3090 KVM, 4 workers (~$0.43/h) | held-out only, 130 per arm (5 scenarios x 26), no clip | 51-69 min | $0.37-0.50 | $0.05-0.60 | **$0.42-1.10** |
+
+(b)'s time: rent + guard 5, provisioning 20-30 (includes the ~11 min CS2 download at ~800 Mbps), Steam sign-in with
+the user 5-10, preflight + timing 3, eval 16-19 (estimated), fetch 2. Command after provisioning:
+`NUM_WORKERS=4 SETS=heldout HELDOUT_REPEATS=26 BLOCK_REPEATS=2 CLIP=0 scripts/live_session_cs2c_eval.sh run HOST PORT`
+(provision with `scripts/live_session_cs2c_eval.sh provision HOST PORT` and `NUM_WORKERS=4`).
+
+Does (b) fit under $1.59 with a margin? Yes, if the box is chosen for cheap bandwidth: on a host with download at
+<= $0.002/GB, (b) costs about $0.45-0.65, leaving ~$0.95, enough for one failed provisioning attempt (~$0.25).
+On a host like last time's (~$0.01/GB), (b) is up to ~$1.10 and a retry would exhaust the credit. Rules for the
+session: filter offers with `inet_down_cost<=0.002`, start the deadline guard with `--budget 1.2`, destroy on
+any failure that needs a new host. Unmeasured risks: 4 workers' throughput on one 3090 and 47 GB RAM for 4 clients
+(the box has 32 GB of swap from provisioning); the timing step (step 2) shows the real rate within 3 minutes, and
+`HELDOUT_REPEATS` can be cut to 16 (80 per arm, win SE 0.079) if it is slower.
+Disk on the box: game logs about 4 GB per hour of eval for 10 workers (estimated); fine on the 220 GB disk.
+
 Build note: cs2.c's Makefile hardcodes `NVCC ?= /usr/local/cuda/bin/nvcc`; on Unity build with
 `module load cuda/12.8` and `make NVCC=$(command -v nvcc)` on an A40/A100/L40S/H100 node
 (`gpu-preempt-highvram,gpu-highvram`). The Data thread owns the build in `$WS/cs2.c`.

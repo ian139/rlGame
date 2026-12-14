@@ -102,6 +102,11 @@ def main() -> None:
     ap.add_argument("--eval-offsets", default=None, help="tools/cs2c/state_offsets JSON for the mode-5 eval")
     ap.add_argument("--eval-envs", type=int, default=128)
     ap.add_argument("--eval-waves", type=int, default=2)
+    ap.add_argument("--anchor-fire-kl", type=float, default=0.0,
+                    help="weight of the fire head's KL to v2 on enemy-visible real windows (constant, not decayed)")
+    ap.add_argument("--nofire-v2-max", type=float, default=1.0,
+                    help="no-fire loss only on no-enemy windows where v2's fire probability is below this (1 = all)")
+    ap.add_argument("--pg-coef", type=float, default=1.0, help="weight of the PPO policy loss (0 = anchor losses only; diagnosis)")
     ap.add_argument("--init-state", default=None, help="start the policy from this train_cs2c_ppo.py checkpoint (ignored on resume)")
     ap.add_argument("--init-critic", default=None, help="start the critic from this checkpoint's 'critic' (e.g. the source run's latest.pt)")
     ap.add_argument("--out", required=True)
@@ -281,7 +286,8 @@ def main() -> None:
 
         # Keep eval mode (no dropout) so the update's log-probs match the rollout's; gradients still flow.
         t1 = time.perf_counter()
-        stats = {"pg": 0.0, "vf": 0.0, "ent": 0.0, "kl": 0.0, "clipfrac": 0.0, "anchor_kl": 0.0, "anchor_nofire": 0.0, "anchor_fire_no_enemy": 0.0}
+        stats = {"pg": 0.0, "vf": 0.0, "ent": 0.0, "kl": 0.0, "clipfrac": 0.0, "anchor_kl": 0.0, "anchor_nofire": 0.0, "anchor_fire_no_enemy": 0.0,
+                 "anchor_fire_kl_vis": 0.0}
         first_ratio_dev = None  # max |ratio - 1| on the first minibatch, before any step: should be ~0
         n_mb = 0
         for _ in range(args.epochs):
@@ -295,15 +301,16 @@ def main() -> None:
                 if first_ratio_dev is None:
                     first_ratio_dev = float((ratio.detach() - 1).abs().max())
                 pg = -torch.min(ratio * f_adv[idx], ratio.clamp(1 - args.clip, 1 + args.clip) * f_adv[idx]).mean()
-                loss = pg - args.ent_coef * ent.mean()
+                loss = args.pg_coef * (pg - args.ent_coef * ent.mean())
                 if anchor is not None:
                     ab = anchor.sample(args.anchor_batch, agen)
                     aouts = last_step(policy.forward_from_frame_features(ab["win"], valid_frames=ab["valid"]))
-                    akl, anf = anchor_losses(aouts, ab)
-                    loss = loss + st["anchor_kl"] * akl + args.anchor_nofire * anf
+                    akl, anf, afk = anchor_losses(aouts, ab, nofire_v2_max=args.nofire_v2_max)
+                    loss = loss + st["anchor_kl"] * akl + args.anchor_nofire * anf + args.anchor_fire_kl * afk
                     with torch.no_grad():
                         stats["anchor_kl"] += float(akl)
                         stats["anchor_nofire"] += float(anf)
+                        stats["anchor_fire_kl_vis"] += float(afk)
                         ne = ~ab["enemy"]
                         if bool(ne.any()):
                             stats["anchor_fire_no_enemy"] += float((torch.sigmoid(aouts["button_logits"][ne, 7]) >= 0.35).float().mean())
