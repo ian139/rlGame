@@ -278,12 +278,16 @@ def time_forward(net: PerceptionNet, device: torch.device, n_frames: int = 10, r
             decode(net(x))
     if device.type == "cuda":
         torch.cuda.synchronize()
+    elif device.type == "mps":
+        torch.mps.synchronize()
     t0 = time.perf_counter()
     for _ in range(reps):
         with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
             decode(net(x))
     if device.type == "cuda":
         torch.cuda.synchronize()
+    elif device.type == "mps":
+        torch.mps.synchronize()
     net.train()
     return (time.perf_counter() - t0) / reps * 1000.0
 
@@ -401,7 +405,7 @@ def main() -> int:
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     run = Path(args.run_dir)
     run.mkdir(parents=True, exist_ok=True)
     val_loader = _loader(args.val_shards_dir, train=False, args=args)
@@ -412,7 +416,7 @@ def main() -> int:
         net.load_state_dict(ck["model"])
         rep = evaluate(net, val_loader, device, max_frames=args.eval_frames, temporal_thr=args.temporal_thr)
         rep["forward_ms_10_frames"] = time_forward(net, device)
-        rep["gpu"] = torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu"
+        rep["gpu"] = torch.cuda.get_device_name(0) if device.type == "cuda" else device.type
         rep["checkpoint"] = args.eval_only
         rep["step"] = ck.get("step")
         (run / f"eval_{Path(args.eval_only).stem}.json").write_text(json.dumps(rep, indent=2) + "\n")

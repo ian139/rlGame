@@ -59,7 +59,7 @@ def main() -> int:
     ap.add_argument("--batch", type=int, default=32)
     args = ap.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     ck = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     net = PerceptionNet(PerceptionConfig(**ck["config"])).to(device).eval()
     net.load_state_dict(ck["model"])

@@ -69,6 +69,9 @@ def _bind(lib: ctypes.CDLL) -> None:
     lib.cs2_wm_env_state_bytes.restype = ci
     lib.cs2_wm_env_states_ptr.restype = vp
     lib.cs2_wm_env_states_ptr.argtypes = [vp]
+    if hasattr(lib, "cs2_wm_alloc_shared"):  # macOS Metal port: shared (unified-memory) buffers, CPU pointers
+        lib.cs2_wm_alloc_shared.restype = vp
+        lib.cs2_wm_alloc_shared.argtypes = [vp, ctypes.c_size_t]
     if hasattr(lib, "cs2_wm_set_scenarios"):  # p0003+: mode 5
         lib.cs2_wm_set_scenarios.argtypes = [vp, vp, vp, ci, ci, cu32, cu64]
         lib.cs2_wm_set_bot_skill.argtypes = [vp, ci, ci, ctypes.c_float, ctypes.c_float, ci]
@@ -95,6 +98,18 @@ class Cs2cRenderer:
         if rc != 0:
             raise RuntimeError(f"load_config_yaml: {self.lib.cs2_wm_last_error()}")
         self.lib.cs2_wm_set_render_flags(self.handle, 1, 1, 0)
+        self.metal = hasattr(self.lib, "cs2_wm_alloc_shared")
+        if self.metal:  # every pointer is a CPU address; outputs live in shared Metal buffers (zero copy)
+            self.rgb = self._shared((n, h, w, 3), np.uint8)
+            self.depth = self._shared((n, h, w), np.uint16)
+            self.legal = self._shared((n, 16), np.float32)
+            self.priv = self._shared((n, 32), np.float32)
+            self.reward = self._shared((n,), np.float32)
+            self.done = self._shared((n,), np.uint8)
+            self.actions = self._shared((n, 6), np.float32)
+            addr = self.lib.cs2_wm_env_states_ptr(self.handle)
+            self.state_view = np.ctypeslib.as_array((ctypes.c_uint8 * (n * self.state_bytes)).from_address(addr))
+            return
         dev = torch.device("cuda")
         self.rgb = torch.zeros((n, h, w, 3), dtype=torch.uint8, device=dev)
         self.depth = torch.zeros((n, h, w), dtype=torch.int16, device=dev)
@@ -104,8 +119,19 @@ class Cs2cRenderer:
         self.done = torch.zeros(n, dtype=torch.uint8, device=dev)
         self.state_view = torch.as_tensor(_CudaPtr(self.lib.cs2_wm_env_states_ptr(self.handle), n * self.state_bytes), device=dev)
 
+    def _shared(self, shape: tuple[int, ...], dtype) -> np.ndarray:
+        nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
+        ptr = self.lib.cs2_wm_alloc_shared(self.handle, nbytes)
+        if not ptr:
+            raise RuntimeError(f"cs2_wm_alloc_shared: {self.lib.cs2_wm_last_error()}")
+        return np.ctypeslib.as_array((ctypes.c_uint8 * nbytes).from_address(ptr)).view(dtype).reshape(shape)
+
+    @staticmethod
+    def _ptr(x) -> int:
+        return x.ctypes.data if isinstance(x, np.ndarray) else x.data_ptr()
+
     def _stream(self) -> int:
-        return int(torch.cuda.current_stream().cuda_stream)
+        return 0 if self.metal else int(torch.cuda.current_stream().cuda_stream)
 
     def set_scenarios(self, spawns: np.ndarray, meta: np.ndarray, seed: int, bot_skill: tuple[int, int, float, float, int]) -> None:
         """Mode 5: spawn table [S, P, 6] (team, x, y, z, yaw, pitch; slot 0 = agent), meta [S, 2] (players, round ticks)."""
@@ -117,22 +143,27 @@ class Cs2cRenderer:
         me = np.ascontiguousarray(meta, np.int32)
         if self.lib.cs2_wm_set_scenarios(self.handle, sp.ctypes.data, me.ctypes.data, len(sp), sp.shape[1], seed, self._stream()) != 0:
             raise RuntimeError(f"set_scenarios: {self.lib.cs2_wm_last_error()}")
-        self.lib.cs2_wm_render_into(self.handle, self.rgb.data_ptr(), self.depth.data_ptr(), self._stream())
+        self.lib.cs2_wm_render_into(self.handle, self._ptr(self.rgb), self._ptr(self.depth), self._stream())
 
     def reset(self, seed: int) -> None:
         if self.lib.cs2_wm_reset(self.handle, seed, self._stream()) != 0:
             raise RuntimeError(f"reset: {self.lib.cs2_wm_last_error()}")
-        self.lib.cs2_wm_render_into(self.handle, self.rgb.data_ptr(), self.depth.data_ptr(), self._stream())
+        self.lib.cs2_wm_render_into(self.handle, self._ptr(self.rgb), self._ptr(self.depth), self._stream())
 
     def step(self, actions: np.ndarray, ticks: int) -> None:
-        a = torch.from_numpy(actions.astype(np.float32)).cuda().contiguous()
-        rc = self.lib.cs2_wm_step_continuous_into(self.handle, a.data_ptr(), ticks, 1, self.rgb.data_ptr(), self.depth.data_ptr(),
-                                                  self.legal.data_ptr(), self.priv.data_ptr(), self.reward.data_ptr(), self.done.data_ptr(),
-                                                  self._stream())
+        if self.metal:
+            self.actions[:] = actions
+            a = self.actions
+        else:
+            a = torch.from_numpy(actions.astype(np.float32)).cuda().contiguous()
+        bufs = (self.rgb, self.depth, self.legal, self.priv, self.reward, self.done)
+        rc = self.lib.cs2_wm_step_continuous_into(self.handle, self._ptr(a), ticks, 1, *(self._ptr(b) for b in bufs), self._stream())
         if rc != 0:
             raise RuntimeError(f"step: {self.lib.cs2_wm_last_error()}")
 
     def fetch(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self.metal:  # each call already committed and waited
+            return self.rgb.copy(), self.depth.view(np.float16).astype(np.float32), self.state_view.reshape(self.n, self.state_bytes).copy()
         torch.cuda.synchronize()
         rgb = self.rgb.cpu().numpy()
         depth = self.depth.view(torch.float16).float().cpu().numpy()
