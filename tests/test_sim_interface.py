@@ -8,7 +8,7 @@ import pytest
 pytest.importorskip("cs2rl_sim_core", reason="build rust/cs2sim_core with `maturin develop --release`")
 
 from cs2rl.sim.assets import resolve_collision_path  # noqa: E402
-from cs2rl.sim.env import PF, FastSimConfig, FastSimVecEnv  # noqa: E402
+from cs2rl.sim.env import GF, PF, FastSimConfig, FastSimVecEnv  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not resolve_collision_path().is_file(), reason="Dust2 collision mesh is not on this machine")
 
@@ -146,7 +146,11 @@ def live_inputs(env: FastSimVecEnv) -> tuple[np.ndarray, ...]:
     mates = sum(((team[:, i] == ego[:, PF["team"]]) & (env.players[:, i, PF["active"]] > 0)).astype(np.int64) << i for i in range(p))
     spotted = (masks[:, :, 1].astype(np.int64) & mates[:, None]).astype(np.uint32)
     meta = np.stack([env.globals[:, 1], env.globals[:, 6], (env.globals[:, 1] == 0).astype(np.float32)], 1).astype(np.float32)
-    bomb = np.zeros((b, 8), np.float32)
+    # The bomb row as the glue builds it from the plugin: state, carrier slot, position, site,
+    # seconds since the plant, whether this player's radar shows it (never for CTs in schema 7).
+    g = env.globals
+    bomb = np.stack([g[:, GF["bomb_state"]], g[:, GF["bomb_carrier"]], g[:, GF["bomb_pos"]], g[:, GF["bomb_pos"] + 1], g[:, GF["bomb_pos"] + 2],
+                     g[:, GF["bomb_site"]], g[:, GF["bomb_time"]], 0 * g[:, 0]], 1).astype(np.float32)  # fmt: skip
     return env.players.copy(), meta, dets, spotted, bomb
 
 
@@ -268,3 +272,37 @@ def test_ego_only_errors_leave_the_other_players_perfect() -> None:
     ref_view = np.zeros_like(view)
     ref.core.in_view_counts(ref.players, ref_view)
     assert view[:, 0].sum() == 0 and np.array_equal(view[:, 1:], ref_view[:, 1:]), "the others perceive perfectly"
+
+
+def test_observe_detections_reproduces_the_bomb_observation_while_planting_and_after() -> None:
+    """Bomb variant of the round trip: a T carrier plants on A (bomb rules + schema 7 + the
+    objective block); mid-plant and after the plant, the live entry point fed the glue's inputs
+    (players rows incl. own plant progress, the bomb row, the episode's scenario) gives the ego
+    the sim's own observation."""
+    from cs2rl.live.scenarios import CombatScenario, SpawnPoint
+    from cs2rl.sim.scenarios import EVAL_V2_SCENARIOS
+
+    sc = CombatScenario(
+        name="bomb_rt", kind="duel", map_name="de_dust2", ego_team="T", max_steps=2000,
+        spawns=(SpawnPoint("T", (1112.0, 2480.0, 97.0), yaw=0.0, weapon="weapon_ak47", has_bomb=True), SpawnPoint("CT", (-1536.0, 2680.0, 1.0), yaw=0.0, weapon="weapon_m4a1")),
+    )  # fmt: skip
+    params = {("sim", "obs_live_compat"): 1.0, ("sim", "obs_nav_hint"): 2.0, ("sim", "obs_aim_hint"): 2.0, ("sim", "perceive"): 1.0, ("sim", "radar_dropout"): 0.0,
+              ("sim", "bomb"): 1.0, ("sim", "obs_bomb"): 1.0, ("sim", "terminate_on_ego_death"): 0.0}  # fmt: skip
+    sim = FastSimVecEnv(FastSimConfig(num_envs=1, scenarios=(sc,), obs_mode="legal", seed=0, auto_reset=False, params=params))
+    sim.set_controlled_slots([0, 1])
+    sim.reset(0)
+    placeholder = tuple(s for s in EVAL_V2_SCENARIOS if s.kind == "duel")[:1]
+    live = FastSimVecEnv(FastSimConfig(num_envs=1, scenarios=placeholder, obs_mode="legal", seed=0, params=params))
+    live.core.set_episode_scenario(0, *episode_spawns(sim, 0), carrier=0)
+    z = np.zeros((1, 2), np.float32)
+    buttons = np.zeros((1, 2, 12), np.float32)
+    buttons[0, 0, 11] = 1.0  # the carrier holds use
+    checked = []
+    for t in range(70):
+        sim.step({"delta_pitch": z, "delta_yaw": z, "buttons": buttons})
+        if t in (20, 65):
+            obs = np.zeros_like(live.obs_all)
+            live.core.observe_detections(*live_inputs(sim), obs)
+            assert np.allclose(obs[:, 0], sim.obs_all[:, 0], atol=2e-3), (t, np.abs(obs[:, 0] - sim.obs_all[:, 0]).max())
+            checked.append(int(sim.globals[0, GF["bomb_state"]]))
+    assert checked == [1, 3], "compared mid-plant (carried, progress > 0) and after the plant"

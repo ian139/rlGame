@@ -70,6 +70,9 @@ pub const PF_FLINCH: usize = 29;
 /// Input only (`observe_external`): 1 = the player holds the walk key, so its footsteps
 /// are silent. `step` never writes it.
 pub const PF_WALK_HELD: usize = 30;
+/// Seconds of the plant or defuse this player has in progress (0 when none): written by `step`,
+/// read by `observe_external` / `observe_detections` (live: the plugin's own progress field).
+pub const PF_BOMB_PROGRESS: usize = 31;
 
 /// Per-env row written to the `globals` buffer (`[B, GLOBAL_FEATS]`).
 pub const GLOBAL_FEATS: usize = 18;
@@ -1045,6 +1048,7 @@ impl BatchEnv {
             p.ws.reloading = r[PF_RELOADING] != 0.0;
             p.shots_step = r[PF_SHOTS_FIRED] as u32;
             p.buttons[BTN_WALK] = r[PF_WALK_HELD] != 0.0;
+            p.bomb_progress = r[PF_BOMB_PROGRESS].max(0.0);
             p.is_bot = i != 0;
         }
         e.n = n;
@@ -2592,6 +2596,7 @@ impl BatchEnv {
             row[PF_LOS_MASK] = p.los as f32;
             row[PF_SHOTS_FIRED] = p.shots_step as f32;
             row[PF_FLINCH] = p.flinch_stack;
+            row[PF_BOMB_PROGRESS] = p.bomb_progress;
         }
         let sc = &self.scenarios[e.scenario];
         globals.fill(0.0);

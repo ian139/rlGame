@@ -55,7 +55,7 @@ PF = {
     "pos": 6, "vel": 9, "pitch": 12, "yaw": 13, "grounded": 14, "duck": 15, "weapon": 16,
     "clip": 17, "reserve": 18, "reloading": 19, "spotted_mask": 20, "punch_pitch": 21,
     "punch_yaw": 22, "inaccuracy": 23, "vel_modifier": 24, "kills": 25, "is_bot": 26,
-    "los_mask": 27, "shots_fired": 28, "flinch": 29,
+    "los_mask": 27, "shots_fired": 28, "flinch": 29, "bomb_progress": 31,
 }  # fmt: skip
 GF = {
     "scenario": 0, "step": 1, "tick": 2, "round_over": 3, "winner": 4, "ego_team": 5,

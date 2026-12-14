@@ -632,6 +632,7 @@ fn cs2rl_sim_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("OBS_BOMB", env::OBS_BOMB)?;
     m.add("MAX_DETS", env::MAX_DETS)?;
     m.add("PF_WALK_HELD", env::PF_WALK_HELD)?;
+    m.add("PF_BOMB_PROGRESS", env::PF_BOMB_PROGRESS)?;
     m.add("BLOCK_PLAYER", crate::world::BLOCK_PLAYER)?;
     m.add("BLOCK_BULLET", crate::world::BLOCK_BULLET)?;
     m.add("BLOCK_VISION", crate::world::BLOCK_VISION)?;
