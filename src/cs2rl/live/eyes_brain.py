@@ -48,6 +48,8 @@ class PerceivedObsBridge(LiveObsBridge):
     perception false alarms on teammates run ~14x the dataset rate (Data thread, 2026-12-12), and
     teammate positions are legal radar / HUD information. Same code as the sim (`on_teammate` in the
     core's shared pipeline).
+    `obs_bomb` adds the 14-feature bomb block (bomb-rules brains such as bp1, `objective` 14; Sim thread,
+    2026-12-14); in elimination-only scenarios pass bomb state 0 and the block carries only the round clock.
     """
 
     def __init__(
@@ -62,6 +64,7 @@ class PerceivedObsBridge(LiveObsBridge):
         perc_track_hold: float = 0.4,
         perc_mate_deg: float = 1.5,
         perc_mate_dist_tol: float = 0.5,
+        obs_bomb: bool = False,
         **kw,
     ) -> None:
         super().__init__(num_envs, max_players, **kw)
@@ -73,6 +76,7 @@ class PerceivedObsBridge(LiveObsBridge):
         self.core.set_param("sim", "perc_track_hold", float(perc_track_hold))
         self.core.set_param("sim", "perc_mate_deg", float(perc_mate_deg))
         self.core.set_param("sim", "perc_mate_dist_tol", float(perc_mate_dist_tol))
+        self.core.set_param("sim", "obs_bomb", 1.0 if obs_bomb else 0.0)
         self.obs_dim = int(self.core.obs_dim)
         self._obs = np.zeros((self.num_envs, self.max_players, self.obs_dim), dtype=np.float32)
         self.radar = bool(radar)
