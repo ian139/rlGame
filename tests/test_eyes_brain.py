@@ -159,3 +159,21 @@ def test_a_detection_on_a_teammate_is_dropped_even_with_a_distance_error() -> No
 
     assert np.array_equal(obs(on_mate, 1.5), obs(nodet, 1.5))  # suppressed
     assert not np.array_equal(obs(on_mate, 0.0), obs(nodet, 0.0))  # off: it becomes a perceived enemy
+
+
+def test_obs_bomb_adds_the_bomb_block_and_sees_a_planted_bomb() -> None:
+    from cs2rl.live.eyes_brain import PerceivedObsBridge
+
+    ego = LivePlayerState(slot=0, team_num=3, player_alive=True, pos_x=1420.0, pos_y=1280.0, pos_z=-4.0, yaw=75.0)
+    foe = LivePlayerState(slot=5, team_num=2, player_alive=True, pos_x=1120.0, pos_y=560.0, pos_z=14.0)
+    nodet = np.full((1, core.MAX_DETS, 5), np.nan, np.float32)
+    plain, bomb = PerceivedObsBridge(1, 2), PerceivedObsBridge(1, 2, obs_bomb=True)
+    assert bomb.obs_dim == plain.obs_dim + 14
+    obs = {}
+    for state in (0, 3):
+        snap = LiveServerSnapshot(map_name="de_dust2", players=(ego, foe), bomb_state=state, bomb_site="A",
+                                  bomb_pos=(1200.0, 2400.0, 90.0), time_since_plant_sec=5.0 if state == 3 else 0.0)  # fmt: skip
+        b = PerceivedObsBridge(1, 2, obs_bomb=True)
+        obs[state] = b.observe_perceived([snap], [0], [0], [288], [True], nodet, participants=[[0, 5]], scenarios=[DUEL])
+    assert obs[0].shape == (1, bomb.obs_dim)
+    assert not np.array_equal(obs[0], obs[3])  # the planted bomb shows up in the observation
