@@ -84,6 +84,7 @@ def main() -> None:
     ap.add_argument("--radar-dropout", type=float, default=0.5, help="share of episodes with the radar's team spotting off (--perceive)")
     ap.add_argument("--perc-sound", action="store_true", help="keep sound in schema 7 (the sound ablation only; live has none)")
     ap.add_argument("--perc", default="", help="perception errors as name=value,... over miss, miss_per_km, yaw_sd, pitch_sd, dist_sd, fp_rate, delay (--perceive)")
+    ap.add_argument("--init", default=None, help="start from this option policy's weights (same objective block; fresh optimizer and league; ignored when resuming)")
     ap.add_argument("--sim-param", action="append", default=[], metavar="GROUP.NAME=VALUE",
                     help="extra core parameter, e.g. combat.recoil_scale=1.0 to match runs made before a fitted value changed")
     ap.add_argument("--time-charge", type=float, default=0.0, help="total charged per full round, spread evenly over its steps (0 = off)")
@@ -156,6 +157,12 @@ def main() -> None:
         return (scripted_action_rust if args.rust_executor else scripted_action)(env, executor, ctrl.options(0))
 
     policy = OptionPolicy(objective=OBS_BOMB if args.bomb else 0).to(device)
+    if args.init and not (args.resume and (out / "state.pt").exists()):
+        init = load_option_policy(args.init, device)
+        if init.net.objective != policy.net.objective:
+            raise SystemExit(f"--init {args.init}: objective block {init.net.objective}, this run {policy.net.objective}")
+        policy.load_state_dict(init.state_dict())
+        print(f"initialised from {args.init}", flush=True)
     opt = torch.optim.Adam(policy.parameters(), lr=args.lr, eps=1e-5)
 
     def load_fixed(path: str):
