@@ -31,7 +31,7 @@ Earlier offline work in this repo, still used: a privileged state critic, a mult
 | `TODO.md` | ML/agent goals, priorities, results and decisions for every agent thread |
 | `GAME_TODO.md` | Game goals: movement, menus, rendering, multiplayer, cases |
 
-Status lives in `TODO.md`, not here.
+Status lives in `TODO.md` (ML/agent) and `GAME_TODO.md` (game), not here.
 
 ## Compute
 
