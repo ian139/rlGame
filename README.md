@@ -28,7 +28,8 @@ Earlier offline work in this repo, still used: a privileged state critic, a mult
 | `scripts` | Training, evaluation, fleet launch and provisioning, sim checks |
 | `configs` | Training and environment configs |
 | `docs` | Design notes: `gamesense_roadmap.md`, `stage4_dreamed_rl_env.md` |
-| `TODO.md` | Current goals, priorities, results and decisions for every agent thread |
+| `TODO.md` | ML/agent goals, priorities, results and decisions for every agent thread |
+| `GAME_TODO.md` | Game goals: movement, menus, rendering, multiplayer, cases |
 
 Status lives in `TODO.md`, not here.
 
