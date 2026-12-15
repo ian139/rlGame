@@ -6,6 +6,7 @@ The single list of goals for all agent threads. Read it at the start of every tu
 - **Sim thread:** "Fast headless CS2-style sim for state-based RL". Rust sim, sim teacher, live bridge. Works in `/Users/ian/.t3/worktrees/rlGame/fast-sim-900a4f10cae4a0d9` on `fast-sim`.
 - **Data thread:** "Scale human-data pretraining with CounterStrike-10K (Dust II)". Dataset download, feature packing, large-scale BC pretraining on Unity. Works in its own worktree on branch `data-10k`.
 - **Coordinator:** "RL Training Methods Audit". Audits results and sets priorities.
+- **Game polish:** see "Game polish" below (movement, menu, rendering, multiplayer, assets, cases).
 
 ## How to use this file
 
@@ -531,6 +532,23 @@ Worktree: `/Users/ian/.t3/worktrees/rlGame/t3-strikebench-v1-65f65738b94c5ed0` o
 
 1. [x] **StrikeBench v1 core + Web UI** (2026-12-13): Dust II 24-zone navmesh-verified callout map, fog-of-war-legal observation serializer, event-driven Tactical Brain triggers + 16 Hz Aim & Movement executor over `FastSimVecEnv`, pluggable LLM/baseline agents (`mock`, `scripted_default`, `aggressive`, `cautious`, OpenAI/Anthropic/Gemini), 6 multi-player bomb scenarios with side swaps, JSON replay export, and local Web UI (`taste/apple-com` + `taste/artificialanalysis-ai`) with 2D Radar, 3D Orbit, and 3D POV WebGL2 views (`tests/test_strikebench.py`, 10/10 passing).
 2. [ ] **Real CS2 3D browser renderer via WebFS + 6.3 Astra** (added 2026-12-13; waiting on 6.3 Astra usage reset): add a fourth `CS2 Render` view mode to the StrikeBench Replay Inspector (`src/cs2rl/strikebench/ui.py`) that points Chrome's File System Access API (`showDirectoryPicker`, cached in IndexedDB) at the user's local CS2 `game/csgo/` install on their MacBook, parses VPKs + Source 2 `.vwrld_c`/`.vmdl_c`/`.vmat_c`/`.vtex_c` + lightmaps + T/CT & weapon models in WebGPU/WebGL2 at 4K 120 FPS, and plays StrikeBench `/api/replays/<id>` frames with tactical order/radio overlays (or wire an adapter into Astra's existing overnight CS2 browser demo renderer). Note: needs a secure context over Tailscale (`tailscale serve` HTTPS or local port forward) for `showDirectoryPicker`.
+
+## Game polish (user request, 2026-12-15)
+
+Goal: bring the game up to the standard of a top competitive FPS: CS-accurate movement, a real menu, clean rendering, a solid multiplayer stack and low latency wherever possible.
+
+1. [ ] **Movement.** Match official CS:GO/CS2 movement: acceleration, friction, air strafing, bunny hopping, crouch/walk speeds, stop speeds and weapon speed modifiers. Take the physics from the user's `csmc` repo (given as `../csmc`; not found at `/Users/ian/Projects/csmc`, and the closest match is `~/csmc-server`, so confirm the path) and check against the official values.
+2. [ ] **Main menu and loading screen.** Make them polished and official-looking, like a real game's front end. Elements should be live, not static (animated backgrounds, player/weapon previews, live queue and lobby state), show the game's real features, and every control must be clickable and do something.
+3. [ ] **Gameplay clarity and modes.** Fix the choppy frame pacing, warping and blur. The pixel/surf art style is intended, but the warping and blurriness are not. Ship modes that are complete and playable.
+4. [ ] **Multiplayer.** Rework queue and ranking: matchmaking by Elo, in-game chat, player names with a mild profanity filter, and the rest of a competitive FPS stack. Keep latency low wherever possible.
+5. [ ] **Local asset cache.** Download game assets once to each player's machine in browser storage (IndexedDB or Cache Storage; cookies and localStorage are too small) to cut load times and fix the streaming problems behind items 2–3.
+6. [ ] **Cases.** Polish the case-opening system again.
+
+Model routing for this work:
+- Optimization: Neon, as hill-climbing runs (the prompt says "hillclimb").
+- General refinement and UI: Claude Opus.
+- Higher-level design and planning: Fable.
+- Nuanced, complex work (physics, 3D modelling and the like): Astra.
 
 ## Decisions log (why things are the way they are)
 
