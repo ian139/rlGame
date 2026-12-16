@@ -1,0 +1,73 @@
+{
+ "source": "git log main --no-merges, t3 checkpoint commits excluded; repo /Users/ian/Projects/rlGame, read 2026-12-15",
+ "days": {
+  "2026-11-30": {
+   "commits": 5,
+   "insertions": 3545,
+   "deletions": 29
+  },
+  "2026-12-01": {
+   "commits": 1,
+   "insertions": 4454,
+   "deletions": 3495
+  },
+  "2026-12-02": {
+   "commits": 4,
+   "insertions": 43282,
+   "deletions": 40
+  },
+  "2026-12-03": {
+   "commits": 6,
+   "insertions": 20889,
+   "deletions": 1247
+  },
+  "2026-12-06": {
+   "commits": 10,
+   "insertions": 6546,
+   "deletions": 759
+  },
+  "2026-12-07": {
+   "commits": 2,
+   "insertions": 19634,
+   "deletions": 226
+  },
+  "2026-12-08": {
+   "commits": 49,
+   "insertions": 32180,
+   "deletions": 1499
+  },
+  "2026-12-09": {
+   "commits": 105,
+   "insertions": 14504,
+   "deletions": 690
+  },
+  "2026-12-10": {
+   "commits": 64,
+   "insertions": 3570,
+   "deletions": 233
+  },
+  "2026-12-11": {
+   "commits": 58,
+   "insertions": 4428,
+   "deletions": 262
+  },
+  "2026-12-12": {
+   "commits": 53,
+   "insertions": 3299,
+   "deletions": 274
+  },
+  "2026-12-13": {
+   "commits": 14,
+   "insertions": 458,
+   "deletions": 34
+  },
+  "2026-12-14": {
+   "commits": 5,
+   "insertions": 90,
+   "deletions": 7
+  }
+ },
+ "python_lines": 109352,
+ "rust_lines": 10726,
+ "test_files": 40
+}

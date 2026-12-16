@@ -1,0 +1,1758 @@
+[
+ {
+  "threadId": "79437657-3a54-4cde-9d44-f3e55bcbfa40",
+  "title": "Game Sandbox Inventory and Gaps",
+  "date": "2026-11-30",
+  "goal": "Survey existing game sandbox environments (chess, Balatro, Polytopia, Civ and similar) and find games that still lack one.",
+  "bullets": [
+   "Four research subagents surveyed board, card/roguelike, 4X/strategy games and LLM game benchmarks, checking repos via the GitHub API.",
+   "Found chess, Balatro and Polytopia already well covered; a fast, faithful Civ-style environment was the main gap, with Unciv (open-source Civ V clone) as a base.",
+   "Built an Unciv-based RL environment where the agent picks tech, policy and city production while Unciv automation plays units, combat and diplomacy.",
+   "A first 45-minute training run beat Unciv's own automation at Warlord and Prince, barely registered at King and won no Deity games.",
+   "Built a Colab bundle but advised against Colab for training because the work is CPU-bound."
+  ],
+  "metrics": [
+   {
+    "label": "env throughput",
+    "value": "850-1,000 decisions/s",
+    "quote": "**Speed:** about 850\u20131,000 decisions/s while training on this machine, roughly 14k games/hour."
+   },
+   {
+    "label": "first run size",
+    "value": "45 min, 0.41M params, 2.4M decisions",
+    "quote": "It ran 45 minutes with a 0.41M-parameter network over 2.4M decisions."
+   },
+   {
+    "label": "Warlord wins (trained vs Unciv automation)",
+    "value": "57/60 vs 45/60",
+    "quote": "| Warlord | 57/60 | 45/60 |"
+   },
+   {
+    "label": "Prince wins (trained vs Unciv automation)",
+    "value": "35/60 vs 18/60",
+    "quote": "| Prince | 35/60 | 18/60 |"
+   },
+   {
+    "label": "Deity wins",
+    "value": "0/60",
+    "quote": "The RL environment is built and a first 45-minute training run beats Unciv's own automation on Warlord and Prince, but it wins 0/60 on Deity."
+   },
+   {
+    "label": "action space",
+    "value": "401 actions",
+    "quote": "**Control:** the agent picks tech, policy and city production (401 actions with a legality mask)."
+   }
+  ],
+  "outcome": "The Civ/Unciv environment worked and beat Unciv automation on easy levels but stalled at King and Deity; the next thread scrapped the Civ work in favour of Counter-Strike.",
+  "why_next": ""
+ },
+ {
+  "threadId": "19f7ed5a-b553-4d37-8b4c-9a66870ff463",
+  "title": "CounterStrike RL Game Rebuild",
+  "date": "2026-12-01",
+  "goal": "Scrap the Civ game and replan the project around the CounterStrike-1K dataset and paper, then build it stage by stage.",
+  "bullets": [
+   "Wrote a staged plan, deleted the Civ/Unciv files, and built the shared cs2rl data backbone (Stage 0).",
+   "Built Stage 1: a state-based critic (V_team, V_ego/Q_ego) trained on 233 train matches, selected on val and evaluated once on the held-out 1k test split.",
+   "On the primary gate (first half of each round) the critic's round-outcome ROC-AUC beat a hand-written alive/HP/bomb heuristic; late in the round it did not.",
+   "Ran a 4-slice offline action benchmark with simple baselines (persistence, random, prior) and independent review/audit agents confirmed the result.",
+   "Stage 1 was committed to main as 67402b8."
+  ],
+  "metrics": [
+   {
+    "label": "test split size",
+    "value": "42 matches, 701 rounds, 870,426 ticks",
+    "quote": "### Held-Out `1k` `test` Results (`42` matches, `701` rounds, `870,426` ticks, `n_bootstrap=2000`)"
+   },
+   {
+    "label": "primary gate ROC-AUC le_0_5 (critic vs heuristic)",
+    "value": "0.7061 vs 0.6358 (+0.0703, CI [0.0418, 0.1009])",
+    "quote": "- `le_0_5` (gate): `0.7061` vs `0.6358` (`+0.0703`, 95% CI `[0.0418, 0.1009]`)"
+   },
+   {
+    "label": "late-round ROC-AUC gt_0_5",
+    "value": "0.9121 vs 0.9182 (-0.0061)",
+    "quote": "- `gt_0_5`: `0.9121` vs `0.9182` (`-0.0061`, 95% CI `[-0.0153, 0.0026]`)"
+   },
+   {
+    "label": "overall ROC-AUC",
+    "value": "0.8291 vs 0.8069",
+    "quote": "- `overall`: `0.8291` vs `0.8069` (`+0.0222`, 95% CI `[0.0069, 0.0382]`)"
+   },
+   {
+    "label": "V_team calibration",
+    "value": "brier 0.1698, ECE 0.0485",
+    "quote": "- **`V_team` calibration**: `brier_score=0.1698`, `log_loss=0.5016`, `ece_10bin=0.0485`, `v_prob_bias=+0.0390`, return correlation `0.6251`."
+   },
+   {
+    "label": "tests",
+    "value": "62/62",
+    "quote": "- `uv run pytest -v` (with `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.25 PYTORCH_MPS_LOW_WATERMARK_RATIO=0.15`): `62/62` passing; `uv run ruff check src tests scripts`: clean."
+   }
+  ],
+  "outcome": "Stage 0 and Stage 1 were completed, independently audited (VICTORY CONFIRMED) and committed to main.",
+  "why_next": ""
+ },
+ {
+  "threadId": "ba739399-42f5-4a1a-83a8-3ddd9a64da1b",
+  "title": "Action vs World Model Options",
+  "date": "2026-12-01",
+  "goal": "Explain the planning options offered for the Counter-Strike project (action model, world model, state-based RL, or both) and help answer the planner's questions.",
+  "bullets": [
+   "Explained four directions: visual action model with offline RL, multi-view world model, state-based tactical RL first, or both tracks on a shared codebase.",
+   "Explained Colab limits: one GPU per session, session resets needing checkpoint/resume, and no live CS2 server on Mac or Colab.",
+   "Advised which restrictions to select for an empirical audit of Stages 1-3 and recommended letting audit agents do their own external research."
+  ],
+  "metrics": [],
+  "outcome": "Advisory thread only; it produced recommendations for the planning questions in the CounterStrike rebuild thread, with no code.",
+  "why_next": ""
+ },
+ {
+  "threadId": "590ef72a-4496-4664-97de-e0b87ef58275",
+  "title": "Build Stage 3 Multi-View World Model",
+  "date": "2026-12-02",
+  "goal": "Build and verify Stage 3, an action- and camera-conditioned multi-view world model with an auxiliary telemetry head, targeting Colab A100/H100.",
+  "bullets": [
+   "Built the latent packing pipeline (256x144 at 8 Hz, SDXL-VAE fp16 latents, Plucker camera rays, dead-frame masking, co-visibility oversampling).",
+   "Built FactDiT-57M, a factorized space-time-view diffusion transformer trained with Diffusion Forcing, plus a telemetry head predicting alive flags, positions, HP and bomb state.",
+   "Added training with preemption-safe checkpoint/resume, Colab CLI automation and offline evaluation (optical-flow EPE, cross-view reprojection IoU).",
+   "Ran a small live Colab A100 smoke run on the recon Dust II subset; it was a pipeline check, not full training.",
+   "Committed as d236acb and merged into main as f2085f9."
+  ],
+  "metrics": [
+   {
+    "label": "model size",
+    "value": "57.81M params",
+    "quote": "implements `FactDiT-57M` (`57.81M` Stage 3a / `58.06M` `smoke_recon` parameters)"
+   },
+   {
+    "label": "CPU tests",
+    "value": "59/59",
+    "quote": "- **CPU Gate:** `CUDA_VISIBLE_DEVICES=\"\" .venv/bin/pytest -v` passed **59/59** tests (14 Stage 0 + 45 Stage 3) in `109.40s`."
+   },
+   {
+    "label": "Colab smoke run cost",
+    "value": "3.13 CU",
+    "quote": "- Completed the live Google Colab `A100` `recon` Dust II smoke run (`cs2rl-smoke-20261202_075556`, `3.13 CU` spent, `0` active Colab sessions remaining, mirrored artifacts saved to `/tmp/cs2rl_colab_smoke_mirror`) alongside the consolidated CPU gate (`45` Stage 3 / `59` total tests passing, `ruff` clean)."
+   },
+   {
+    "label": "smoke resume",
+    "value": "global_step=40, train_loss=1.585",
+    "quote": "passed the `SIGTERM` preemption test (at step 4) and `--resume auto` recovery run (`global_step=40`, `train_loss=1.585`, `bf16`)."
+   },
+   {
+    "label": "commit size",
+    "value": "10 files, 13259 insertions",
+    "quote": "- **Stage 3 commit:** `d236acb` (`10 files changed, 13259 insertions(+)`) on `t3/stage3-world-model-telemetry`"
+   }
+  ],
+  "outcome": "Stage 3 code was built, passed an independent audit and a small Colab smoke run, and was merged into main; full training happened in a separate thread.",
+  "why_next": ""
+ },
+ {
+  "threadId": "a4dd21d8-e690-4c54-b706-7d5e8bb72c24",
+  "title": "Coordinate Parallel Agent Threads",
+  "date": "2026-12-02",
+  "goal": "Use subagents to audit the parallel Stage 1 and Stage 3 threads and send each one consolidated fixes, then keep coordinating the other threads.",
+  "bullets": [
+   "Ran read-only audit subagents on the Stage 3 and Stage 1 threads, plus two extra cross-check auditors, before sending consolidated fix messages.",
+   "Became the coordination hub: launched the Stage 2b test-eval and Stage 4a/4c/4d threads and relayed GPT-6.2 Astra audit findings back to them.",
+   "By Dec 6 it tracked two fixes for the dreamed simulator: anchor-relative telemetry positions (players collapsing to map center) and ground physics (players flying).",
+   "It reported that Stage 3a had trained only about 0.45 epochs and its action sensitivity was far below the target, so dreamed rollouts stayed approximate."
+  ],
+  "metrics": [
+   {
+    "label": "Stage 3a action sensitivity vs target",
+    "value": "+1.11% vs 14.2%",
+    "quote": "Stage 3a only trained for ~0.45 epochs (32k steps) and hit `+1.11%` optical-flow action sensitivity (vs. the `14.2%` target)."
+   },
+   {
+    "label": "Stage 3 training window",
+    "value": "4 s (32 frames)",
+    "quote": "Because Stage 3 trains on 4-second (`32`-frame) windows, visual coherence will still soften over 15\u201320 s rollouts."
+   }
+  ],
+  "outcome": "Ran as a long-lived coordinator through Dec 6; it delegated and audited work rather than producing results itself.",
+  "why_next": "It concluded that sharper dreamed frames would need training Stage 3a/3b for more epochs after the anchor-relative retrain."
+ },
+ {
+  "threadId": "024dd98d-10ac-43af-bf20-e734df952310",
+  "title": "Stage 2 Visual Action Policy with AWR",
+  "date": "2026-12-02",
+  "goal": "Build and verify Stage 2, a pixels-only action policy with auxiliary grounding heads and AWR offline RL weighted by the Stage 1 critic.",
+  "bullets": [
+   "Built a DINOv2-S visual policy with a causal transformer, a factorized 16 Hz action head and training-only auxiliary heads; committed as aad3e93.",
+   "Found Stage 3 latent shards could not be reused, so packed separate 16 Hz RGB shards on the Unity HPC cluster and precomputed Stage 1 critic advantages.",
+   "Trained the full 8-map AWR model (Stage 2b) on an NVIDIA L40S in about 3h16m; best validation loss came at step 5,000, then mild overfitting.",
+   "On 8-map validation the policy fired sooner and aimed slightly better than a persistence baseline, but its target-direction accuracy was lower than persistence.",
+   "Noted two Stage 3 world-model tests had been failing on main since the Stage 3 merge, unrelated to Stage 2."
+  ],
+  "metrics": [
+   {
+    "label": "training run",
+    "value": "3h15m55s, best val_loss 3.5747",
+    "quote": "Stage 2b 8-map AWR training (`2649075`) completed cleanly in 3h15m55s (exit code 0, `best_metric=3.5747`, `match_rate=72.53%` across 3.70M matched frames, mirrored to `/work/pi_adamoneill_umass_edu/irapko_workspace/checkpoints/cs2rl_stage2b/`)."
+   },
+   {
+    "label": "train data",
+    "value": "32,000 windows, 512 shards",
+    "quote": "  - **Train shards (`2623091`):** `32,000` balanced windows across `512` shards (`4,000` windows per map across all 8 maps: `de_ancient`, `de_anubis`, `de_cache`, `de_dust2`, `de_inferno`, `de_mirage`, `de_nuke`, `de_overpass`)."
+   },
+   {
+    "label": "critic advantage transitions",
+    "value": "53,300,472",
+    "quote": "  - **Stage 1 Critic Advantage Sidecar (`2622773`):** Precomputed from `runs/stage1/best_critic.pt` across all `233` `1k` train matches (`5,085` rounds, `53,300,472` ego transitions, 0 dropped/non-finite; mean `-0.0117`, std `0.0227`) to `/scratch4/workspace/irapko_umass_edu-cs2rl/stage2/runs/advantages_train.parquet`."
+   },
+   {
+    "label": "val active-duel (policy row)",
+    "value": "aim_err 1.5134, fire_f1 0.7572, ttfs 0.1514, target_dir_acc 0.2472",
+    "quote": "| `stage2_policy` | **1.5134** | **0.7572** | **0.1514** | 0.2472 | **0.8602** | **0.7778** |"
+   },
+   {
+    "label": "val active-duel (persistence row)",
+    "value": "aim_err 1.6729, fire_f1 0.7222, ttfs 0.2526, target_dir_acc 0.3371",
+    "quote": "| `persistence` | 1.6729 | 0.7222 | 0.2526 | 0.3371 | 0.8516 | 0.9924 |"
+   },
+   {
+    "label": "time to first shot reduction",
+    "value": "40%",
+    "quote": "- Across all 8 maps, `stage2_policy` cuts `time_to_first_shot_sec` by 40% relative to `persistence` (`0.1514s` vs `0.2526s`, faster on 8/8 maps), beats `persistence` on `fire_f1` (6/8 maps), `aim_err` (6/8 maps), and Navigation `wasd_f1` / `mouse_mae`, and retains fast onset reaction (`0.1485s` `ttfs`, `0.6266` `fire_f1`) even with `prev_action` zeroed."
+   }
+  ],
+  "outcome": "Stage 2 was built, committed and trained on all 8 maps; offline it beat persistence on reaction time and aim error but not on target-direction accuracy, and evaluation here was on val only.",
+  "why_next": ""
+ },
+ {
+  "threadId": "94ef3c4a-3c62-47ff-920f-3efce20e0632",
+  "title": "CS2 World Model Stage 3 Training",
+  "date": "2026-12-02",
+  "goal": "Run full Stage 3a/3b world-model training on CounterStrike-1K and evaluate on the held-out test split, starting on Colab.",
+  "bullets": [
+   "Packed full 1k train/val/test latent shards; work moved from Colab to the Unity HPC cluster and ran there unattended.",
+   "Stage 3a (single view) trained only about 0.45 epoch; its action sensitivity on test was positive but far below the 14.2% MIRA bar it was meant to beat.",
+   "Stage 3b showed same-round synchronized multi-view training beat unmatched-round training on val loss across 3 seeds.",
+   "At V=10 views, cross-view reprojection IoU on test was about 3x the unmatched baseline, though absolute IoU stayed very low (about 0.013).",
+   "Exported sample multi-view rollout videos and fixed several bugs (DuckDB, DDP, CUDA grid limit)."
+  ],
+  "metrics": [
+   {
+    "label": "Colab CU spent",
+    "value": "4.44 CU",
+    "quote": "- **Colab CU:** Started at `1,915.27 CU` -> ended at **`1,910.83 CU`** (**`4.44 CU` spent**, `0.00/hr`, **`0` active Colab sessions**)."
+   },
+   {
+    "label": "train shards",
+    "value": "112,236 windows, 3,620 shards, 123 GB",
+    "quote": "   - `1k_train`: 232 / 233 matches, **112,236** windows, **3,620** shards (123 GB)"
+   },
+   {
+    "label": "Stage 3a test action sensitivity",
+    "value": "+1.11% (below 14.2% bar)",
+    "quote": "   - `1k_test` ([eval_test.json](/Users/ian/Projects/rlGame/runs/stage3/stage3a/eval_test.json), `3,492` valid RAFT flow pairs): `epe_recorded=13.784` vs `epe_shuffled=13.938` (**`+1.11%`** relative reduction; positive action sensitivity, below MIRA's `14.2%` bar at 0.45 epoch)."
+   },
+   {
+    "label": "Stage 3b V=4 matched vs unmatched val loss",
+    "value": "0.7081 vs 0.7898 (p = 0.00045)",
+    "quote": "   - **3-seed `V=4` matched vs unmatched (`1k_val`):** `0.7081 \u00b1 0.0040` (`0.7054, 0.7062, 0.7127`) vs `0.7898 \u00b1 0.0045` (`0.7904, 0.7851, 0.7940`) -> **`-0.0817`** paired improvement (`t = -47.2, p = 0.00045`)."
+   },
+   {
+    "label": "V=10 cross-view reprojection IoU (test)",
+    "value": "0.01303 vs 0.00433 (3.01x)",
+    "quote": "   - **Held-out `1k_test` ([eval_test_v10.json](/Users/ian/Projects/rlGame/runs/stage3/stage3b_synced_v10/eval_test_v10.json), `37,056` co-visible pairs):** cross-view reprojection IoU **`0.01303`** (synced `V=10`) vs **`0.00433`** (unmatched) \u2014 **3.01\u00d7 higher**, with total test loss **`0.7993`** vs **`0.9202`**."
+   }
+  ],
+  "outcome": "Training and test evaluation completed, but Stage 3a missed its pass bar (+1.11% vs 14.2%) because it was heavily undertrained; Stage 3b's multi-view benefit was statistically clear but absolute IoU was small.",
+  "why_next": ""
+ },
+ {
+  "threadId": "cbe9bf01-4587-4dbe-890d-e8625a9344ca",
+  "title": "CS2 Replay & Telemetry Inspector",
+  "date": "2026-12-02",
+  "goal": "Build Stage 1.5, a local web replay and telemetry inspector over cached rounds with Stage 1 critic charts and plug-in slots for later stages.",
+  "bullets": [
+   "Built a local web UI with round picker, 16 Hz timeline, 2D radar, telemetry HUD and synchronized V_team / A_ego critic charts.",
+   "Verified on three real cached val rounds, each scored in under 2 seconds.",
+   "The thread then ran for days as a status hub over other threads (dream-branch physics, live DAgger/PPO training, highlight reel, dashboard).",
+   "By Dec 7 it reported that the dreamed world-model video blurs after about 0.5 s and that the project had moved to training in live CS2 instead."
+  ],
+  "metrics": [
+   {
+    "label": "cached matches discovered",
+    "value": "318 (43 val)",
+    "quote": "- **Real cached `val` rounds** (318 cached matches discovered in `.cache/cs2`, 43 `val` matches, `runs/stage1/best_critic.pt` on `mps:0`, init `0.17s`):"
+   },
+   {
+    "label": "sample round scoring time",
+    "value": "1.81s",
+    "quote": "  - `57ea75bb50` (`de_ancient` R2, CT win `bomb_defused`, 1759 steps / 109.9s): scored in `1.81s`, `V_team` in `[0.776, 0.978]` (end `0.974`), 187 LOS links, 241 planted steps, 10 players scored."
+   },
+   {
+    "label": "live DAgger training rate",
+    "value": "~72 Hz",
+    "quote": "- **[CS2 Live RL Environment and PPO Setup](t3-thread://v2/6bbded44-c962-43f4-bd44-4e6962559f45/052a9afc-cd64-49cd-b7d1-e2499b8dd57e)** *(running)* \u2014 `live_dagger_v2` is training at ~72 Hz (`PID 231154`, past `update=29` / 29.8k steps, loss `4.51 \u2192 3.21\u20133.39`, `tdir=0.97\u20130.98`, `fire_v=0.30\u20130.36` vs `fire_nv=0.03\u20130.05`)."
+   }
+  ],
+  "outcome": "The Stage 1.5 inspector was built and verified; the thread later served as a status hub, and by its end the dreamed simulator was judged too blurry for bot evaluation and set aside for live CS2.",
+  "why_next": "The thread says blur in the FactDiT dreamed simulator is not a quick fix, which is why work moved to the live -insecure CS2 server (live_dagger_v2 + PPO)."
+ },
+ {
+  "threadId": "mcp:launch:fe10e4201e3748cc238b389791013a4ccded6cb09fca63683609dfa14bdba44f",
+  "title": "Stage 4a: Dreamed RL Sandbox SDK",
+  "date": "2026-12-03",
+  "goal": "Implement a Gym-style RL environment SDK that runs bots inside the learned world model (or a mock engine), with rewards, baselines and an evaluation harness.",
+  "bullets": [
+   "Built cs2rl.env: typed configs, Gym-style spaces, action conversion between Stage 2 and Stage 3 formats, a mock engine and a FactDiT world-model engine.",
+   "Added a reward computer (HP/kill/death/bomb/survival plus optional Stage 1 critic shaping), baseline bots and an evaluate_bot harness with a CLI.",
+   "A GPT-6.2 Astra audit found 6 P1 and 4 P2 issues (ego view alignment, NaN observations, critic normalization, per-map filtering, objective credit and others); all were fixed with regression tests."
+  ],
+  "metrics": [
+   {
+    "label": "initial tests",
+    "value": "15 passed",
+    "quote": "- `uv run pytest tests/test_dreamed_env.py` ([test_dreamed_env.py](file:///Users/ian/.t3/worktrees/rlGame/t3-f394c5f8-940716469b9ff014/tests/test_dreamed_env.py)): **15 passed** on CPU (covering YAML round-trip/validation, space membership, discrete/continuous conversion, `MockWorldEngine`, `FactDiTWorldEngine` with a tiny `FactDiTWorldModel` + `MockImageVAE`, `anchor_frames` pinning, `rollout_context_noise`, `RewardComputer` + `SetIQLCritic` shaping, 160-step horizon and drift guardrails, seed determinism, `Stage2PolicyBot`, and the benchmark CLI)."
+   },
+   {
+    "label": "tests after audit fixes",
+    "value": "25 passed",
+    "quote": "- `uv run pytest tests/test_dreamed_env.py` ([test_dreamed_env.py](file:///Users/ian/.t3/worktrees/rlGame/t3-f394c5f8-940716469b9ff014/tests/test_dreamed_env.py)): **25 passed** (15 original tests + 10 audit regression tests `test_p1_1_*` through `test_p2_10_*`)."
+   },
+   {
+    "label": "max episode length",
+    "value": "160 steps (20 s @ 8 Hz)",
+    "quote": "Support `max_episode_steps` up to `160` (20 s @ 8 Hz), `anchor_frames` (default 2), and `rollout_context_noise` (default 0.05)."
+   }
+  ],
+  "outcome": "The dreamed-environment SDK was built and all audit findings fixed, verified by CPU unit tests only.",
+  "why_next": ""
+ },
+ {
+  "threadId": "mcp:launch:b9065a4202145771bfdbe011a2e19ee6b6a3f9a159f4588b0b46c3c39e9e23c6",
+  "title": "Stage 2b: Held-Out Test 4-Slice Eval",
+  "date": "2026-12-03",
+  "goal": "Run the full event-backed 4-slice evaluation of the Stage 2b policy on the held-out 1k test split on Unity.",
+  "bullets": [
+   "The first single-job run was too slow (about 13.8 h projected), so it was replaced with an 8-way GPU array plus a CPU aggregation job.",
+   "Evaluated 42 test matches / 701 rounds across all 8 maps against persistence and a zero-previous-action ablation.",
+   "The policy fired sooner, aimed better in duels and kept the crosshair on the enemy box more often than persistence, but had lower target-direction accuracy and fire F1.",
+   "With previous actions zeroed, target-direction accuracy collapsed to near zero and navigation F1 dropped sharply, showing heavy reliance on the previous action."
+  ],
+  "metrics": [
+   {
+    "label": "first job projected time",
+    "value": "~13.8 h",
+    "quote": "Job `2676994` measured ~9.8 min/match for pass 1 (~13.8 h total across 42 matches \u00d7 2 passes, exceeding its 6 h limit), so I cancelled it and replaced it with an 8-way GPU array + exact CPU aggregation pipeline (isolated under `/scratch4/workspace/irapko_umass_edu-cs2rl/stage2/scripts/`, no tracked repo files modified):"
+   },
+   {
+    "label": "policy key metrics (test)",
+    "value": "target_dir_acc 0.2286, ttfs 0.1627, aim_on_bbox 0.5640, window_fire_recall 0.8412",
+    "quote": "| `stage2_policy` | **0.2286** | **0.1627** | **0.5640** | **0.8412** |"
+   },
+   {
+    "label": "persistence key metrics (test)",
+    "value": "target_dir_acc 0.4346, ttfs 0.3286, aim_on_bbox 0.4874, window_fire_recall 0.6059",
+    "quote": "| `persistence` | 0.4346 | 0.3286 | 0.4874 | 0.6059 |"
+   },
+   {
+    "label": "zero-prev-action ablation (test)",
+    "value": "target_dir_acc 0.0059",
+    "quote": "| `stage2_policy_zero_prev_action` | 0.0059 | 0.3057 | 0.5735 | 0.6277 |"
+   },
+   {
+    "label": "RGB coverage",
+    "value": "6,607,686 / 6,607,753 frames",
+    "quote": "- **RGB coverage**: `6,607,686 / 6,607,753` alive frames (`99.999%`)."
+   }
+  ],
+  "outcome": "Completed: held-out test results were produced and synced; the policy beat persistence on reaction time and aim-on-target but lost on target-direction accuracy and depended heavily on its previous action.",
+  "why_next": ""
+ },
+ {
+  "threadId": "mcp:launch:712971c4a73f85a0c51c863e82f6546d50849c529fb136228ac630494b60660e",
+  "title": "Stage 4c: VectorizedDreamedCS2Env & KV-Cached Engine",
+  "date": "2026-12-03",
+  "goal": "Add batched stepping, causal temporal KV caching and a vectorized environment with auto-reset and horizon curriculum to the dreamed RL environment.",
+  "bullets": [
+   "Added a KV-cache wrapper around FactDiTWorldModel so context frames are not recomputed at each denoising step, without editing world_model.py.",
+   "Added batched reset/step, a VectorizedDreamedCS2Env with per-slot auto-reset, latent-only mode that skips VAE decoding, and set_max_episode_steps for curriculum.",
+   "Verified KV-cached output matches uncached output on a tiny model; a CPU microbenchmark showed about 2.8x speedup.",
+   "A GPT-6.2 Astra audit found 2 P1 and 2 P2 edge cases in vec_env.py; all were fixed with regression tests."
+  ],
+  "metrics": [
+   {
+    "label": "KV-cache CPU speedup",
+    "value": "36.7 -> 102.4 env-steps/s (2.79x)",
+    "quote": "   - CPU microbenchmark (`B=4, ctx=8, denoise=4, decode_rgb=False`): `36.7 env-steps/s` (`27.28 ms/env-step`) uncached vs `102.4 env-steps/s` (`9.77 ms/env-step`) KV-cached (`2.79x` speedup)."
+   },
+   {
+    "label": "tests after fixes",
+    "value": "41 passed",
+    "quote": "- `uv run pytest -n auto tests/test_dreamed_env.py tests/test_vec_env.py` passed (`41 passed`)."
+   }
+  ],
+  "outcome": "Completed on branch t3/stage4c-batched-vec-env with audit fixes committed (ee4cea3); speed was measured only on a tiny CPU model.",
+  "why_next": ""
+ },
+ {
+  "threadId": "mcp:launch:f5205ad1e2b07b3a335333041aae60b23640d4d0772bf81ec5fe634ae1e22ddd",
+  "title": "Stage 4c: Dual-Score Anti-Exploit Leaderboard Harness",
+  "date": "2026-12-03",
+  "goal": "Build a versioned scenario suite and a leaderboard that scores bots both in the dreamed environment and against offline ground-truth metrics, flagging bots that exploit world-model errors.",
+  "bullets": [
+   "Built ScenarioSuite v1: deterministic scenarios over 8 maps and 4 tactical slices (duel, clutch, retake, eco), with quick and full presets.",
+   "Built a dual-score evaluator: closed-loop dreamed metrics plus an offline anchor from Stage 1/2 eval reports, with eligibility gates on offline aim, fire recall and drift rate.",
+   "Added ranking, JSON/Markdown leaderboard output and a CLI; tested on CPU with mock anchors."
+  ],
+  "metrics": [
+   {
+    "label": "suite presets",
+    "value": "quick 8 scenarios, full 32",
+    "quote": "with `quick` (8 stratified scenarios) and `full` (32 map-by-slice grid) presets, balanced CT/T team assignments, slice-specific initial telemetry contexts, and configurable episode horizons (40 / 80 / 160 steps at 8 Hz)."
+   },
+   {
+    "label": "tests",
+    "value": "36 passed (25 existing + 11 new)",
+    "quote": "- `uv run --extra dev pytest -n auto tests/test_dreamed_env.py tests/test_leaderboard.py`: **36 passed** (`25` existing + `11` new leaderboard tests)."
+   }
+  ],
+  "outcome": "The leaderboard harness was built and unit-tested; no real bot rankings were produced in this thread.",
+  "why_next": ""
+ },
+ {
+  "threadId": "mcp:launch:0a5d472041911445a3f5bb489d626492cd931356d3a41b4144e6083efd7e14f5",
+  "title": "Stage 4d: Hosted Eval Worker API & Replay Exporter",
+  "date": "2026-12-03",
+  "goal": "Build a stdlib HTTP worker that hosts dreamed-environment sessions for remote bots and exports episodes as replays for the Stage 1.5 viewer.",
+  "bullets": [
+   "Built a replay exporter that turns dreamed episodes into JSON matching the Stage 1.5 viewer's round schema plus reward and drift summaries.",
+   "Built a ThreadingHTTPServer worker with health, session create, step, replay and delete endpoints, a concurrency cap (429), step limits and idle eviction.",
+   "Added a CLI launcher and CPU integration tests on ephemeral ports."
+  ],
+  "metrics": [
+   {
+    "label": "server tests",
+    "value": "6/6",
+    "quote": "env_server.py` (6/6) passed; waiting for the combined `pytest -n auto` run to complete."
+   },
+   {
+    "label": "combined tests",
+    "value": "31 passed",
+    "quote": "- `uv run pytest -n auto tests/test_dreamed_env.py tests/test_env_server.py` passed (`31 passed in 13.64s`)."
+   }
+  ],
+  "outcome": "The worker API and replay exporter were built and passed CPU integration tests.",
+  "why_next": ""
+ },
+ {
+  "threadId": "mcp:launch:6b84838544d17a1bf6317b1cb44198b103c94b36623fa58f157b46d9a4cf3b14",
+  "title": "Stage 4b: Real 3b/2b Wire-Up & 20s Drift Calibration",
+  "date": "2026-12-06",
+  "goal": "Load the real Stage 3b world model, Stage 2b policy and Stage 1 critic inside the dreamed CS2 environment, calibrate rollout settings for 5 to 20 second horizons, and run the first real dual-score leaderboard.",
+  "bullets": [
+   "Got the real checkpoints running end to end in the single and vectorized dreamed environments, using the mock VAE locally and the real SDXL VAE on Unity.",
+   "Swept denoise steps, anchor frames, context noise and latent-norm caps; rollouts stayed numerically stable to 20 s, but frames lost fine detail within 0.5 s and became grid-like texture by 5 s.",
+   "Found the Stage 3b telemetry head could not predict alive state or positions, so telemetry was pinned to the context ('hold' mode), which made kills, deaths and damage inert.",
+   "Fixed an off-by-one in action timing, camera re-basing on predicted positions, a CUDA crash at 16 envs, bad scenario sampling and Stage 2 loader issues.",
+   "Ran single-POV and 4-POV leaderboards (the latter with Stage 2b opponents); all bots tied, so the leaderboard could not separate them."
+  ],
+  "metrics": [
+   {
+    "label": "Non-finite frames across sweep",
+    "value": "0 of 27 settings",
+    "quote": "**Stability:** 0 non-finite frames and no latent blow-up across all 27 settings (24 held-out scenarios \u00d7 160 steps, all 8 maps)."
+   },
+   {
+    "label": "Dream latent error vs frozen last frame",
+    "value": "ratio 0.88 (first 5 s), then 1.03 and 1.10",
+    "quote": "In latent error the dream beats a frozen last frame only for the first 5 s (ratio 0.88, then 1.03 and 1.10)."
+   },
+   {
+    "label": "Telemetry head alive accuracy",
+    "value": "0.54 (chance), positions ~1,700 units off",
+    "quote": "**Telemetry head:** on ground-truth latents it predicts \"alive\" at chance (0.54) with positions ~1,700 units off, in every Stage 3 checkpoint."
+   },
+   {
+    "label": "Leaderboard score (all bots)",
+    "value": "0.320 tie",
+    "quote": "**Leaderboard:** all three bots tie at 0.320 (survival reward only), with 0 % drift truncation, in both the single-POV and the 4-POV run."
+   },
+   {
+    "label": "Env throughput",
+    "value": "28.5 env-steps/s (16 envs, single POV); about 2 steps/s (4-POV)",
+    "quote": "**Throughput:** 28.5 env-steps/s at 16 envs single-POV on an L40S, and about 2 steps/s for the 4-POV env with opponents."
+   },
+   {
+    "label": "Yaw tracking after action-timing fix",
+    "value": "0.09\u20130.15\u00b0",
+    "quote": "Yaw now tracks the recorded camera to 0.09\u20130.15\u00b0."
+   }
+  ],
+  "outcome": "Completed as asked but with a negative result: the dream is stable to 20 s yet not usable as a simulator, the leaderboard cannot separate bots, and it is too slow for online RL at 20 s horizons; seven commits stayed local and unpushed.",
+  "why_next": "The report listed three settings to re-check on the retrained (anchor-relative) Stage 3b checkpoint, with 'hold' telemetry as the fallback."
+ },
+ {
+  "threadId": "mcp:launch:55f3c3041cb198152316a34faaee0b3b02403d8537d0c66a227b692a31aeffc7",
+  "title": "Stage 3b telemetry head: anchor-relative position retrain",
+  "date": "2026-12-06",
+  "goal": "Retrain the Stage 3b world model so its telemetry head predicts player and bomb positions in the anchor camera's frame instead of absolute map coordinates, and convert back in the engine so dreamed rollouts stop collapsing players to the map center.",
+  "bullets": [
+   "Changed targets to the anchor camera's full rigid frame (pos_scale 1000), added inverse decode in the engine, and masked invalid anchors.",
+   "An independent Gemini 4 Carbon review found 0 blockers, 3 important and 3 minor issues, all fixed before training.",
+   "Retrained 4,000 steps on 2x A100 on Unity; on validation the new head beat the constant baseline, but on a teacher-forced probe of one match it was still worse than that match's constant baseline.",
+   "Diagnosed why: the head mean-pools across views, so it localizes the anchor player well but loses which view belongs to which player for the other nine.",
+   "Branch rollouts in the sandbox viewer no longer collapsed players toward the origin."
+  ],
+  "metrics": [
+   {
+    "label": "Old head xy error vs constant baseline (training shards)",
+    "value": "~1,845 vs ~1,480 map units",
+    "quote": "Teacher-forced on its own training shards (`.cache/stage3_latents/1k_train/match=2b2b1b87de/`, packed by scripts/pack_latents.py, load with allow_unsafe_pickle=True), the head's player xy error is ~1,845 map units vs ~1,480 for a constant-point baseline."
+   },
+   {
+    "label": "Validation xy error at step 4,000",
+    "value": "1141.3u vs 1231.5u baseline",
+    "quote": "Step 4,000: `val_player_xy_err = 1141.3u` vs `val_player_xy_baseline = 1231.5u` (`val_loss = 0.7683`, **beats constant baseline by 90.2u**)."
+   },
+   {
+    "label": "Teacher-forced probe, new model",
+    "value": "1378.21u mean",
+    "quote": "**NEW (`stage3b_synced_v10_relpos`)**: **`1378.21u`** mean XY error (median `1323.40u`)"
+   },
+   {
+    "label": "Teacher-forced probe, old model",
+    "value": "1577.53u mean",
+    "quote": "**OLD (`stage3b_synced_v10`)**: **`1577.53u`** mean XY error (median `1586.54u`)"
+   },
+   {
+    "label": "Single-match constant baseline",
+    "value": "1293.26u mean",
+    "quote": "**Single-match constant baseline (`2b2b1b87de`)**: **`1293.26u`** mean XY error (median `1362.11u`)"
+   },
+   {
+    "label": "Anchor player vs other players error",
+    "value": "237.5u vs 2117.7u",
+    "quote": "**Key diagnostic finding**: On `shard_00000.pt` (float32 / bf16 / fp16 identical), **player 0 (the anchor view) dropped to `237.5u` XY error**, while players 1..9 averaged `2117.7u`."
+   },
+   {
+    "label": "Training wall time",
+    "value": "00:33:41 on 2x A100",
+    "quote": "**Node / GPU / Elapsed**: `uri-gpu004`, **2x NVIDIA A100-SXM4-80GB**, **`00:33:41`** (`COMPLETED`)."
+   }
+  ],
+  "outcome": "Partly succeeded: commits 3e74740 and 93e18a0 were pushed and the viewer stopped collapsing players, but only the anchor player is localized well and the probe error stayed above the single-match constant baseline.",
+  "why_next": "The thread said full 10-player accuracy needs per-view spatial pooling or a learned view-slot embedding before pooling, followed by an 8,000-step run."
+ },
+ {
+  "threadId": "4c2a5902-97da-49e2-a3ef-55b860ff1dbf",
+  "title": "Inspector Dream Branch Ground Physics",
+  "date": "2026-12-06",
+  "goal": "Stop players flying in the replay inspector's dreamed 'Branch Here' rollouts and make all players move like real Counter-Strike players on the ground.",
+  "bullets": [
+   "Traced the flying to raw 3D positions from the world model's telemetry head (pulling players toward the map origin) and, on the mock backend, ignored jumps and frozen heights.",
+   "Added a hand-written CS2 movement and collision module (64 Hz substeps, weapon speeds, jump, gravity, stairs, wall sliding against the map's collision mesh) and stepped the nine non-controlled players through it guided by their recorded inputs.",
+   "Fixed the controlled bot freezing: aggregated training labels set left and right together, cancelling strafes, and argmax over aim bins collapsed small turns to zero.",
+   "Added deterministic hitscan combat with wall occlusion, weapon damage and cooldowns, enemy reaction fire, and a dreamed killfeed in the viewer.",
+   "Verified on live branch requests that different branch points produce different duel outcomes."
+  ],
+  "metrics": [
+   {
+    "label": "Physics integration rate",
+    "value": "64 Hz (8 substeps per 8 Hz dream step)",
+    "quote": "Models and controllers only act through standard CS2 inputs (`WASD`, `jump`, `duck`, `walk`, `pitch`, `yaw`, `weapon_class`), integrated at 64 Hz (`8` Source sub-ticks per 8 Hz dream step)."
+   },
+   {
+    "label": "Non-ego drift before fix",
+    "value": "400 to 600 Source units",
+    "quote": "On the `mock` backend and camera ray updates, `jump` was ignored and `z` was frozen at each player's initial height, so anyone branching mid-drop or walking up ramps and off ledges floated horizontally through mid-air or clipped underground while the other nine players drifted `400` to `600` Source units away from real Counter-Strike paths due to lossy 8 Hz button aggregation and missing weapon speeds."
+   },
+   {
+    "label": "Controlled-player displacement after freeze fix",
+    "value": "166.7 u (previously 0.0 u)",
+    "quote": "On a live `POST /api/rollout/branch` against `http://127.0.0.1:8765` (`2b2b1b87de` round 3, `step=200`, `player_id=1`, where displacement was previously `0.0 u`), the controlled player moved `166.7 u` down the ramp (`z: 60.8 -> 8.0`) while actively turning (`yaw: 98.2 -> -19.1`) alongside the other grounded players."
+   },
+   {
+    "label": "Unit tests",
+    "value": "58 passed",
+    "quote": "All 58 unit tests and `ruff` checks passed, including 3D wall occlusion, AWP/AK headshot lethality, bolt cooldowns, and counterfactual butterfly-effect kills."
+   }
+  ],
+  "outcome": "Done and pushed to main (0c32903) with the viewer restarted; the fix constrains dreams with scripted physics and combat rules rather than improving the learned world model itself.",
+  "why_next": ""
+ },
+ {
+  "threadId": "052a9afc-cd64-49cd-b7d1-e2499b8dd57e",
+  "title": "CS2 Live RL Environment and PPO Setup",
+  "date": "2026-12-06",
+  "goal": "Set up a live, insecure-mode CS2 server and headless clients on a rented Vast.ai GPU box and run a PPO loop warm-started from the Stage 1 critic and Stage 2b visual policy.",
+  "bullets": [
+   "Built the live fleet (CS2 server plugin bridge, headless clients, 16 Hz capture and input) and scaled it to 12 workers on one box, then launched PPO runs with a KL anchor and auxiliary loss against the easiest bots.",
+   "Over later sessions the work moved to live DAgger from a scripted teacher and offline retraining on saved live frames; offline run 3 (started from the human-data B-40k model) matched run 2 on aim and sprayed slightly less than run 2.",
+   "Found most remaining aim error comes from large first-contact turns, and proposed capping the teacher's per-step turn.",
+   "Rental spend went past the weekly cap, which gated further live sessions.",
+   "By Dec 14 the thread was wiring live perception to a sim-trained bomb-aware policy (bp1), with observation-equality tests against the simulator; the live evaluation stayed blocked on Steam sign-in and credit."
+  ],
+  "metrics": [
+   {
+    "label": "12-worker step rate",
+    "value": "15.00 Hz raw, 14.44 Hz paced, 168.0 aggregate Hz",
+    "quote": "Finished the 12-worker wall-Hz benchmark (`15.00 Hz/tick` raw ceiling, `14.44 Hz/tick` / `168.0 agg Hz` paced), locked `host_timescale: 0.9` in [online_ppo.yaml](file:///Users/ian/Projects/rlGame/configs/online_ppo.yaml) locally and remotely for exact `62.5 ms` game-time per step, and launched `online_ppo_phaseb_d0_v4` (`PID 78231`, 60 updates)."
+   },
+   {
+    "label": "PPO eval at update 15 (64 episodes)",
+    "value": "dmg 43.5, kills 0.31, win 0.38",
+    "quote": "`[EVAL u=15]` (`64` eps): `dmg=43.5`, `k=0.31`, `d=0.47`, `win=0.38`, `rew=-0.047`, `team_dmg=0.6`, `tk=0.00`."
+   },
+   {
+    "label": "Offline aim error p50/p90, v2 baseline",
+    "value": "2.8\u00b0 / 15.9\u00b0",
+    "quote": "| v2 (current baseline) | 2.8\u00b0 / 15.9\u00b0 | 0.08 |"
+   },
+   {
+    "label": "Offline aim error p50/p90, run 3",
+    "value": "1.5\u00b0 / 9.2\u00b0",
+    "quote": "| run 3 | 1.5\u00b0 / 9.2\u00b0 | 0.21 |"
+   },
+   {
+    "label": "Aim error on large turns",
+    "value": "p90 about 31\u00b0 for turns over 20\u00b0",
+    "quote": "On turns over 20\u00b0 the error p90 is about 31\u00b0, and above 5\u00b0 the error is about 0.3 of the turn."
+   },
+   {
+    "label": "Weekly rental spend",
+    "value": "about $36 vs $15\u201320 cap",
+    "quote": "This week's Vast spend is about $36, well past the $15\u201320 cap, so I won't rent anything until you say so."
+   },
+   {
+    "label": "bp1 margin over scripted v5 in sim",
+    "value": "21 points (vs 16 for p7)",
+    "quote": "In the sim it beats the scripted v5 by 21 points with live-level perception errors on our side, against 16 for p7."
+   },
+   {
+    "label": "Remaining credit at end",
+    "value": "$0.28",
+    "quote": "The live eval is still blocked: both attempts stopped at the Steam email code, and the $0.28 left isn't enough for another try."
+   }
+  ],
+  "outcome": "The live environment, fleet, PPO and DAgger pipelines were built and run, but at the thread's end the planned live evaluation was blocked by the Steam email code and lack of credit.",
+  "why_next": "The thread switched to feeding the sim-trained bp1 brain because bp1 plays under bomb rules, adding bomb observations and plant/defuse progress to the live glue."
+ },
+ {
+  "threadId": "mcp:launch:795c00a52cfd4299fc98e2fee45559a2129cfbc29676cae3a957082326938745",
+  "title": "Fix CS2 Policy Copycat Collapse and Build Live DAgger + Aux-Grounded PPO",
+  "date": "2026-12-07",
+  "goal": "Fix measured root causes that kept the live visual policy from aiming (previous-action copying, a PPO blind-fire hack, spatial pooling that hid enemy coordinates) and build and unit-test a live DAgger plus aux-grounded PPO pipeline locally.",
+  "bullets": [
+   "Started from measurements showing the Stage 2b policy relied on its previous action far more than on the image, and that PPO run v8 learned to fire on empty frames while its enemy detector collapsed.",
+   "Added a soft-argmax aim readout from the enemy heatmap and switches to disable, scale, normalize or drop out the previous-action input.",
+   "Exposed server-side spotted state and screen projection of visible enemies in the CS2 plugin to supervise heatmap, line-of-sight and on-crosshair heads.",
+   "Implemented a live DAgger trainer (Phase A) and an auxiliary grounding loss in PPO (Phase B), run through a multi-agent 'teamwork' workflow with reviewer, challenger and auditor gates."
+  ],
+  "metrics": [
+   {
+    "label": "Image vs previous-action influence on yaw logits",
+    "value": "0.155 vs 1.477 (9.5x)",
+    "quote": "Probing `runs/stage2b_awr/best.pt` shows changing the entire image black->white shifts `yaw_logits` by only `0.155`, while changing `prev_action` shifts `yaw_logits` by `1.477` (9.5x stronger) and `button_logits` by `2.290` (7.2x stronger)."
+   },
+   {
+    "label": "Offline accuracy with previous action zeroed",
+    "value": "target_dir_acc 22.9% to 0.59%",
+    "quote": "Offline eval (`runs/stage2b_awr/eval_test/eval_test_all.md`) confirms that with `prev_action` zeroed, `target_dir_acc` collapses from `22.9%` to `0.59%` and `wasd_f1` drops from `0.867` to `0.177`."
+   },
+   {
+    "label": "Stage 2b live baseline",
+    "value": "0.0 damage, 0.0 kills over 16 rounds",
+    "quote": "In live closed-loop CS2 (`runs/stage2b_bot0_baseline.json`), `t=0` starts with zero `prev_action`, putting `90.5%` probability on `delta_yaw = 0 deg` (`|E[yaw]| = 0.015 deg`) and scoring `0.0` damage / `0.0` kills across 16 rounds against `bot_difficulty=0`."
+   },
+   {
+    "label": "v8 fire probability on empty frames",
+    "value": "0.100 to 0.978",
+    "quote": "Probing `v8/update_0090.pt` on real frames shows `fire` probability jumped from `0.100` to `0.978` on empty frames while `|E[yaw]|` stayed `0.071 deg`."
+   },
+   {
+    "label": "Tests passing",
+    "value": "246 across 19 files",
+    "quote": "Independent verification confirmed `uv run ruff check` (exit 0), all 246 pytest cases passing across 19 files, [diagnose_policy_vision.py](file:///Users/ian/Projects/rlGame/scripts/diagnose_policy_vision.py) passing on both local checkpoints, and preserved git `HEAD` (`39d2022`)."
+   }
+  ],
+  "outcome": "All five deliverables were implemented and passed local tests, left uncommitted as instructed; no live training run happened in this thread.",
+  "why_next": ""
+ },
+ {
+  "threadId": "mcp:3a3374ae-2d2b-45d4-aa7a-f26adf1a8872",
+  "title": "CS2 AI Side-by-Side Highlight Reel Recorder (with Fable Designer)",
+  "date": "2026-12-07",
+  "goal": "Build a recorder that renders a side-by-side MP4 of live gameplay next to the policy's view (heatmap, aim vector, fire probability, key presses), add a replay player to the live dashboard, and record a first reel of the best checkpoint.",
+  "bullets": [
+   "Claude Fable 5.2 designed a 1600x540 two-panel HUD and the dashboard replay section; the agent implemented scripts/record_eval_reel.py and HTTP Range video serving in the dashboard.",
+   "Recorded a first 12-duel reel of live_dagger_v1 on an isolated worker without touching training workers.",
+   "The first reel played 3 to 4 times too fast because rendering ran inline; capture was decoupled from offline rendering and reels were re-recorded.",
+   "Later made the recorder reuse the PPO eval action decoder and fixed the ENEMY LOS pill, which had shown the model's own guess instead of game truth."
+  ],
+  "metrics": [
+   {
+    "label": "First reel stats",
+    "value": "83.2 s, dmg/ep 27.2, kills/ep 0.17",
+    "quote": "The remote `w9` recording finished (`83.2s`, `49.09 MB`, `dmg/ep=27.2`, `kills/ep=0.17` with 2 kills) and `w9` shut down cleanly with `w0..w7` and active `live_dagger_v2` training completely untouched."
+   },
+   {
+    "label": "Effective capture rate of first reel",
+    "value": "~3.8 fps over 348.38 s, encoded at 16 fps",
+    "quote": "The 12-duel recording captured 1,332 frames over 348.38s of wall time (~3.8 fps effective capture rate because inference + PIL HUD rendering + capture happens inline per step while CS2 runs in real time), but the MP4 was encoded at 16 fps (83.25s)."
+   },
+   {
+    "label": "Recorder tests",
+    "value": "5 passing",
+    "quote": "All 5 tests pass."
+   }
+  ],
+  "outcome": "Completed; the recorder and its tests were left untracked pending the user's commit approval, the remote copy was out of date, and a sped-up HQ reel was filed as td-49fe9b.",
+  "why_next": ""
+ },
+ {
+  "threadId": "mcp:b12299d1-32e8-48d0-8cb6-6256367dc2ee",
+  "title": "Redesign CS2 Live Dashboard & Replay Viewer (MiMo RL Inspo)",
+  "date": "2026-12-07",
+  "goal": "Restyle the live training dashboard and replay viewer to a polished research-lab look inspired by mimo.xiaomi.com/rl, keeping every existing endpoint and chart.",
+  "bullets": [
+   "Studied the inspiration site and rewrote the dashboard's styles, markup and chart rendering while keeping its APIs.",
+   "Added a 'learning health checks' strip with green, amber or red thresholds for DAgger and PPO runs, plus a teacher-baseline line on the damage chart.",
+   "Two of three DAgger checks were amber on the live run at the time.",
+   "The dashboard process kept dying silently; it was relaunched as a fully detached process."
+  ],
+  "metrics": [
+   {
+    "label": "Selective fire on live DAgger run",
+    "value": "28% visible vs 2.6% empty frames",
+    "quote": "| Selective fire | 28% when an enemy is visible vs 2.6% on empty frames (11\u00d7) | Amber: healthy is \u226530% vs \u22641% |"
+   },
+   {
+    "label": "Student vs teacher damage",
+    "value": "22.8 vs 29.8 dmg (cycle #90)",
+    "quote": "| Student vs teacher | Latest test (cycle #90) 22.8 dmg vs a 29.8 dmg teacher baseline | Amber: below baseline. The best test, 48.6 at #70, was well above it. |"
+   },
+   {
+    "label": "Training progress seen on restart",
+    "value": "cycle 119",
+    "quote": "The dashboard is back up at **http://100.78.133.69:8910/**, and it shows `live_dagger_v2` actively training at cycle 119, with the last metrics 16 seconds old."
+   }
+  ],
+  "outcome": "Redesign and health checks were delivered uncommitted; the thread's final turns were short user test messages that ended interrupted.",
+  "why_next": "The agent saved a note so future sessions start the dashboard as a detached process."
+ },
+ {
+  "threadId": "26dd7b55-a946-4166-9696-0f2dd51c758f",
+  "title": "RL Training Methods Audit",
+  "date": "2026-12-07",
+  "goal": "Audit all training runs and methods against RL literature and report what should change.",
+  "bullets": [
+   "The first report found removing previous-action input in live_dagger_v2 was the right call and listed six PPO defects (no bootstrapping on time-limit truncation, chunk mismatch, entropy bonus on the weapon head, a reward for aiming through walls, a critic that ignores the actor's history and one more) to fix before warm-starting PPO.",
+   "The thread then became a coordinator: it moved the fleet to bigger Vast boxes, ran 128-episode baselines, and relayed held-out-set rules between the main fleet thread and the human-data thread.",
+   "A DAgger model trained on 158,000 live frames was level with v2 overall within noise; fire labels that wait until on target and a recoil check were queued for the next approved $10 session.",
+   "By Dec 14 to 15 it had moved on to a browser-playable cs2.c game, fixing control mapping and choppy turning, and it declined a request to make the menu and HUD a 1:1 replica of the real game."
+  ],
+  "metrics": [
+   {
+    "label": "Copycat ratio and DAgger v2 live eval at u=70",
+    "value": "0.00x vs 10.76x and 288.65x; 48.6 dmg/ep, 0.34 kills/ep, 39.0% win",
+    "quote": "It eliminated the `prev_action` copycat shortcut (`0.00x` ratio vs. `10.76x` in `stage2b_awr` and `288.65x` in `online_ppo_combat_v8`) and lifted unshaped 32-episode live evaluation damage to **`48.6 dmg/ep`, `0.34 kills/ep`, and `39.0% win rate` at `u=70`** (`tdir = 0.997`, selective firing `0.260` visible vs. `0.013` occluded)."
+   },
+   {
+    "label": "Baseline eval drops",
+    "value": "0/256",
+    "quote": "Both 128-episode `d0` and `d1` baselines finished cleanly (`0/256` drops) and are saved locally at [eval_baselines_blackwell.json](file:///Users/ian/Projects/rlGame/runs/eval_baselines_blackwell.json)."
+   },
+   {
+    "label": "DAgger fl1 vs v2 damage",
+    "value": "42.3 vs 50.0",
+    "quote": "**What to look for:** the DAgger model was level with v2 overall (42.3 against 50.0 damage, within noise), but it plays differently:"
+   },
+   {
+    "label": "cs2.c frames with no turn (scripted turn)",
+    "value": "27 of 341 before, 0 after",
+    "quote": "| Frames with no turn at all | 27 of 341 | 0 |"
+   },
+   {
+    "label": "cs2.c worst frame freeze in Chrome",
+    "value": "140.6 ms to 16.8 ms",
+    "quote": "| **Worst frame freeze (`rafDtMax`)** | **140.6 ms** | **16.8 ms** (`16.7 / 16.8 / 16.8` p50/p95/max) |"
+   }
+  ],
+  "outcome": "Still open (not settled) at last read on 2026-12-15; it drifted from the audit into coordination and then into the cs2.c browser game, where the user still reported choppy turning before the latest fix.",
+  "why_next": ""
+ },
+ {
+  "threadId": "289e8c6a-6063-4847-81c4-35d719c04d43",
+  "title": "CS2 Pixel Agent: RL Methods Audit",
+  "date": "2026-12-09",
+  "goal": "A fork of the RL Training Methods Audit thread in which the user asked for a check on a social-media caption describing the 35M-parameter visual CS2 model.",
+  "bullets": [
+   "The thread's only local work was a /compact and one caption review; the rest is inherited from the parent audit thread.",
+   "The agent confirmed 'purely visual' is accurate at play time (screen capture only, no game state or previous actions) but warned not to claim it learned purely from pixels, since the teacher and aux targets used server data.",
+   "Corrected 'Bare with me' to 'Bear with me' and offered tighter variants.",
+   "The inherited parameter count put the policy at about 34.6M parameters, about 63% of it a frozen DINOv2-S backbone."
+  ],
+  "metrics": [
+   {
+    "label": "Policy size (inherited from parent)",
+    "value": "about 34.6M parameters",
+    "quote": "The policy is about 34.6 million parameters."
+   },
+   {
+    "label": "1v1 win rate vs easiest bots (inherited from parent)",
+    "value": "0.66 over 64 episodes",
+    "quote": "It wins about two in three 1v1 duels against the easiest bots (0.66 over 64 episodes, on the DAgger checkpoint at correct timing)."
+   }
+  ],
+  "outcome": "Completed: a minor caption review, with no code or experiment work.",
+  "why_next": ""
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3A67716cd6-e3d6-4508-b689-47b81787844a%3Adelegate-task%3Acs2rl-estimates-1",
+  "title": "Time estimates: remaining CS2RL work",
+  "date": "2026-12-06",
+  "goal": "As a read-only sub-agent, estimate the time for each remaining world-model/Stage 4 task and the critical path to a meaningful Stage 4 leaderboard on the real world model.",
+  "bullets": [
+   "Produced a task table (retrain, drift calibration, real opponents, leaderboard bug, real-model leaderboard, 64-frame fine-tune, throughput bar, hosted service, viewer gaps, Stage 3a action sensitivity) with agent, GPU and queue time.",
+   "Named the critical path as retrain, then targeted calibration, then the real-model leaderboard run.",
+   "Corrected the brief: the running calibration job had already been cancelled and its full sweep would have needed far more than its 3 h limit.",
+   "Flagged that the leaderboard would crash on de_vertigo because the test latents have no de_vertigo shards, and found the root cause of the objective-completion bug."
+  ],
+  "metrics": [
+   {
+    "label": "Critical-path estimate without 64-frame fine-tune",
+    "value": "~7.0 h (range 3.5\u201318.5 h)",
+    "quote": "**Without F (likely path):** **~7.0 h** wall-clock (**range 3.5\u201318.5 h**)."
+   },
+   {
+    "label": "Original calibration sweep duration",
+    "value": "~16\u201317 h vs 3 h limit",
+    "quote": "At 9.6 sps for `denoise=4` (13.3 min/config), its 27-config sweep + 4 side runs would have taken **~16\u201317 h**, nowhere near its 3 h limit."
+   },
+   {
+    "label": "Stage 3a action sensitivity after 32k steps",
+    "value": "+1.11% in 8 h (0.45 epoch)",
+    "quote": "32k steps (0.45 epoch) took 8h (`sacct` `2700944`) and hit +1.11%."
+   }
+  ],
+  "outcome": "Completed: the estimate was delivered to the parent thread; it is a plan, not an experiment.",
+  "why_next": ""
+ },
+ {
+  "threadId": "mcp:e50d8f1e-9f73-4378-b658-86304bdfba64",
+  "title": "Fast headless CS2-style sim for state-based RL",
+  "date": "2026-12-08",
+  "goal": "Build a fast, headless, batched CS2-style Dust2 simulator (movement, line of sight, hitscan combat) under src/cs2rl/sim/, validated against live-server traces and benchmarked in env-steps/s, to train a state-based teacher for later distillation into the pixel policy.",
+  "bullets": [
+   "The opening brief required clean-room work only (no decompiling Valve binaries); later sub-threads in this thread were given owner authorization for targeted binary and asset extraction, and the sim was built as a Rust core with a Python wrapper.",
+   "Early learned teachers trained with PPO won almost every short duel in the sim but gave poor labels on states they did not choose (fired off target, drifted after the KL anchor decayed); an acceptance script with coordinator thresholds was written and no learned teacher passed it at that point, only the scripted sim teacher.",
+   "Training throughput work: a path (route) cache made full training on the Mac 1.43x faster, and a Rust port of the scripted executor from another thread was merged.",
+   "By the end the thread had moved to option-level policies with bomb rules and a perception error model ('live eyes'); policy bp1 seed 0 replaced p7 as the live brain candidate, and the live glue was extended and tested for the bomb observation.",
+   "The live test of bp1 did not happen: both live-eval attempts failed on the Steam email code and Vast credit was nearly exhausted."
+  ],
+  "metrics": [
+   {
+    "label": "Mac training throughput without / with path cache",
+    "value": "13.7k / 19.5k env-steps/s",
+    "quote": "Clean Mac benchmark: 13.7k env-steps/s without the cache, 19.5k with it (1.43\u00d7 per training run; the step itself was 1.95\u00d7, the rest is the policy update)."
+   },
+   {
+    "label": "v8 short-duel teacher win rate vs live-fitted bot (300M env-steps)",
+    "value": "99.5% greedy, 99.4% sampled; imitation alone 81.7%",
+    "quote": "**Wins:** 99.5% greedy and 99.4% sampled against the live-fitted bot, no timeouts. Imitation alone gave 81.7%."
+   },
+   {
+    "label": "v8 labels on recorded live duels: label reduces aim error (smoke run vs full run)",
+    "value": "96.9% vs 84.5%",
+    "quote": "| Label reduces aim error | 96.9% | 84.5% |"
+   },
+   {
+    "label": "bp1 vs scripted v5 with live eyes (bomb rules)",
+    "value": "50.3 vs 29.3 (+21 points)",
+    "quote": "bp1 beats the equally blind v5 by 21 points with live eyes (50.3 against 29.3), and loses only 5 points to live eyes with the bomb rules, so I'm making bp1 seed 0 the candidate and sending the glue its extra settings next."
+   },
+   {
+    "label": "p7 vs scripted v5 (elimination rules), live eyes / perfect eyes",
+    "value": "39.7 vs 23.3 / 56.1 vs 38.6",
+    "quote": "When it finishes I'll compare bp1's margin over scripted v5 under bomb rules with p7's margin in its own elimination game: 39.7 against v5's 23.3 with live eyes, and 56.1 against 38.6 with perfect eyes."
+   },
+   {
+    "label": "Remaining Vast credit at end",
+    "value": "$0.28",
+    "quote": "Live status: both attempts at the live eval failed on the Steam email code (no answer to the code card); credit is down to $0.28, so the next live session waits for new credit."
+   }
+  ],
+  "outcome": "The simulator and an option-level sim policy (bp1) were built and wired into the live glue with passing tests, but the live evaluation of bp1 was blocked by a Steam login code and lack of rental credit, so sim-to-live transfer was not measured in this thread.",
+  "why_next": "The next live session, which would test bp1 with real perception, was left waiting on new Vast credit."
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3Af07c8d18-e04d-40c5-bef4-0f95520e685a%3Adelegate-task%3A6906d06e-161b-42d3-b6d6-f4700cb39d11",
+  "title": "CS2 targeted extraction for fast sim",
+  "date": "2026-12-08",
+  "goal": "Extract exact CS2 formulas, constants and Dust2 geometry (owner-authorized targeted inspection) for the fast simulator, marking each item OBSERVED, PARTIAL or NOT FOUND.",
+  "bullets": [
+   "The Vast box with the CS2 install timed out and a second candidate box had a mismatched SSH host key, so no CS2 binary or VPK was read.",
+   "Used public SteamDatabase GameTracking-CS2 text dumps, the awpy cache already on the Mac (Dust2 mesh) and a CS:GO convar list instead.",
+   "Weapon stats for all 85 weapons and movement convar defaults were extracted exactly; most formulas were marked INFERRED from Source SDK 2013 / CS:GO behaviour.",
+   "Hitboxes were NOT FOUND; the Dust2 mesh had no per-triangle surface tags."
+  ],
+  "metrics": [
+   {
+    "label": "Weapons extracted",
+    "value": "85 (build 2000952)",
+    "quote": "Weapons.json done (85 weapons, from weapons.vdata of build 2000952)."
+   },
+   {
+    "label": "Dust2 mesh triangles (awpy)",
+    "value": "239,917",
+    "quote": "Dust2 geometry converted (239,917 tris; all 23 scenario spawns sit 6\u201322 u above a floor)."
+   },
+   {
+    "label": "Ground movement convars",
+    "value": "friction 5.2, stopspeed 80, accelerate 5.5, maxspeed 320, step 18",
+    "quote": "Exact convars (friction 5.2, stopspeed 80, accelerate 5.5, maxspeed 320, step 18)."
+   }
+  ],
+  "outcome": "Partial: public-data results only, with hitboxes not found and most formulas inferred, because the CS2 box could not be reached; superseded by extraction round 2.",
+  "why_next": "The report said someone needed to confirm which box has /opt/cs2 before binary, map or model work could happen, which led to round 2 once the box was reachable."
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3Af07c8d18-e04d-40c5-bef4-0f95520e685a%3Adelegate-task%3A044e7162-b968-4784-b38a-f7f0e079f59b",
+  "title": "CS2 extraction round 2 (box reachable)",
+  "date": "2026-12-08",
+  "goal": "Upgrade round 1's PARTIAL / NOT FOUND / INFERRED items using the real CS2 install on the now-reachable box (owner-authorized targeted disassembly of libserver.so and asset extraction), read-only on the box.",
+  "bullets": [
+   "Copied libserver.so, the Dust2 VPK and needed archives to the Mac and read formulas by targeted disassembly (Ghidra's full analysis never finished).",
+   "Extracted the real Dust2 collision mesh with per-triangle surfaces, spawns and bombsite bounds, and 19 player hitbox capsules.",
+   "Decoded inaccuracy, recoil pattern generation, max speed / walk / crouch factors, friction, armor, hitgroup multipliers and tagging; round 1's tagging guess was wrong.",
+   "Found that the awpy mesh omits player-clip surfaces and disagrees with the real mesh on those floors.",
+   "Air movement, landing penalty, health rounding, per-shot spread seed, penetration and bot difficulty stayed partial, not found or not attempted."
+  ],
+  "metrics": [
+   {
+    "label": "Real Dust2 collision mesh",
+    "value": "435,685 triangles in 7 collision groups",
+    "quote": "Observed. 435,685 triangles in 7 collision groups; per-triangle surface and flags."
+   },
+   {
+    "label": "Hitbox capsules",
+    "value": "19",
+    "quote": "Observed: 19 capsules, identical for T and CT."
+   },
+   {
+    "label": "awpy vs real mesh disagreement on player-clip floors",
+    "value": "270 of 320 probes",
+    "quote": "On those floors it disagreed with the real mesh in 270 of 320 random probes, so a sim on the awpy mesh walks on different surfaces there."
+   },
+   {
+    "label": "Hitgroup multipliers",
+    "value": "stomach x1.25, legs x0.75, chest/neck/arms x1",
+    "quote": "Hitgroup multipliers are observed via the jump table: head \u00d7HeadshotMult, stomach \u00d71.25, legs \u00d70.75, chest/neck/arms \u00d71."
+   },
+   {
+    "label": "Tagging velocity-modifier recovery",
+    "value": "+0.4/s",
+    "quote": "Velocity-modifier recovery is +0.4/s, on ground only, capped at 1."
+   }
+  ],
+  "outcome": "Completed with most combat and movement items observed from the real binary and data files; some items remained partial or not found.",
+  "why_next": ""
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3Af07c8d18-e04d-40c5-bef4-0f95520e685a%3Adelegate-task%3A9e05ab13-219c-4603-b2ba-e22909e1e362",
+  "title": "Combat module v2 from extracted formulas",
+  "date": "2026-12-08",
+  "goal": "Rewrite the sim's Rust combat.rs (weapons, damage, hitboxes, recoil, inaccuracy, tagging) from guessed formulas to the round-2 extracted formulas and data, behind a fixed public API.",
+  "bullets": [
+   "Baked the 19 extracted hitbox capsules and weapon values into combat.rs as constants and implemented the recoil table generator, punch dynamics, inaccuracy, armor and tagging.",
+   "Simulated 30-shot sprays match the extracted reference within the agreed tolerances for AK-47, M4A4 and M4A1-S.",
+   "The whole crate's tests pass and the file type-checks against the new env.rs written in parallel.",
+   "Remaining unknowns were listed: health float-to-int rounding, kick sub-tick anchor, per-shot spread seed, and whether armor applies (ShouldArmorApply)."
+  ],
+  "metrics": [
+   {
+    "label": "Crate tests",
+    "value": "57 passed, 3 ignored, 18 combat tests",
+    "quote": "`rust/cs2sim_core/src/combat.rs` is replaced with the extracted model and copied back; `cargo test --no-default-features --release` passes for the whole crate in the scratch copy (57 passed, 3 ignored in movement/world, 18 combat tests)."
+   },
+   {
+    "label": "AK-47 spray worst deviation from reference",
+    "value": "0.0790 deg over 30 shots",
+    "quote": "weapon_ak47: worst deviation from JSON: shots 2-6 0.0470, all 30 0.0790, shot 30 0.0477 deg"
+   },
+   {
+    "label": "AK first-shot hit rate at 1000 units",
+    "value": "standing 1, running 0.09",
+    "quote": "AK first-shot hit rate at 1000 units: standing 1, running 0.09 (4000 trials each)"
+   }
+  ],
+  "outcome": "Completed: combat.rs now uses the extracted model and all crate tests pass.",
+  "why_next": ""
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3Ad38e7ef5-fda6-4580-96bc-e902feffa910%3Adelegate-task%3A51a64b30-6eb0-49fb-b4f5-7ba4d16faef3",
+  "title": "Human prior for the sim teacher: converter, dataset, BC",
+  "date": "2026-12-09",
+  "goal": "Convert the 40 Dust2 matches of 64 Hz human game states into the simulator's human-legal observation with 16 Hz action labels, check label timing and visibility, and train a set-encoder behaviour-cloning policy compared against a 'hold W' baseline.",
+  "bullets": [
+   "Built the converter and dataset (8,811,178 samples, split by match into train and held-out) with tests; view-angle labels line up exactly with the state.",
+   "The sim's line-of-sight rule agreed with dataset visibility annotations on 99.81% of pairs without smoke; smoke cases were worse, which is why a smoke mask was added.",
+   "Trained a 1.0M-parameter BC policy; it barely beat 'hold W' and did not beat 'repeat previous action' on turning or firing.",
+   "In closed-loop duels against the sim bot the policy lost almost every round."
+  ],
+  "metrics": [
+   {
+    "label": "Dataset size",
+    "value": "8,811,178 samples (804 rounds)",
+    "quote": "804 rounds, 1,183,124 steps, 8,811,178 samples: train 5,723,697 (25 matches), held-out 3,087,481 (15)."
+   },
+   {
+    "label": "Label timing error",
+    "value": "0.0 deg",
+    "quote": "Max |label \u2212 wrap(state[t+4] \u2212 state[t])| is 0.0\u00b0 for yaw and pitch over 8,811,178 steps."
+   },
+   {
+    "label": "Visibility agreement, no smoke, line of sight",
+    "value": "99.81%",
+    "quote": "| No smoke, line of sight, no cone | 912,441 | 324 | 1,393 | 99.81% |"
+   },
+   {
+    "label": "Held-out yaw MAE greedy: policy / hold W / repeat previous",
+    "value": "1.945 / 1.972 / 1.714 deg (all steps)",
+    "quote": "| Yaw MAE \u00b0, greedy | 1.945 / 2.231 | 1.972 / 2.259 | 1.714 / 2.161 |"
+   },
+   {
+    "label": "Fire F1: policy / hold W / repeat previous",
+    "value": "0.396 / 0 / 0.860 (all steps)",
+    "quote": "| Fire F1 | 0.396 / 0.546 | 0 | 0.860 / 0.827 |"
+   },
+   {
+    "label": "Closed-loop sampled win / loss",
+    "value": "8.7% / 91.3%",
+    "quote": "| Sampled | 8.7% / 91.3% / 0% | 53 | 84% | 9.2\u00b0 |"
+   }
+  ],
+  "outcome": "Completed as specified, but the resulting BC policy was weak: it did not beat repeat-previous on turning or firing and won few closed-loop duels.",
+  "why_next": "The weak single-observation result led to human prior v1, which added an observation history (the v1 brief cites v0's diagnosis that one state carries little about the next mouse movement)."
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3Ad38e7ef5-fda6-4580-96bc-e902feffa910%3Adelegate-task%3A692e0c77-dee7-4b63-9a9f-22b38ac3583f",
+  "title": "Human prior v1: observation history and combat yardstick",
+  "date": "2026-12-09",
+  "goal": "Train a BC policy that sees a history of past observations (never past actions) and judge v0 and v1 on a combat-focused yardstick, offline on held-out matches and in closed loop against the sim bot.",
+  "bullets": [
+   "Built a history input (9 time slots with masking of absent slots) on top of the per-step set encoder; the model had about 1.84M parameters.",
+   "v1 imitated held-out humans much better than v0, beating repeat-previous on turn error.",
+   "In closed loop, v1 under greedy decoding never turned or fired and won 0%; under mean-decoded aim it won less than v0.",
+   "An ablation without explicit view-change features imitated worse but did fire and won 15.0% mean-decoded, still below v0.",
+   "The aim yardstick separated policies poorly, since human labels themselves reduce the angle to a visible enemy on only about 41% of steps."
+  ],
+  "metrics": [
+   {
+    "label": "v1 parameters",
+    "value": "1.84M",
+    "quote": "Model and history buffer are in and shape-checked (1.84M parameters); next the yardstick module, trainer and tests."
+   },
+   {
+    "label": "Held-out yaw MAE and fire F1",
+    "value": "v1 1.06 deg vs repeat-previous 1.71 deg; fire F1 0.40 to 0.56",
+    "quote": "**Held-out imitation:** v1 beats \"repeat previous\" on turn error (yaw MAE 1.06\u00b0 vs 1.71\u00b0; v0 was 1.95\u00b0), and fire F1 rises from 0.40 to 0.56."
+   },
+   {
+    "label": "Closed-loop mean-decoded win rate",
+    "value": "v1 10.7%, v0 18.9%",
+    "quote": "**Closed loop, mean-decoded aim:** v1 wins 10.7% \u00b1 0.7, v0 18.9% \u00b1 0.9."
+   },
+   {
+    "label": "Ablation without view-change features",
+    "value": "15.0% mean-decoded win",
+    "quote": "It imitates worse (yaw MAE 1.55\u00b0) but does fire greedy and wins 15.0% mean-decoded, still below v0's 18.9%."
+   }
+  ],
+  "outcome": "Failed its purpose: v1 was not a usable initialisation for an RL teacher, because better offline imitation did not carry over to closed-loop fighting.",
+  "why_next": "This led to the bounded recipe experiments in 'Human BC recipes that fight in closed loop', whose brief cites v0 and v1's closed-loop numbers."
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3Ad38e7ef5-fda6-4580-96bc-e902feffa910%3Adelegate-task%3A5367b4a9-fc73-47dd-9d09-17d2918806be",
+  "title": "Human BC recipes that fight in closed loop (state-based lab)",
+  "date": "2026-12-09",
+  "goal": "Use the fast state-based sim as a cheap lab to test four one-change BC recipes (target horizon, outcome filtering/weighting, onset weighting, and a combination) and say whether any makes human imitation win a clear majority of closed-loop duels.",
+  "bullets": [
+   "Used v0 (single observation) as the base, retrained under one shared protocol; 2,048 episodes per evaluated row.",
+   "Outcome weighting (upweighting human steps that led to damage or a kill without dying soon after) gave the best mean-decoded win rate and replicated on a second seed.",
+   "Predicting the view change over 4 or 8 future steps also roughly doubled the base win rate; onset weighting was the only change that made greedy decoding fight.",
+   "Combining horizon and outcome weighting was not additive; the winning policies won by standing and shooting, with turn sizes far below human flicks.",
+   "The majority result held only under mean decoding, against one bot, with nothing run in the live game."
+  ],
+  "metrics": [
+   {
+    "label": "Outcome weighting, mean-decoded win rate",
+    "value": "55.7% (seed 0), 60.1% (seed 1), 62-65% with lower fire threshold",
+    "quote": "**Yes, narrowly: outcome weighting with mean-decoded aim wins 55.7% \u00b1 1.1 of the duels (60.1% \u00b1 1.1 on a second training seed), and 62\u201365% with the fire threshold lowered to 0.2\u20130.4.**"
+   },
+   {
+    "label": "Base and scripted teacher win rates",
+    "value": "23.2% and 86.8%",
+    "quote": "The base wins 23.2% \u00b1 0.9 with the same decoder and the scripted teacher 86.8% \u00b1 0.7."
+   },
+   {
+    "label": "Outcome-weighted policy under other decoders",
+    "value": "0% greedy, 12.7% sampled",
+    "quote": "The majority holds only under mean decoding: the same policy wins 0% greedy and 12.7% sampled."
+   },
+   {
+    "label": "Horizon gain over base",
+    "value": "h4 +27 points, h8 +22 points",
+    "quote": "**Horizon:** h4 is +27 points (+19 SE) and h8 +22 (+15 SE)."
+   },
+   {
+    "label": "Outcome filter coverage",
+    "value": "71,717 of 4,400,347 fit targets (1.63%)",
+    "quote": "The filter keeps 71,717 of 4,400,347 fit targets (1.63%): gun damage or a kill on an enemy within 1.5 s, and no death within 3 s unless the ego kills first."
+   },
+   {
+    "label": "Onset weighting, greedy win rate",
+    "value": "21.0%",
+    "quote": "**Onset:** \u221211 (\u22128 SE) under mean decoding, but it is the only single change that makes greedy fight (21.0%, +23 SE)."
+   }
+  ],
+  "outcome": "Narrow yes: outcome-weighted BC with mean-decoded aim won a majority of sim duels, but only under that decoder, with one or two seeds, against one bot, and untested live.",
+  "why_next": "The brief states that whatever recipe worked in this state-based lab would be adopted for the pixel imitation runs."
+ },
+ {
+  "threadId": "mcp:301b5ee4-37ea-4624-95f9-955f876321a2",
+  "title": "Scale human-data pretraining with CounterStrike-10K (Dust II)",
+  "date": "2026-12-09",
+  "goal": "Find out whether pretraining the pixel policy on far more human Dust II data (CounterStrike-10K release) makes it play better, and if so scale it up.",
+  "bullets": [
+   "The coordinator corrected the brief early: the existing pretraining shards held only 8.9 POV-hours across 8 maps (1.1 h of Dust II), so a cheaper arm B (all Dust II in the 1K release) was added before arm C (plus about 1,000 h of 10K).",
+   "Started on Gemini; Claude later picked up the unfinished work. At equal steps, arm B (123 h) beat arm A (9 h) on offline fighting measures and was worse on movement keys, with one seed per arm; the live A/B was handed to the main thread.",
+   "Made Unity training faster by decoding only the needed 1 s clip, raising GPU utilisation to 97%.",
+   "The thread then moved to perception training, building cs2.c (a clean-room CUDA CS2 engine) on Unity, and synthetic perception data from cs2.c.",
+   "At the end it regenerated the full cs2.c synthetic perception set on the Mac with the Metal build, matching the Unity CUDA set almost exactly and running faster (about 1,100 vs about 245 frames/s)."
+  ],
+  "metrics": [
+   {
+    "label": "10K release size",
+    "value": "9,823.97 POV-hours, 497,500 clips",
+    "quote": "The dataset `ArnieRamesh/CounterStrike-Dataset` on Hugging Face now has a `10k` release that is Dust II only: 9,823.97 POV-hours, 497,500 clips (one clip = one POV of one round, all 10 POVs per round), 1280\u00d7720 @ 32 fps H.264, no HUD, viewmodel on."
+   },
+   {
+    "label": "Original pretraining shards",
+    "value": "8.9 POV-hours, 1.1 h Dust II",
+    "quote": "Train is 32,000 one-second clips (16 frames @ 16 Hz, 448\u00d7252, single POV) = 8.9 POV-hours across 8 maps, only 1.1 POV-hours of Dust II."
+   },
+   {
+    "label": "Angle to enemy reduced, A (9 h) vs B (123 h)",
+    "value": "44.9 vs 53.2 (+8.3, 2.2 SE)",
+    "quote": "| Angle to enemy reduced | 44.9 \u00b1 2.5 | 53.2 \u00b1 2.7 | +8.3 (2.2 SE) |"
+   },
+   {
+    "label": "Duel fire F1, A vs B",
+    "value": "60.3 vs 66.5 (+6.2, 2.6 SE)",
+    "quote": "| Duel fire F1 | 60.3 \u00b1 1.9 | 66.5 \u00b1 1.4 | +6.2 (2.6 SE) |"
+   },
+   {
+    "label": "Movement keys F1, A vs B",
+    "value": "68.2 vs 63.2 (-5.0, 5.4 SE)",
+    "quote": "| Movement keys (WASD) F1 | 68.2 \u00b1 0.7 | 63.2 \u00b1 0.6 | \u22125.0 (5.4 SE) |"
+   },
+   {
+    "label": "A/B evaluation size",
+    "value": "640 held-out windows (80,632 frames)",
+    "quote": "These come from 640 held-out windows (80,632 frames)."
+   },
+   {
+    "label": "Perception v1 recall at step 4,000",
+    "value": "20% vs v0 6%",
+    "quote": "At step 4,000 it finds 20% of validation enemies at threshold 0.4, against 6% for v0 at the same point."
+   },
+   {
+    "label": "Metal synthetic perception set",
+    "value": "15,360 windows, 1.97M frames, 8.1 GB",
+    "quote": "**The set:** 15,360 windows, 1.97M frames, 8.1 GB, in `checkpoints/metal_p0003_synth/cs2c_dust2_scen/`, merged into one training set."
+   },
+   {
+    "label": "Synthetic generation speed, Mac Metal vs Unity",
+    "value": "about 1,100 vs about 245 frames/s",
+    "quote": "It took about 30 minutes at roughly 1,100 frames/s, against about 245 on Unity's GPUs."
+   }
+  ],
+  "outcome": "Not finished: the scaling question got an offline signal (B beat A on fighting, lost on movement, one seed) but the live A/B result was not in the pages read, and the thread ended blocked on Unity maintenance (real Dust II data unavailable until 18 December) and on rental budget for a live session.",
+  "why_next": "The thread says mixed real plus synthetic perception training waits for the real Dust II data on Unity after 18 December, and live perception adaptation waits for the next live fleet session."
+ },
+ {
+  "threadId": "mcp:5b88d150-6e55-42cb-95ac-7a45cfd2647d",
+  "title": "Port scripted executor to Rust for faster sim training",
+  "date": "2026-12-10",
+  "goal": "Move the per-step Python scripted executor and option-to-action logic of the fast sim into the Rust core with identical actions, measure before/after rollout speed at 4096 envs, and expose it behind an opt-in training flag.",
+  "bullets": [
+   "Ported the scripted executor and option path to Rust; equivalence tests against the Python reference pass, and existing determinism tests still pass.",
+   "Merged the sim thread's route cache; a parity script showed bit-for-bit identical rollouts with the cache.",
+   "Speed pass: route cache on, league opponent models on CPU and distribution argument checks off, giving about 6x the Python path at 4096 envs.",
+   "Stopped when the next optimization candidate was under 10% of the step; remaining time is inside the sim core (A* misses, sight rays, movement traces)."
+  ],
+  "metrics": [
+   {
+    "label": "Rollout throughput at 4096 envs: Python / Rust / Rust + all flags (this session)",
+    "value": "about 5.8-6.3k / 16.0-16.7k / 34.7-46.2k env-steps/s",
+    "quote": "| 4096 | ~9.2k \u2192 5.9k / 5.8k / 6.3k | ~22.0k \u2192 16.7k / 16.0k / 16.5k | 34.7k / 37.0k / 46.2k |"
+   },
+   {
+    "label": "Overall speedup",
+    "value": "about 6x Python, 2.3x first Rust version",
+    "quote": "The final configuration runs about 6\u00d7 the Python path at 4096 envs and 2.3\u00d7 the previous Rust path, though cross-table comparisons understate it since load is higher now."
+   },
+   {
+    "label": "8-update training run, all flags vs plain",
+    "value": "17.7 s vs 50.2 s",
+    "quote": "With all three flags the eight updates took 17.7 s versus 50.2 s plain, though load was about 37 versus 55, so part of the gap is load."
+   },
+   {
+    "label": "Route-cache parity check",
+    "value": "600 steps x 2048 envs, bit for bit",
+    "quote": "OK at the defaults, 600 steps \u00d7 2048 envs, 2,341 episodes, bit for bit; it reported 1.73\u00d7 faster steps with the cache."
+   }
+  ],
+  "outcome": "Completed: the Rust executor matches the Python actions in tests and roughly 6x faster rollouts were measured; runs with the flag diverge from Python runs only in random-number order once league snapshots are sampled.",
+  "why_next": "The branch was handed to the fast-sim thread to merge and use for its next training seeds."
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3Ae5b236d1-bff5-45ac-8796-e2e15de6bf27%3Adelegate-task%3A38744f15-9a26-485f-bd80-718866fce9ff",
+  "title": "cs2.c asset export pipeline (de_dust2) on Unity",
+  "date": "2026-12-12",
+  "goal": "Produce a working cs2.c de_dust2 map and model pack on Unity from real CS2 files, render frames with players and the viewmodel, and commit a sample PNG plus reproducible export steps.",
+  "bullets": [
+   "Exported the map, physics, entities, nav mesh, lightmaps, sky, CT/T agents with 75 animation clips and 52 weapons using the stock Source 2 Viewer CLI (ValveResourceFormat 21.2) without installing anything.",
+   "Wrote converters to cs2.c's raw formats; all map_compiler and model checks passed, and test_assets passed on an L40S.",
+   "Rendered at 448x252, FOV 106.26 degrees, HUD off, with players and the AK viewmodel visible; committed EXPORT.md and a sample frame.",
+   "Listed fidelity guesses: lightmaps downsampled from 8192 to 2048, missing 3D skybox, cs2.c's own green crosshair."
+  ],
+  "metrics": [
+   {
+    "label": "Compiled map size",
+    "value": "1.08 GB",
+    "quote": "**Map:** `$WS/cs2c_assets/cache/de_dust2.cs2map` (1.08 GB)."
+   },
+   {
+    "label": "Model pack",
+    "value": "2.0 GB, 492 models, 589 checks pass",
+    "quote": "**Models:** `cs2_models.cs2mdl` (2.0 GB, 492 models). All 589 pose and attachment checks pass."
+   },
+   {
+    "label": "Render visibility check",
+    "value": "players in 13 of 16 envs, viewmodel in 16 of 16",
+    "quote": "Players are visible in 13 of 16 envs and the viewmodel in all 16, counted by diffing renders with each one switched off."
+   },
+   {
+    "label": "cs2_bench on de_dust2 at 64x64",
+    "value": "native 78k frames/s, CUDA fast 215k frames/s",
+    "quote": "`cs2_bench` on de_dust2 at 64\u00d764: native 78k frames/s, CUDA fast 215k frames/s."
+   },
+   {
+    "label": "Compute used",
+    "value": "about 0.9 CPU-hours and 43 s on one L40S",
+    "quote": "**Compute used:** about 0.9 CPU-hours across a handful of short CPU jobs, and 43 seconds on one L40S (about 0.01 GPU-hours)."
+   }
+  ],
+  "outcome": "Completed: cs2.c loads the real de_dust2 map and model pack on a Unity GPU and renders frames; the export steps and a sample frame were pushed to main (a duplicate thread with the same title is marked failed).",
+  "why_next": "The thread names the next step as the data thread's comparison of cs2.c movement and recoil against saved live logs."
+ },
+ {
+  "threadId": "thread:subagent:462307071575adbd",
+  "title": "cs2.c movement/recoil fidelity check",
+  "date": "2026-12-12",
+  "goal": "Measure how closely cs2.c matches real CS2 on movement and recoil against saved live CS2 logs, comparable with the Rust sim's own live validation.",
+  "bullets": [
+   "Rebuilt the Rust sim's live movement windows exactly and replayed them in cs2.c on one L40S job; the agent was cut off once by an API error and resumed.",
+   "Movement replay errors were similar in size to the Rust sim's and top speeds matched exactly; walk/duck windows were the weak spot and worst-case errors were larger than the Rust sim's.",
+   "Full-auto spray patterns (relative to the first shot) matched live about as closely as the exact Valve table model; the patched 1.75 bullet punch scale was confirmed.",
+   "An unexplained absolute offset of about 1 degree remained: live first shots land about 1 degree high, cs2.c's at 0."
+  ],
+  "metrics": [
+   {
+    "label": "Movement windows",
+    "value": "113 train, 144 held-out",
+    "quote": "I rebuilt the same windows: 113 train, 144 held-out, which matches the Rust report exactly."
+   },
+   {
+    "label": "Held-out position error at 1 s, cs2.c vs Rust sim (median / p90 / max, game units)",
+    "value": "0.51 / 3.10 / 12.43 vs 0.77 / 2.30 / 5.28",
+    "quote": "| 16 steps (1 s) | 0.51 / 3.10 / 12.43 | 0.77 / 2.30 / 5.28 |"
+   },
+   {
+    "label": "Top speeds",
+    "value": "215 AK-47, 225 M4A4, 73.1 walk/duck",
+    "quote": "**Top speeds match exactly:** 215 AK-47, 225 M4A4, 73.1 walk/duck."
+   },
+   {
+    "label": "Spray pattern error vs live, shots 1-30",
+    "value": "AK-47 0.35 deg, M4A4 0.28 deg",
+    "quote": "| cs2.c vs live | 0.31 / 0.33 / 0.35 (max 0.71) | 0.22 / 0.30 / 0.28 (max 0.71) |"
+   },
+   {
+    "label": "Refitted bullet punch scale",
+    "value": "1.747 (AK-47), 1.702 (M4A4)",
+    "quote": "Refitting the scale on cs2.c's punch gives 1.747 (AK-47) and 1.702 (M4A4)."
+   },
+   {
+    "label": "Absolute aim offset vs live",
+    "value": "about 1.0 deg",
+    "quote": "Measured against the eye angles rather than the first shot, the error is about 1.0\u00b0 for both guns."
+   }
+  ],
+  "outcome": "Completed: cs2.c holds up against live CS2 on movement and recoil, with a weak spot on walk/duck and an unexplained 1 degree absolute recoil offset.",
+  "why_next": ""
+ },
+ {
+  "threadId": "mcp:3d645e73-7ea0-4b68-a0af-472035ae70f1",
+  "title": "StrikeBench v1: Tactical Brain LLM Benchmark",
+  "date": "2026-12-13",
+  "goal": "Build a Dust II benchmark where an event-driven LLM 'tactical brain' issues structured orders while the existing scripted 16 Hz controller handles aim and movement in the Rust fast-sim.",
+  "bullets": [
+   "Built src/cs2rl/strikebench: a 24-zone Dust II callout map, structured tactical orders (move_to, hold_angle, push_and_clear, plant/defuse, say), a fog-of-war-safe text briefing from legal observations, event triggers, and a 16 Hz action executor.",
+   "Added local baselines (mock, scripted_default, aggressive, cautious), OpenAI/Anthropic/Gemini backends with token/cost accounting, 6 bomb scenarios with side swaps, and JSON replay export.",
+   "On follow-up requests, extracted apple.com and artificialanalysis.ai design canvases and built a web UI with a 2D radar replay inspector, then a WebGL2 3D Orbit/POV view from the Dust II collision mesh, served over Tailscale.",
+   "User asked for real game renderings; the agent proposed a WebFS Source 2 renderer and logged it as a TODO waiting on Astra quota.",
+   "Ran on gemini-4-neon; UX polish was delegated to a Fable 5.2 subagent."
+  ],
+  "metrics": [
+   {
+    "label": "Dust II callout zones",
+    "value": "24",
+    "quote": "24 standard Dust II zones"
+   },
+   {
+    "label": "Initial tests passed",
+    "value": "9/9",
+    "quote": "**Unit & Integration Tests:** `uv run pytest tests/test_strikebench.py -v` passed (9/9) covering navmesh callout reachability, order parsing, fog-of-war legality, tactical verb execution (`walk`, `hold_angle`, `hold_fire`), full bomb plant + defuse flow, event triggers, and end-to-end benchmark + replay export."
+   },
+   {
+    "label": "scripted_default vs aggressive, 12 rounds: win rate",
+    "value": "41.7%",
+    "quote": "**Full CLI Run:** `uv run python -m cs2rl.strikebench --candidate scripted_default --opponent aggressive --seeds 0` completed all 12 side-swapped rounds (41.7% win rate, 7 bomb plants, 3 defuses, 1 explosion, +8.7 dmg diff/round, 22.5 decisions/round, 223 radio messages)."
+   },
+   {
+    "label": "Bomb scenarios",
+    "value": "6",
+    "quote": "6 multi-player bomb scenarios (`sb_2v2_a_execute`, `sb_2v2_b_execute`, `sb_2v2_full_bomb`, `sb_3v3_a_retake`, `sb_3v3_b_retake`, `sb_3v3_full_bomb`) with side swaps."
+   },
+   {
+    "label": "Gzipped Dust II mesh served to 3D view",
+    "value": "3.0 MB",
+    "quote": "`/api/mesh` is verified live (`HTTP 200`, 3.0 MB gzipped)."
+   }
+  ],
+  "outcome": "Completed: a working text-sim tactical LLM benchmark with CLI, replays and a 2D/3D web inspector; no real LLM model was benchmarked in this thread.",
+  "why_next": "The user's request for real CS2 renderings was recorded as a TODO for a browser renderer, pointing toward real 3D rendering of StrikeBench replays."
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3Aceff67cc-50b5-4818-97c5-f448a4a53625%3Adelegate-task%3Ab0740428-7730-4e9e-b408-8e5c34088dc1",
+  "title": "StrikeBench UX & design-language polish (Fable 5.2 low)",
+  "date": "2026-12-13",
+  "goal": "Polish the StrikeBench v1 web UI for usability and tactile feel while following the extracted apple.com and artificialanalysis.ai design canvases.",
+  "bullets": [
+   "Added one-click presets, friendly scenario labels, a custom provider:model LLM field with validation, and a live job progress bar backed by new /api/jobs fields.",
+   "Added a scrubber with event tick markers, keyboard shortcuts, a playhead-synced decision/radio timeline, an empty state with a demo button, and chart tooltips.",
+   "HTML-escaped LLM radio and order text before rendering.",
+   "Checked the page end to end in headless Chrome; two late CSS/text tweaks were only re-checked by tests and lint. Nothing was committed."
+  ],
+  "metrics": [
+   {
+    "label": "Tests passing after polish",
+    "value": "10",
+    "quote": "`uv run pytest tests/test_strikebench.py -q` passes (10 tests) and `ruff check` is clean."
+   }
+  ],
+  "outcome": "Completed; changes left uncommitted on t3/strikebench-v1 for the parent thread, which restarted the server with them.",
+  "why_next": ""
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3A086c0041-32cc-43f0-b5e5-da400f21698c%3Adelegate-task%3A9f3a4695-745a-4dae-ba40-61e277f46e2b",
+  "title": "cs2.c-metal Phase 1-3 Metal architecture spec",
+  "date": "2026-12-14",
+  "goal": "Produce a read-only, implementation-ready blueprint for porting the CUDA cs2.c renderer and C ABI to Apple Silicon Metal (Phases 1-3).",
+  "bullets": [
+   "Measured host struct sizes with clang and flagged layout hazards (float3 alignment, int-in-float reads, host-only pointer structs that must never reach a shader).",
+   "Wrote a buffer/texture/sampler binding table for raytracer.metal and a CUDA-to-MSL translation table.",
+   "Recommended a two-kernel design (prep_envs per env, render_pixels per pixel) instead of porting either the CUDA single-kernel or wavefront path as-is.",
+   "Specified a unified-memory ABI with cs2_wm_alloc_shared/free_shared for zero-copy PyTorch buffers.",
+   "Later corrected itself: the asset search never finished, so whether map assets existed was unknown, not absent."
+  ],
+  "metrics": [
+   {
+    "label": "CS2EnvState stride (bytes)",
+    "value": "4220",
+    "quote": "Stride 4220 is not a multiple of 16."
+   },
+   {
+    "label": "Metal texture2d_array slice limit",
+    "value": "2048",
+    "quote": "**Layer limit.** `texture2d_array` allows at most 2048 slices."
+   }
+  ],
+  "outcome": "Completed as a design document (docs/METAL_DESIGN.md is referenced by later phases); MSL behaviour claims were marked unverified.",
+  "why_next": "The spec says to treat the wavefront split as a Phase 4 experiment once M5 numbers exist, and it set the two-kernel design and shared-buffer ABI used by Phases 1b and 3."
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3A086c0041-32cc-43f0-b5e5-da400f21698c%3Adelegate-task%3A060161e7-094e-4eae-9562-7134127fb953",
+  "title": "cs2.c-metal Phase 0: macOS CPU build & test_game",
+  "date": "2026-12-14",
+  "goal": "Get the cs2.c asset compilers, CPU game sim (with GCD multithreading), host loader and test_game building and passing natively on macOS arm64 without touching CUDA files.",
+  "bullets": [
+   "Added CUDA compat shims, a CPU sim implementing the sim.h ABI plus GCD-parallel *_mt functions, and Makefile.metal.",
+   "Generated a C++ version of the 1,805-line test_game.cu with sed rather than hand-porting it.",
+   "Parity checks only compare serial CPU against parallel CPU; no GPU parity was possible yet.",
+   "libomp was not installed, so the asset compilers built single-threaded and were not run on real assets."
+  ],
+  "metrics": [
+   {
+    "label": "test_game checks",
+    "value": "131/131",
+    "quote": "`test_game` passes 100% on macOS arm64: 126/126 upstream checks, plus 5 benchmark parity checks, so 131/131 in total."
+   },
+   {
+    "label": "CPU throughput at 65,536 envs, mode 0",
+    "value": "10.6M env-steps/s",
+    "quote": "With 65,536 envs the upstream benchmark reaches 10.6M env-steps/s in mode 0, 1.34M in mode 2 and 8.9M in mode 4."
+   },
+   {
+    "label": "Build warnings",
+    "value": "0",
+    "quote": "A clean `make -f Makefile.metal compilers test_game loader` gives 0 warnings under `-Wall -Wextra -Werror`."
+   }
+  ],
+  "outcome": "Completed and committed on metal-port as a62f4a5 (not pushed).",
+  "why_next": "The thread says real CPU-vs-Metal parity has to wait for Phase 1."
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3A086c0041-32cc-43f0-b5e5-da400f21698c%3Adelegate-task%3A9d8322b9-d6af-4cff-933a-f16c79a719a4",
+  "title": "cs2.c-metal Phase 1b: Metal host & synthetic render test",
+  "date": "2026-12-14",
+  "goal": "Build the Objective-C++ Metal host layer and a GPU render test plus FPS benchmark on a synthetic arena scene.",
+  "bullets": [
+   "Wrote MetalContext: runtime shader compilation, prep_envs and render_pixels pipelines, shared buffers, chunked dispatch, and a mip-chain builder ready for Phase 2.",
+   "Built a 118-triangle synthetic arena and checked GPU depth against a CPU brute-force ray tracer on every pixel, plus sky colour, camera and stepping checks.",
+   "Found that the sim subtracts delta_yaw (positive turns right) and fixed the test expectation, not the sim.",
+   "Benchmarked throughput, noting the tiny scene means Dust II will be much slower."
+  ],
+  "metrics": [
+   {
+    "label": "test_renderer checks",
+    "value": "27/27",
+    "quote": "`./out/bin/test_renderer` passes 27 of 27 checks."
+   },
+   {
+    "label": "Depth mismatches vs CPU tracer",
+    "value": "0 of 903,168 pixels",
+    "quote": "The 8 reset envs mismatch on 0 of 903,168 pixels; the largest relative error is 4.88e-4, which is fp16 rounding."
+   },
+   {
+    "label": "448x252, N=128 synthetic FPS",
+    "value": "61,795",
+    "quote": "| 448\u00d7252 | 128 | 2.071 | 61,795 |"
+   },
+   {
+    "label": "Shader compile time",
+    "value": "about 265 ms",
+    "quote": "The shaders compile in about 265 ms, and both pipelines allow 1024 threads per threadgroup with a SIMD width of 32."
+   }
+  ],
+  "outcome": "Completed and committed on metal-port as 9a59233 (not pushed).",
+  "why_next": "The thread notes two host functions (mip builder and metal_build_params) are ready for Phase 2."
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3A086c0041-32cc-43f0-b5e5-da400f21698c%3Adelegate-task%3A76f748fe-b646-4631-9dda-7d962422917c",
+  "title": "cs2.c-metal Phase 2b: Bake Dust II assets on Mac",
+  "date": "2026-12-14",
+  "goal": "Bake real de_dust2.cs2map and cs2_models.cs2mdl on the Mac from local CS2 VPKs and verify they load and fit Metal's texture-array limits.",
+  "bullets": [
+   "Downloaded Source2Viewer-CLI 21.2 for macOS arm64 and exported the map and models from the local CS2 install.",
+   "assemble_map.sh does not run as-is on macOS (BSD mv, no -fopenmp), so its steps were run by hand; the script was left unchanged.",
+   "Both packs loaded through cs2.c's own host loaders, and header counts matched the earlier Unity cluster bake.",
+   "Nothing was rendered; the checks only prove the files load."
+  ],
+  "metrics": [
+   {
+    "label": "de_dust2.cs2map size",
+    "value": "1,134,330,368 bytes",
+    "quote": "1,134,330,368 bytes (1081.8 MB). Magic `CS2M`, v3."
+   },
+   {
+    "label": "Visual triangles in map",
+    "value": "4.54 M",
+    "quote": "4.54 M visual triangles, 693 materials, 243 albedo and 190 PBR layers."
+   },
+   {
+    "label": "Lightmap coverage",
+    "value": "99.12%",
+    "quote": "Lightmap coverage came out at 99.12%, the same as on Unity."
+   },
+   {
+    "label": "Bake times",
+    "value": "10.6 s map, 19.6 s models",
+    "quote": "**Bake:** the compilers ran single-threaded with no libomp: map_compiler took 10.6 s and model_compiler 19.6 s."
+   }
+  ],
+  "outcome": "Completed: both asset packs baked and verified to load, with all texture arrays far under 2048 slices.",
+  "why_next": ""
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3A42bf915f-900f-4234-8f3a-77b8c7355b01%3Adelegate-task%3A9e64e801-ea7a-47f7-acd3-24ae6e7534f4",
+  "title": "cs2.c-metal Phase 2c: Review Astra shader, Dust II loader & 1080p bench",
+  "date": "2026-12-14",
+  "goal": "Review the Astra-written Dust II Metal shader against the CUDA code, wire real Dust II loading into MetalContext, and render and benchmark it at 448x252 and 1080p.",
+  "bullets": [
+   "Found and fixed three issues in Astra's shader: missing AWP scope and crosshair overlays, holstered back weapons casting no sun shadows, and a wrong format comment.",
+   "Extended the host to upload all world and model geometry, 492 model refs, texture arrays, lightmaps, sky and samplers, with 1x1 placeholders so the synthetic test stayed green.",
+   "Rendered Dust II frames with players, viewmodel and sun shadows and inspected them visually; one decal shows speckle at grazing angles.",
+   "Pixel-level parity with CUDA was not checked because no CUDA reference image or GPU was available."
+  ],
+  "metrics": [
+   {
+    "label": "Test suites",
+    "value": "131/131, 27/27, 32/32",
+    "quote": "`make -f Makefile.metal test test_dust2` builds with no warnings under `-Werror`, and all suites pass: test_game 131/131, test_renderer 27/27, test_dust2 32/32."
+   },
+   {
+    "label": "Dust II 1080p FPS, N=4",
+    "value": "554",
+    "quote": "| 1920\u00d71080 | 4 | 7.22 | 554 | 1,148 |"
+   },
+   {
+    "label": "Dust II 448x252 FPS, N=128",
+    "value": "7,317",
+    "quote": "| 448\u00d7252 | 128 | 17.49 | 7,317 | 826 |"
+   },
+   {
+    "label": "Slowdown vs synthetic arena",
+    "value": "about 6x",
+    "quote": "At 448\u00d7252 that is about 6\u00d7 slower than the synthetic arena (about 45k FPS), which is expected with real geometry, players and textures."
+   }
+  ],
+  "outcome": "Completed: real Dust II loads and renders on Metal; committed on metal-port as a9dfd84 (not pushed).",
+  "why_next": ""
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3A42bf915f-900f-4234-8f3a-77b8c7355b01%3Adelegate-task%3A721292aa-0609-4a2a-bf93-576703ff6ea2",
+  "title": "cs2.c-metal Phase 3: libcs2.dylib C ABI & rlGame MPS hookup",
+  "date": "2026-12-14",
+  "goal": "Expose the cs2.h C ABI as libcs2.dylib over Metal unified memory and hook rlGame's CS2CVecEnv and visual pipeline to it so the cs2c smoke runs on MPS.",
+  "bullets": [
+   "Implemented all 21 cs2.h functions plus cs2_wm_alloc_shared/free_shared; shared pointers are GPU render targets with no copy, other CPU pointers get a copy-out path.",
+   "SSAO, bloom, LUT and skinning settings are ignored because those effects were not ported.",
+   "In rlGame, env.py wraps shared buffers as zero-copy CPU tensors on darwin, visual.py encodes JPEG via PIL when CUDA is absent, and cs2c_smoke.py gained --device; the CUDA path is unchanged.",
+   "Ran the Dust II smoke with a DINOv2-S policy; JPEG encoding on CPU was the first bottleneck, the policy the second.",
+   "rlGame changes were left uncommitted."
+  ],
+  "metrics": [
+   {
+    "label": "test_capi",
+    "value": "18 passed, 0 failed",
+    "quote": "**`test_capi`** (plain C, Dust II): **18 passed, 0 failed.**"
+   },
+   {
+    "label": "Env + JPEG + DINOv2-S policy, 256 envs",
+    "value": "749 FPS",
+    "quote": "| 256 | 8,370 FPS | 2,220 FPS | **749 FPS** |"
+   },
+   {
+    "label": "rlGame tests with Metal env vars",
+    "value": "13 passed",
+    "quote": "With `CS2C_METAL_LIB` and `CS2C_MAP` set it gives **13 passed**."
+   },
+   {
+    "label": "Peak MPS memory at 256 envs",
+    "value": "10.1 GB",
+    "quote": "The sign checks passed (yaw \u221210.0, pitch +5.0), and peak MPS memory was 10.1 GB at 256 envs."
+   }
+  ],
+  "outcome": "Completed: Part A committed on metal-port as b216ceb; Part B (rlGame) working but uncommitted.",
+  "why_next": ""
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3A42bf915f-900f-4234-8f3a-77b8c7355b01%3Adelegate-task%3Abe269028-3618-4014-88fe-ec486174987d",
+  "title": "cs2.c-metal Phase 4a: Metal 1080p 5v5 web server",
+  "date": "2026-12-14",
+  "goal": "Port the CUDA play server to a Metal-backed 1080p 5v5 Dust II web server with ImageIO JPEG streaming and a JSON HUD/sound/match telemetry protocol.",
+  "bullets": [
+   "Built out/bin/play_server with HTTP static serving, WebSocket JPEG frames, a per-frame JSON state packet, and JSON client commands; documented in web/protocol.md.",
+   "A smoke test checked HTTP, the WebSocket handshake, frame validity, look/move/fire input, quality changes and clean shutdown; a 170 s session showed kills, round end and money carry-over.",
+   "Bomb events were written but never observed live because bots did not plant.",
+   "Match state (scores, money, round pause) lives in the server, not the sim; headshots are guessed from damage of 70 HP or more."
+  ],
+  "metrics": [
+   {
+    "label": "End-to-end FPS at 1920x1080",
+    "value": "64.0",
+    "quote": "320 frames arrived in 5.00 s on the Python WebSocket client, which is 64.0 FPS."
+   },
+   {
+    "label": "Metal render / JPEG encode per frame",
+    "value": "6.2 ms / 7.1 ms",
+    "quote": "Metal render averages 6.2 ms per frame."
+   },
+   {
+    "label": "JPEG encode q80",
+    "value": "7.1 ms, about 300 KiB",
+    "quote": "ImageIO JPEG at quality 80 averages 7.1 ms, about 300 KiB per frame."
+   }
+  ],
+  "outcome": "Completed and committed on metal-port as b3ccc78; FPS is capped by the 64 Hz sim tick, and the roughly 140 FPS pipeline ceiling is inferred, not measured.",
+  "why_next": "The task set up web/ so Phase 4b/4c could build the CS2-style UI, loading screen, sound and inventory without recompiling C++."
+ },
+ {
+  "threadId": "thread:delegated-task:command%3Amcp%3A42bf915f-900f-4234-8f3a-77b8c7355b01%3Adelegate-task%3Aa4159d80-7586-4322-9f23-ac43b47acfe1",
+  "title": "cs2.c-metal: /goal 1080p latency & player-experience hillclimber (Gem...",
+  "date": "2026-12-14",
+  "goal": "Measure and iteratively reduce end-to-end input-to-photon latency and frame jitter for the 1080p 5v5 web game, keeping only measured wins.",
+  "bullets": [
+   "Added bench_play_latency.py measuring per-stage render, encode, frame size, input-to-WebSocket and input-to-photon latency, and jitter at 1080p and 720p.",
+   "Added Metal hardware ray tracing (acceleration structure over Dust II world triangles) with fast math only in play_server, checked by PSNR against safe math.",
+   "Switched to libjpeg-turbo with frame pacing, backpressure and coalesced writes, and added a VideoToolbox H.264 + WebCodecs path that cut frame size by over 90%.",
+   "Threadgroup sweep found 8x8 within 1-2% of the best, so it was kept.",
+   "Run by gemini-4-neon; 5 commits landed after 14ef2aa."
+  ],
+  "metrics": [
+   {
+    "label": "Browser input-to-photon p50/p95/p99, baseline -> JPEG final",
+    "value": "19.50/30.80/35.50 ms -> 15.80/24.60/24.90 ms",
+    "quote": "| **Input \u2192 Photon p50 / p95 / p99** | 19.50 / 30.80 / 35.50 ms | **15.80 / 24.60 / 24.90 ms (-10.6 ms p99)** |"
+   },
+   {
+    "label": "Fast-math visual parity",
+    "value": "PSNR 38.9-41.4 dB",
+    "quote": "Verified visual parity (PSNR 38.9\u201341.4 dB, >99.95% channels within 1/255)."
+   },
+   {
+    "label": "1080p H.264 frame size p50",
+    "value": "8.72 KiB",
+    "quote": "| **Frame size p50** | 245.3 KiB | **160.3 KiB** | **8.72 KiB (28\u00d7 smaller)** |"
+   },
+   {
+    "label": "test_capi 32-env throughput after HW ray tracing",
+    "value": "7221 env-steps/s",
+    "quote": "`test_dust2` 1080p N=1 reached **2.04 ms/frame (490 FPS, 1015.5 Mpix/s)**; `test_capi` 32-env step throughput reached **7221 env-steps/s**."
+   }
+  ],
+  "outcome": "Completed: JPEG path lowered browser p99 input-to-photon by about 10.6 ms; the H.264 path had higher latency in headless software-decode Chrome (22.30 ms p50) despite far smaller frames.",
+  "why_next": ""
+ },
+ {
+  "threadId": "mcp:0e1f7f96-f1e3-4318-aab6-ffd4d35703be",
+  "title": "StrikeBench v2: 3D Metal CS2 RL Env & LLM/VLM Benchmark (Aim + Perception + Game-Sense)",
+  "date": "2026-12-14",
+  "goal": "Turn StrikeBench into a real 3D environment and benchmark on the new Metal cs2.c engine, scoring LLMs/VLMs on perception, aim and game sense in head-to-head battles with real first-person replays.",
+  "bullets": [
+   "Metal integration: MetalPOVRenderer packs fast-sim state into libcs2.dylib and renders batched Dust II POVs; VLMs receive POV JPEGs plus the text briefing; the CounterStrike-10K visual RL policy (rl_cs10k) plays from pixels. User feedback then drove cover-verified spawns (zero tick-0 line of sight), 1080p H.264 replays (later 64 FPS with Catmull-Rom interpolation), and a multi-round leaderboard with 95% CIs.",
+   "1v1 cover duels: Gemini 4 Neon/Carbon/Hydrogen, Gemini 3.5 Flash-Lite and Muse Spark 1.1 were run against scripted baselines and rl_cs10k; the agent itself judged the Gemini 4 variants statistically tied and noted the shared scripted aim executor compresses differences. A literature audit (BALROG, LMGame-Bench, etc.) proposed Elo, a separate perception probe and separate tracks.",
+   "Built a 60-frame vision-only perception probe (30 enemy visible, 30 clear, no text enemy callouts) and a Bradley-Terry Elo fit anchored at scripted_default = 1000; then a 1v1 LLM-vs-LLM Elo over 222 rounds.",
+   "5v5: first a baseline-only 48-round suite with a Teamwork & Comms pillar, then an 80-round team-IGL arena where one LLM call commands all five players per team event. Later analysis found the radio was the leader's notes to itself, no decision in a sampled round was radio-triggered, so the Teamwork score overstates communication.",
+   "Costs: a side chat corrected per-token prices and added Gemini thinking tokens, roughly doubling some per-100-round costs; whiskers are wide because each model has only 18-72 rounds (32 in 5v5, single seed). omp -p was tested as an API substitute and rejected (silent model fallback, about 35,600 extra tokens per call). The site was repeatedly redesigned; the thread is still running."
+  ],
+  "metrics": [
+   {
+    "label": "First smoke duel, rl_cs10k overall vs scripted_default",
+    "value": "36.0 vs 81.2",
+    "quote": "Candidate (`rl_cs10k`, 16 Hz pixel-only on MPS): Overall **36.0** (Perception 57.0, Aim 51.9, Game-Sense 2.2)"
+   },
+   {
+    "label": "Initial 72-round 1v1 leaderboard, rl_cs10k overall",
+    "value": "32.8 \u00b1 3.3, 5.6% win rate",
+    "quote": "| 4 | `rl_cs10k` | Visual RL | **32.8 \u00b1 3.3** | 45.3 | 32.9 | 21.9 | 5.6% | -45.6 | 36 |"
+   },
+   {
+    "label": "1v1 total battles across 10 models",
+    "value": "186",
+    "quote": "All **10 models** (`186` cover-verified 3D Metal battles, `8` 1080p 64 FPS Dual-POV showcase replays) are now live on `http://ians-mac-studio.tail0047af.ts.net:8766/` (**1v1 Cover Duels**):"
+   },
+   {
+    "label": "1v1 Gemini 4 Hydrogen (High) overall",
+    "value": "66.1 \u00b1 8.2",
+    "quote": "| 2 | **`Gemini 4 Hydrogen (High)`** | VLM / LLM | **66.1 \u00b1 8.2** | **58.2** | 70.3 | 68.9 | 72.2% | 18 |"
+   },
+   {
+    "label": "Hydrogen medium -> high Perception gain",
+    "value": "+9.9 points",
+    "quote": "**Thinking-budget signal:** Raising `Gemini 4 Hydrogen` from `medium` to `high` lifted Perception by `+9.9` points (`48.3` to `58.2`) and Aim by `+3.9` (`66.4` to `70.3`)."
+   },
+   {
+    "label": "Perception probe top score (gemini-4-neon@medium)",
+    "value": "77.6 \u00b1 8.7",
+    "quote": "| 1 | `gemini:gemini-4-neon@medium` | **77.6 \u00b1 8.7** | 76.0% | 80.0% | **0.6%** | 35.0% | `$0.24` |"
+   },
+   {
+    "label": "Perception probe API cost",
+    "value": "$0.74",
+    "quote": "The **3D Vision-Only Perception Probe** finished (60 real 3D Metal Dust II POV frames: 30 enemy visible, 30 clear, zero text enemy callouts, `$0.74` total API cost) and is already live on `http://ians-mac-studio.tail0047af.ts.net:8766/`:"
+   },
+   {
+    "label": "5v5 team-IGL Elo, gemini-4-neon@medium vs muse-spark-1.1",
+    "value": "1000.0 \u00b1 180.0 vs 773.0 \u00b1 169.5",
+    "quote": "| 1 | `gemini:gemini-4-neon@medium` | **1000.0 \u00b1 180.0** | **63.1** | 65.2 | 33.5% | **65.6%** | `$3.29` |"
+   },
+   {
+    "label": "Combined API spend, 5v5 arena + perception probe (pre-correction)",
+    "value": "about $5.80",
+    "quote": "Total API spend for both full runs combined was roughly `$5.80`, well inside your `$40/mo` Google cap."
+   },
+   {
+    "label": "Corrected 5v5 cost, gemini-4-neon@medium",
+    "value": "$15.54 / 100 rds",
+    "quote": "`gemini:gemini-4-neon@medium`: `$15.54 / 100 rds` (Elo 1000.0)"
+   },
+   {
+    "label": "1v1 Elo top (gemini-4-hydrogen@medium)",
+    "value": "1142.2 \u00b1 250.4",
+    "quote": "| 1 | `gemini:gemini-4-hydrogen@medium` | **1142.2 \u00b1 250.4** | 63.3 | 77.8% | 18 | `$7.83` |"
+   },
+   {
+    "label": "1v1 Elo rl_cs10k",
+    "value": "499.6 \u00b1 203.6",
+    "quote": "| 10 | `rl_cs10k` | **499.6 \u00b1 203.6** | 32.8 | 6.9% | 72 | `$0.00` |"
+   },
+   {
+    "label": "Bootstrap resamples for Elo CI",
+    "value": "400",
+    "quote": "The whiskers are bootstrap 95% intervals on the Bradley-Terry Elo fit (`elo.py` resamples the rounds 400 times)."
+   },
+   {
+    "label": "omp -p overhead per decision",
+    "value": "35,596 cache-write tokens, $0.14",
+    "quote": "Even with a custom system prompt and tools, skills, rules and context files all turned off, the one-line decision was reported as 35,596 cache-write tokens and $0.14."
+   }
+  ],
+  "outcome": "Ongoing (thread still running at read time): a working 3D Metal benchmark with 1v1 Elo, 5v5 team-IGL Elo and a perception probe is live, but the agent itself says the LLM rankings are not statistically separated, the 1v1 Aim pillar is confounded by the shared scripted aim executor, and the 5v5 Teamwork score overstates communication.",
+  "why_next": "The latest request is an explanation tab with a research-paper write-up, charts and a timeline of all project threads, which this summary feeds."
+ },
+ {
+  "threadId": "group:cs2.c-metal",
+  "title": "cs2.c-metal port (group)",
+  "date": "2026-12-14",
+  "goal": "Port the CUDA cs2.c Counter-Strike simulator and renderer to Apple Silicon Metal so Dust II can be rendered for RL and played in a browser on the Mac Studio.",
+  "bullets": [
+   "Arc (all on 2026-12-14 to 2026-12-15): Fable spec and Opus Phase 0 CPU build ran in parallel, then Metal host + synthetic test (1b), Dust II asset bake (2b), Dust II shader (2a), review and Dust II render (2c), libcs2.dylib ABI + rlGame MPS hookup (3), and a 1080p 5v5 web server (4a).",
+   "Later work moved from the RL engine to a playable game: CS2-style web UI, loading screen and sound (4b), inventory and case openings (4c), menus and buy menu, guns/buy system, animations and Metal skinning, real VPK audio, sub-tick and timewarp latency work, and a controls/inventory parity pass.",
+   "Models by phase (from the index): claude-fable-5-2 for the architecture spec and the two menu/buy-menu UI threads; claude-opus-5-5 for Phase 0, 1b, 2b, 2c, 3, 4a, patch porting (p0003 parity), VPK audio and the controls/inventory parity pass; opencode-zen/gpt-6.3-astra for the shaders (1a, 2a), 4b, 4c, guns/buy system, animations/skinning and live viewmodel animations; gemini-4-neon for the latency hillclimber and the 100/120Hz sub-tick + NV12 + timewarp path.",
+   "Pattern: Astra wrote large shader/UI pieces and Opus reviewed and integrated them; the first unbounded Astra Phase 2a run (3769 items) and an Opus Phase 2 thread ended interrupted, and a bounded Astra 2a rerun completed.",
+   "Result: the Metal engine rendered real Dust II at hundreds of FPS at 1080p and fed StrikeBench v2, but pixel parity with CUDA was never verified because no CUDA GPU was available."
+  ],
+  "metrics": [
+   {
+    "label": "Dust II 1080p render FPS (Phase 2c)",
+    "value": "554",
+    "quote": "| 1920\u00d71080 | 4 | 7.22 | 554 | 1,148 |"
+   },
+   {
+    "label": "Env+policy FPS on MPS (Phase 3)",
+    "value": "749 FPS",
+    "quote": "| 256 | 8,370 FPS | 2,220 FPS | **749 FPS** |"
+   },
+   {
+    "label": "Web server end-to-end FPS (Phase 4a)",
+    "value": "64.0",
+    "quote": "320 frames arrived in 5.00 s on the Python WebSocket client, which is 64.0 FPS."
+   }
+  ],
+  "outcome": "Core port completed in about a day; later UI/animation/audio threads in the group were not read for this summary, so their individual outcomes are taken only from the index status (completed, except the two interrupted Phase 2 threads).",
+  "why_next": "StrikeBench v2 was built on top of the finished libcs2.dylib and play_server, as its opening request states."
+ }
+]

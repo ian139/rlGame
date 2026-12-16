@@ -4,6 +4,12 @@ Thin ctypes wrapper over cs2.c's zero-copy C API (`out/bin/libcs2.so`, `src/engi
 are torch CUDA tensors handed to the library as device pointers on torch's current stream, so frames
 never leave the GPU.
 
+On macOS (`libcs2.dylib` from cs2.c-metal's `Makefile.metal lib`, API version 4) the library has no
+device pointers: the sim runs on the CPU and the Metal renderer writes into unified-memory buffers from
+`cs2_wm_alloc_shared`. Those are wrapped zero-copy as CPU tensors; with `device="mps"` each step's
+outputs are copied to MPS (one copy, the frame batch dominates), with `device="cpu"` the shared views
+themselves are returned. Every call there is synchronous, so outputs are valid on return.
+
 Each `step` applies one policy decision for `ticks_per_step` 64 Hz ticks (4 -> our 16 Hz), then
 renders RGB `[N, H, W, 3]` uint8 and returns the legal/privileged observation vectors, the built-in
 reward and done flags (envs auto-reset). Render settings follow our live capture: 448 x 252,
@@ -16,7 +22,9 @@ yaml this class writes always carries the same size it passed to `cs2_wm_create`
 from __future__ import annotations
 
 import ctypes
+import math
 import os
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,6 +94,10 @@ def _bind(lib: ctypes.CDLL) -> None:
         lib.cs2_wm_set_bot_skill.argtypes = [vp, ci, ci, ctypes.c_float, ctypes.c_float, ci]
     lib.cs2_wm_env_states_ptr.restype = vp
     lib.cs2_wm_env_states_ptr.argtypes = [vp]
+    if hasattr(lib, "cs2_wm_alloc_shared"):  # macOS Metal build (unified memory)
+        lib.cs2_wm_alloc_shared.restype = vp
+        lib.cs2_wm_alloc_shared.argtypes = [vp, ctypes.c_size_t]
+        lib.cs2_wm_free_shared.argtypes = [vp, vp]
 
 
 def _cudart() -> ctypes.CDLL:
@@ -169,12 +181,37 @@ class CS2CVecEnv:
         finally:
             Path(ypath).unlink(missing_ok=True)
         self.lib.cs2_wm_set_render_flags(self.handle, int(cfg.draw_viewmodel), int(cfg.draw_players), int(cfg.shadows))
-        dev = self.device
-        self.rgb = torch.zeros((self.n, cfg.height, cfg.width, 3), dtype=torch.uint8, device=dev)
-        self.legal = torch.zeros((self.n, LEGAL_OBS_DIM), dtype=torch.float32, device=dev)
-        self.priv = torch.zeros((self.n, PRIV_OBS_DIM), dtype=torch.float32, device=dev)
-        self.reward = torch.zeros(self.n, dtype=torch.float32, device=dev)
-        self.done = torch.zeros(self.n, dtype=torch.uint8, device=dev)
+        # Unified memory (macOS Metal build): library buffers are CPU tensors, outputs go to self.device per step.
+        self.shared = sys.platform == "darwin" and hasattr(self.lib, "cs2_wm_alloc_shared")
+        if self.shared:
+            if self.device.type not in ("cpu", "mps"):
+                raise ValueError(f"the Metal libcs2 runs with device cpu or mps, not {self.device}")
+            self._shared_ptrs: list[int] = []
+            alloc = self._alloc_shared
+            self.actions = alloc((self.n, 6), torch.float32)
+        else:
+            dev = self.device
+            alloc = lambda shape, dtype: torch.zeros(shape, dtype=dtype, device=dev)  # noqa: E731
+        self.rgb = alloc((self.n, cfg.height, cfg.width, 3), torch.uint8)
+        self.legal = alloc((self.n, LEGAL_OBS_DIM), torch.float32)
+        self.priv = alloc((self.n, PRIV_OBS_DIM), torch.float32)
+        self.reward = alloc((self.n,), torch.float32)
+        self.done = alloc((self.n,), torch.uint8)
+
+    def _alloc_shared(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        """Zero-filled `cs2_wm_alloc_shared` buffer as a zero-copy CPU tensor (lives until `close`)."""
+        nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+        ptr = self.lib.cs2_wm_alloc_shared(self.handle, nbytes)
+        if not ptr:
+            raise RuntimeError(f"cs2_wm_alloc_shared({nbytes}) failed: {self._err()}")
+        self._shared_ptrs.append(ptr)
+        return torch.frombuffer((ctypes.c_uint8 * nbytes).from_address(ptr), dtype=dtype).view(shape)
+
+    def _out(self, **bufs: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Step outputs on self.device (shared views on cpu; one copy each to mps)."""
+        if not self.shared or self.device.type == "cpu":
+            return bufs
+        return {k: v.to(self.device) for k, v in bufs.items()}
 
     def _err(self) -> str:
         e = self.lib.cs2_wm_last_error()
@@ -185,6 +222,8 @@ class CS2CVecEnv:
             raise RuntimeError(f"cs2_wm_{what} returned {rc}: {self._err()}")
 
     def _stream(self) -> int:
+        if self.shared:
+            return 0  # ignored by the Metal build: every call commits and waits
         return int(torch.cuda.current_stream(self.device).cuda_stream)
 
     def reset(self, seed: int | None = None) -> dict[str, torch.Tensor]:
@@ -192,7 +231,7 @@ class CS2CVecEnv:
         self._check(self.lib.cs2_wm_reset(self.handle, int(self.cfg.seed if seed is None else seed), s), "reset")
         self._check(self.lib.cs2_wm_get_obs_into(self.handle, self.legal.data_ptr(), self.priv.data_ptr(), s), "get_obs_into")
         self._check(self.lib.cs2_wm_render_into(self.handle, self.rgb.data_ptr(), None, s), "render_into")
-        return {"rgb": self.rgb, "legal": self.legal, "priv": self.priv}
+        return self._out(rgb=self.rgb, legal=self.legal, priv=self.priv)
 
     def step(self, actions: torch.Tensor, *, auto_reset: bool = True) -> dict[str, torch.Tensor]:
         """Apply float32 `[N, 6]` actions on the device; the returned tensors are reused each step.
@@ -200,16 +239,20 @@ class CS2CVecEnv:
         With `auto_reset=False` finished envs stay done (reward 0) until `reset`, so their final
         state can be read with `read_states` (evaluation in waves).
         """
-        a = actions.to(self.device, torch.float32).contiguous()
-        if a.shape != (self.n, 6):
-            raise ValueError(f"actions must be [{self.n}, 6], got {tuple(a.shape)}")
+        if actions.shape != (self.n, 6):
+            raise ValueError(f"actions must be [{self.n}, 6], got {tuple(actions.shape)}")
+        if self.shared:
+            a = self.actions
+            a.copy_(actions)  # the CPU sim reads them from unified memory
+        else:
+            a = actions.to(self.device, torch.float32).contiguous()
         rc = self.lib.cs2_wm_step_continuous_into(
             self.handle, a.data_ptr(), int(self.cfg.ticks_per_step), int(auto_reset),
             self.rgb.data_ptr(), None, self.legal.data_ptr(), self.priv.data_ptr(),
             self.reward.data_ptr(), self.done.data_ptr(), self._stream(),
         )  # fmt: skip
         self._check(rc, "step_continuous_into")
-        return {"rgb": self.rgb, "legal": self.legal, "priv": self.priv, "reward": self.reward, "done": self.done}
+        return self._out(rgb=self.rgb, legal=self.legal, priv=self.priv, reward=self.reward, done=self.done)
 
     def set_scenarios(
         self,
@@ -248,6 +291,8 @@ class CS2CVecEnv:
         """Raw `CS2EnvState` array (`num_envs * cs2_wm_env_state_bytes()` bytes), copied to the host."""
         n_bytes = self.n * int(self.lib.cs2_wm_env_state_bytes())
         ptr = self.lib.cs2_wm_env_states_ptr(self.handle)
+        if self.shared:  # env states live in CPU-visible unified memory
+            return ctypes.string_at(ptr, n_bytes)
         torch.cuda.synchronize(self.device)
         buf = ctypes.create_string_buffer(n_bytes)
         rc = _cudart().cudaMemcpy(buf, ctypes.c_void_p(ptr), ctypes.c_size_t(n_bytes), 2)  # device -> host
@@ -257,6 +302,13 @@ class CS2CVecEnv:
 
     def close(self) -> None:
         if self.handle:
+            if getattr(self, "shared", False):
+                # drop the zero-copy views before their memory goes
+                for k in ("actions", "rgb", "legal", "priv", "reward", "done"):
+                    self.__dict__.pop(k, None)
+                for ptr in self._shared_ptrs:
+                    self.lib.cs2_wm_free_shared(self.handle, ptr)
+                self._shared_ptrs.clear()
             self.lib.cs2_wm_destroy(self.handle)
             self.handle = None
 
