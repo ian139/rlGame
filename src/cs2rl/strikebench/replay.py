@@ -45,13 +45,37 @@ class StrikeBenchReplayRecorder:
     seed: int
     player_names: list[str]
     hz: int = 16
+    pov_dir: Path | None = None
+    pov_stride: int = 2
+    pov_width: int = 448
+    pov_height: int = 252
     frames: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     decisions: list[dict[str, Any]] = field(default_factory=list)
     radio_log: list[dict[str, Any]] = field(default_factory=list)
+    _pov_steps: list[int] = field(default_factory=list)
     _xs: list[float] = field(default_factory=list)
     _ys: list[float] = field(default_factory=list)
     _roster: list[dict[str, Any]] = field(default_factory=list)
+
+    def record_pov_frames(
+        self,
+        step: int,
+        povs: dict[int, np.ndarray],
+        *,
+        quality: int = 72,
+    ) -> None:
+        """Save real 3D Metal POV JPEG frames for `step` into `self.pov_dir`."""
+        if self.pov_dir is None or not povs:
+            return
+        from cs2rl.strikebench.metal_renderer import encode_rgb_jpeg
+
+        self.pov_dir.mkdir(parents=True, exist_ok=True)
+        for slot, rgb in povs.items():
+            out = self.pov_dir / f"s{int(step):04d}_p{int(slot)}.jpg"
+            out.write_bytes(encode_rgb_jpeg(rgb, quality=quality))
+        if not self._pov_steps or self._pov_steps[-1] != int(step):
+            self._pov_steps.append(int(step))
 
     def record_decision(
         self,
@@ -255,13 +279,20 @@ class StrikeBenchReplayRecorder:
                 "events": self.events,
             },
             "strikebench": {
-                "version": "1.0",
+                "version": "2.0",
                 "scenario": self.scenario_name,
                 "seed": self.seed,
                 "t_agent": self.t_agent_name,
                 "ct_agent": self.ct_agent_name,
                 "decisions": self.decisions,
                 "radio_log": self.radio_log,
+                "pov": {
+                    "available": bool(self._pov_steps),
+                    "stride": int(self.pov_stride),
+                    "width": int(self.pov_width),
+                    "height": int(self.pov_height),
+                    "steps": list(self._pov_steps),
+                },
                 "summary": summary or {},
             },
         }

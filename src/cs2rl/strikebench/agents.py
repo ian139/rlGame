@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from cs2rl.strikebench.callouts import callout_reference_text
@@ -68,9 +69,11 @@ def build_system_prompt() -> str:
 
 
 class TacticalAgent(ABC):
-    """Interface for any Tactical Brain (LLM or deterministic baseline)."""
+    """Interface for any Tactical Brain (LLM, VLM, Visual RL, or deterministic baseline)."""
 
     name: str
+    is_direct_pixel_agent: bool = False
+    wants_pov_vision: bool = False
 
     def reset_round(self) -> None:
         """Optional hook called at the start of each round."""
@@ -80,8 +83,10 @@ class TacticalAgent(ABC):
         self,
         briefing: LegalBriefing,
         trigger_reasons: tuple[str, ...],
+        *,
+        pov_rgb: Any | None = None,
     ) -> AgentResponse:
-        """Produce a structured `TacticalOrder` from a strictly legal briefing."""
+        """Produce a structured `TacticalOrder` from a strictly legal briefing (+ optional 3D POV RGB)."""
 
 
 # ---------------------------------------------------------------------------
@@ -99,6 +104,8 @@ class MockAgent(TacticalAgent):
         self,
         briefing: LegalBriefing,
         trigger_reasons: tuple[str, ...],
+        *,
+        pov_rgb: Any | None = None,
     ) -> AgentResponse:
         t0 = time.perf_counter()
         s = briefing.self_state
@@ -139,6 +146,8 @@ class ScriptedDefaultAgent(TacticalAgent):
         self,
         briefing: LegalBriefing,
         trigger_reasons: tuple[str, ...],
+        *,
+        pov_rgb: Any | None = None,
     ) -> AgentResponse:
         t0 = time.perf_counter()
         s = briefing.self_state
@@ -254,6 +263,8 @@ class AggressiveAgent(TacticalAgent):
         self,
         briefing: LegalBriefing,
         trigger_reasons: tuple[str, ...],
+        *,
+        pov_rgb: Any | None = None,
     ) -> AgentResponse:
         t0 = time.perf_counter()
         s = briefing.self_state
@@ -305,6 +316,8 @@ class CautiousAgent(TacticalAgent):
         self,
         briefing: LegalBriefing,
         trigger_reasons: tuple[str, ...],
+        *,
+        pov_rgb: Any | None = None,
     ) -> AgentResponse:
         t0 = time.perf_counter()
         s = briefing.self_state
@@ -353,7 +366,8 @@ class CautiousAgent(TacticalAgent):
 # Pluggable LLM API backends (OpenAI-compatible, Anthropic, Gemini)
 # ---------------------------------------------------------------------------
 
-# Approximate USD per 1M tokens (input, output) for cost accounting.
+# Official API USD per 1M tokens (input, output) for cost accounting.
+# Note: output rate applies to both visible response tokens and thinking/reasoning tokens.
 _MODEL_PRICING_PER_M: dict[str, tuple[float, float]] = {
     "gpt-4o": (2.50, 10.00),
     "gpt-4o-mini": (0.15, 0.60),
@@ -364,6 +378,12 @@ _MODEL_PRICING_PER_M: dict[str, tuple[float, float]] = {
     "claude-sonnet-4": (3.00, 15.00),
     "gemini-2.5-flash": (0.15, 0.60),
     "gemini-2.5-pro": (1.25, 10.00),
+    "gemini-3.5-flash-lite": (0.30, 2.50),
+    "gemini-4-hydrogen": (1.50, 7.50),
+    "gemini-4-neon": (3.00, 15.00),
+    "gemini-4-carbon": (4.00, 20.00),
+    "muse-spark-1.1": (1.25, 4.25),
+    "inkling-2-mini": (0.15, 0.50),
 }
 
 
@@ -395,6 +415,8 @@ def _http_post_json(
 class OpenAICompatibleAgent(TacticalAgent):
     """OpenAI / OpenRouter / vLLM / Ollama chat completions agent with structured JSON output."""
 
+    wants_pov_vision: bool = True
+
     def __init__(
         self,
         model: str,
@@ -402,45 +424,63 @@ class OpenAICompatibleAgent(TacticalAgent):
         api_key: str | None = None,
         base_url: str | None = None,
         temperature: float = 0.2,
-        timeout_sec: float = 30.0,
+        timeout_sec: float = 45.0,
+        use_json_schema: bool = True,
+        max_tokens: int | None = None,
     ) -> None:
         self.model = model
         self.name = f"openai:{model}"
-        self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
+        self.api_key = (api_key or os.environ.get("OPENAI_API_KEY", "")).strip()
         self.base_url = (base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
         self.temperature = float(temperature)
         self.timeout_sec = float(timeout_sec)
+        self.use_json_schema = bool(use_json_schema)
+        self.max_tokens = max_tokens
         self._system_prompt = build_system_prompt()
 
     def decide(
         self,
         briefing: LegalBriefing,
         trigger_reasons: tuple[str, ...],
+        *,
+        pov_rgb: Any | None = None,
     ) -> AgentResponse:
         t0 = time.perf_counter()
         user_msg = briefing.to_prompt_text(trigger_reasons)
-        payload = {
+        user_content: Any = user_msg
+        if pov_rgb is not None:
+            from cs2rl.strikebench.metal_renderer import encode_rgb_base64_jpeg
+
+            b64 = encode_rgb_base64_jpeg(pov_rgb, quality=72)
+            user_content = [
+                {"type": "text", "text": user_msg + "\n[Attached: live first-person 3D POV camera view]"},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"}},
+            ]
+        payload: dict[str, Any] = {
             "model": self.model,
             "temperature": self.temperature,
             "messages": [
                 {"role": "system", "content": self._system_prompt},
-                {"role": "user", "content": user_msg},
+                {"role": "user", "content": user_content},
             ],
-            "response_format": {
+        }
+        if self.max_tokens is not None:
+            payload["max_tokens"] = int(self.max_tokens)
+        if self.use_json_schema:
+            payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
                     "name": "tactical_order",
                     "strict": False,
                     "schema": ORDER_JSON_SCHEMA,
                 },
-            },
-        }
+            }
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         try:
             body = _http_post_json(
                 f"{self.base_url}/chat/completions", payload, headers, self.timeout_sec
             )
-            content = body["choices"][0]["message"]["content"]
+            content = body["choices"][0]["message"].get("content") or ""
             u = body.get("usage", {})
             p_tok = int(u.get("prompt_tokens", 0))
             c_tok = int(u.get("completion_tokens", 0))
@@ -459,9 +499,63 @@ class OpenAICompatibleAgent(TacticalAgent):
         dt = (time.perf_counter() - t0) * 1000.0
         return AgentResponse(order=order, usage=usage, latency_ms=dt, raw_text=content)
 
+    def complete_json(
+        self,
+        system_prompt: str,
+        user_text: str,
+        *,
+        images_rgb: Sequence[Any] | None = None,
+    ) -> tuple[str, TokenUsage, float]:
+        """Generic multimodal JSON completion for Team-IGL and 3D Perception Probe."""
+        t0 = time.perf_counter()
+        user_content: Any = user_text
+        if images_rgb:
+            from cs2rl.strikebench.metal_renderer import encode_rgb_base64_jpeg
+
+            parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+            for img in images_rgb:
+                if img is None:
+                    continue
+                b64 = encode_rgb_base64_jpeg(img, quality=78)
+                parts.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"}}
+                )
+            user_content = parts
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "temperature": self.temperature,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        if self.max_tokens is not None:
+            payload["max_tokens"] = int(self.max_tokens)
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        try:
+            body = _http_post_json(
+                f"{self.base_url}/chat/completions", payload, headers, self.timeout_sec
+            )
+            content = body["choices"][0]["message"].get("content") or ""
+            u = body.get("usage", {})
+            p_tok = int(u.get("prompt_tokens", 0))
+            c_tok = int(u.get("completion_tokens", 0))
+            usage = TokenUsage(
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                total_tokens=int(u.get("total_tokens", p_tok + c_tok)),
+                estimated_cost_usd=estimate_cost_usd(self.model, p_tok, c_tok),
+            )
+        except (urllib.error.URLError, KeyError, ValueError, TimeoutError) as exc:
+            content = f"ERROR: {exc}"
+            usage = TokenUsage()
+        return content, usage, (time.perf_counter() - t0) * 1000.0
+
 
 class AnthropicAgent(TacticalAgent):
     """Anthropic Messages API agent using forced tool-call structured output."""
+
+    wants_pov_vision: bool = True
 
     def __init__(
         self,
@@ -484,14 +578,29 @@ class AnthropicAgent(TacticalAgent):
         self,
         briefing: LegalBriefing,
         trigger_reasons: tuple[str, ...],
+        *,
+        pov_rgb: Any | None = None,
     ) -> AgentResponse:
         t0 = time.perf_counter()
+        user_msg = briefing.to_prompt_text(trigger_reasons)
+        user_content: Any = user_msg
+        if pov_rgb is not None:
+            from cs2rl.strikebench.metal_renderer import encode_rgb_base64_jpeg
+
+            b64 = encode_rgb_base64_jpeg(pov_rgb, quality=72)
+            user_content = [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/jpeg", "data": b64},
+                },
+                {"type": "text", "text": user_msg + "\n[Attached: live first-person 3D POV camera view]"},
+            ]
         payload = {
             "model": self.model,
             "max_tokens": 256,
             "temperature": self.temperature,
             "system": self._system_prompt,
-            "messages": [{"role": "user", "content": briefing.to_prompt_text(trigger_reasons)}],
+            "messages": [{"role": "user", "content": user_content}],
             "tools": [
                 {
                     "name": "issue_tactical_order",
@@ -540,17 +649,24 @@ class AnthropicAgent(TacticalAgent):
 class GeminiAgent(TacticalAgent):
     """Google Gemini API agent using native JSON responseMimeType."""
 
+    wants_pov_vision: bool = True
+
     def __init__(
         self,
         model: str,
         *,
         api_key: str | None = None,
         temperature: float = 0.2,
-        timeout_sec: float = 30.0,
+        timeout_sec: float = 45.0,
+        thinking_level: str | None = None,
     ) -> None:
-        self.model = model
-        self.name = f"gemini:{model}"
-        self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
+        if "@" in model and thinking_level is None:
+            model, thinking_level = model.rsplit("@", 1)
+        self.model = model.strip()
+        self.thinking_level = thinking_level.strip().upper() if thinking_level else None
+        suffix = f"@{self.thinking_level.lower()}" if self.thinking_level else ""
+        self.name = f"gemini:{self.model}{suffix}"
+        self.api_key = (api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
         self.temperature = float(temperature)
         self.timeout_sec = float(timeout_sec)
         self._system_prompt = build_system_prompt()
@@ -559,30 +675,46 @@ class GeminiAgent(TacticalAgent):
         self,
         briefing: LegalBriefing,
         trigger_reasons: tuple[str, ...],
+        *,
+        pov_rgb: Any | None = None,
     ) -> AgentResponse:
         t0 = time.perf_counter()
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.model}:generateContent?key={self.api_key}"
         )
+        parts: list[dict[str, Any]] = [{"text": briefing.to_prompt_text(trigger_reasons)}]
+        if pov_rgb is not None:
+            from cs2rl.strikebench.metal_renderer import encode_rgb_base64_jpeg
+
+            b64 = encode_rgb_base64_jpeg(pov_rgb, quality=72)
+            parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
+            parts.append({"text": "[Attached: live first-person 3D POV camera view]"})
+        gen_cfg: dict[str, Any] = {
+            "temperature": self.temperature,
+            "responseMimeType": "application/json",
+        }
+        if self.thinking_level:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
         payload = {
             "systemInstruction": {"parts": [{"text": self._system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": briefing.to_prompt_text(trigger_reasons)}]}],
-            "generationConfig": {
-                "temperature": self.temperature,
-                "responseMimeType": "application/json",
-            },
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": gen_cfg,
         }
         try:
             body = _http_post_json(url, payload, {}, self.timeout_sec)
             content = body["candidates"][0]["content"]["parts"][0]["text"]
             u = body.get("usageMetadata", {})
             p_tok = int(u.get("promptTokenCount", 0))
-            c_tok = int(u.get("candidatesTokenCount", 0))
+            cand_tok = int(u.get("candidatesTokenCount", 0))
+            thought_tok = int(u.get("thoughtsTokenCount", 0))
+            tot_tok = int(u.get("totalTokenCount", p_tok + cand_tok + thought_tok))
+            # Google bills thinking/reasoning tokens at the output token rate.
+            c_tok = max(cand_tok + thought_tok, max(0, tot_tok - p_tok))
             usage = TokenUsage(
                 prompt_tokens=p_tok,
                 completion_tokens=c_tok,
-                total_tokens=int(u.get("totalTokenCount", p_tok + c_tok)),
+                total_tokens=tot_tok,
                 estimated_cost_usd=estimate_cost_usd(self.model, p_tok, c_tok),
             )
             order = parse_tactical_order(content, fallback_callout=briefing.self_state.callout)
@@ -594,6 +726,60 @@ class GeminiAgent(TacticalAgent):
         dt = (time.perf_counter() - t0) * 1000.0
         return AgentResponse(order=order, usage=usage, latency_ms=dt, raw_text=content)
 
+    def complete_json(
+        self,
+        system_prompt: str,
+        user_text: str,
+        *,
+        images_rgb: Sequence[Any] | None = None,
+    ) -> tuple[str, TokenUsage, float]:
+        """Generic multimodal JSON completion for Team-IGL and 3D Perception Probe."""
+        t0 = time.perf_counter()
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model}:generateContent?key={self.api_key}"
+        )
+        parts: list[dict[str, Any]] = [{"text": user_text}]
+        if images_rgb:
+            from cs2rl.strikebench.metal_renderer import encode_rgb_base64_jpeg
+
+            for img in images_rgb:
+                if img is None:
+                    continue
+                b64 = encode_rgb_base64_jpeg(img, quality=78)
+                parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
+        gen_cfg: dict[str, Any] = {
+            "temperature": self.temperature,
+            "responseMimeType": "application/json",
+        }
+        if self.thinking_level:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": gen_cfg,
+        }
+        try:
+            body = _http_post_json(url, payload, {}, self.timeout_sec)
+            content = body["candidates"][0]["content"]["parts"][0]["text"]
+            u = body.get("usageMetadata", {})
+            p_tok = int(u.get("promptTokenCount", 0))
+            cand_tok = int(u.get("candidatesTokenCount", 0))
+            thought_tok = int(u.get("thoughtsTokenCount", 0))
+            tot_tok = int(u.get("totalTokenCount", p_tok + cand_tok + thought_tok))
+            # Google bills thinking/reasoning tokens at the output token rate.
+            c_tok = max(cand_tok + thought_tok, max(0, tot_tok - p_tok))
+            usage = TokenUsage(
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                total_tokens=tot_tok,
+                estimated_cost_usd=estimate_cost_usd(self.model, p_tok, c_tok),
+            )
+        except (urllib.error.URLError, KeyError, ValueError, TimeoutError) as exc:
+            content = f"ERROR: {exc}"
+            usage = TokenUsage()
+        return content, usage, (time.perf_counter() - t0) * 1000.0
+
 
 BASELINE_AGENTS: tuple[str, ...] = ("mock", "scripted_default", "aggressive", "cautious")
 
@@ -603,7 +789,8 @@ def create_agent(spec: str, **kwargs: Any) -> TacticalAgent:
 
     Supported specs:
     - Local baselines: `"mock"`, `"scripted_default"`, `"aggressive"`, `"cautious"`
-    - LLM backends: `"openai:<model>"`, `"anthropic:<model>"`, `"gemini:<model>"`
+    - CounterStrike-10K Visual RL: `"rl_cs10k"`, `"rl_visual:<checkpoint.pt>"`
+    - LLM / VLM backends: `"openai:<model>"`, `"anthropic:<model>"`, `"gemini:<model>"`
     """
     s = spec.strip()
     low = s.lower()
@@ -615,17 +802,47 @@ def create_agent(spec: str, **kwargs: Any) -> TacticalAgent:
         return AggressiveAgent()
     if low == "cautious":
         return CautiousAgent()
+    if low == "rl_cs10k":
+        from cs2rl.strikebench.visual_agent import VisualPolicyAgent
+
+        return VisualPolicyAgent(name="rl_cs10k", **kwargs)
     if ":" in s:
         provider, model = s.split(":", 1)
         p = provider.strip().lower()
         m = model.strip()
         if p == "openai":
             return OpenAICompatibleAgent(m, **kwargs)
+        if p == "muse":
+            ag = OpenAICompatibleAgent(
+                m,
+                api_key=kwargs.pop("api_key", None) or os.environ.get("MUSE_API_KEY") or os.environ.get("MODEL_API_KEY", ""),
+                base_url=kwargs.pop("base_url", None) or os.environ.get("MUSE_BASE_URL", "https://api.meta.ai/v1"),
+                use_json_schema=False,
+                max_tokens=kwargs.pop("max_tokens", 4096),
+                **kwargs,
+            )
+            ag.name = f"muse:{m}"
+            return ag
         if p == "anthropic":
             return AnthropicAgent(m, **kwargs)
         if p == "gemini":
             return GeminiAgent(m, **kwargs)
+        if p in ("rl_visual", "visual", "rl"):
+            from cs2rl.strikebench.visual_agent import VisualPolicyAgent
+
+            return VisualPolicyAgent(checkpoint_path=m, **kwargs)
+        if p == "eyes_rl":
+            from cs2rl.strikebench.eyes_policy import EyesRLAgent
+
+            return EyesRLAgent(checkpoint_path=m, name=f"eyes_rl:{Path(m).stem}", **kwargs)
+        if p == "eyes_combat":
+            from scripts.train_eyes_combat_ppo import EyesCombatAgent
+
+            ckpt = Path(m)
+            if not ckpt.is_file() and m == "v6_best":
+                ckpt = Path("outputs/eyes_rl_v5/combat_best.pt")
+            return EyesCombatAgent(checkpoint_path=ckpt, name=f"eyes_combat:{m}", **kwargs)
     raise ValueError(
-        f"Unknown agent spec {spec!r}. Expected one of {BASELINE_AGENTS} "
-        "or 'openai:<model>', 'anthropic:<model>', 'gemini:<model>'."
+        f"Unknown agent spec {spec!r}. Expected one of {BASELINE_AGENTS}, "
+        "'rl_cs10k', 'rl_visual:<ckpt.pt>', 'openai:<model>', 'anthropic:<model>', or 'gemini:<model>'."
     )

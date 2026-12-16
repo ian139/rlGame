@@ -17,6 +17,8 @@ OrderVerb = Literal[
     "fall_back",
     "plant_bomb",
     "defuse_bomb",
+    "throw_smoke",
+    "throw_flash",
 ]
 PaceMode = Literal["run", "walk"]
 EngageMode = Literal["shoot", "hold_fire"]
@@ -28,6 +30,8 @@ VALID_VERBS: tuple[str, ...] = (
     "fall_back",
     "plant_bomb",
     "defuse_bomb",
+    "throw_smoke",
+    "throw_flash",
 )
 VALID_PACES: tuple[str, ...] = ("run", "walk")
 VALID_ENGAGE_MODES: tuple[str, ...] = ("shoot", "hold_fire")

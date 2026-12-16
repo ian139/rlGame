@@ -367,7 +367,9 @@ def test_end_to_end_benchmark_and_replay(tmp_path: Path) -> None:
     assert payload["replay"]["map_name"] == "de_dust2"
     assert len(payload["replay"]["frames"]) > 1
     assert len(payload["strikebench"]["decisions"]) > 0
-    assert "=== StrikeBench v1 Evaluation Summary ===" in summary.format_table()
+    assert "=== StrikeBench v2 Evaluation Summary" in summary.format_table()
+    assert summary.candidate_pillars.get("overall_score", 0) > 0
+    assert summary.opponent_pillars.get("overall_score", 0) > 0
 
 
 @requires_mesh
@@ -400,14 +402,18 @@ def test_strikebench_ui_server_endpoints(tmp_path: Path) -> None:
     try:
         # 1. HTML UI renders
         html = urllib.request.urlopen(f"{base}/", timeout=5).read().decode("utf-8")
-        assert "Tactical Brain Evaluation" in html
-        assert "Instrument Serif" in html
+        assert "StrikeBench 2" in html
+        assert "Manrope" in html
 
         # 2. Metadata endpoint returns callouts, scenarios, and Dust II nav points
         meta = json.loads(urllib.request.urlopen(f"{base}/api/meta", timeout=10).read().decode("utf-8"))
         assert len(meta["callouts"]) == 24
-        assert len(meta["scenarios"]) == 6
+        assert len(meta["scenarios"]) == 13
         assert len(meta["nav_points"]) > 100
+
+        # 2b. Leaderboard endpoint returns valid JSON
+        lb = json.loads(urllib.request.urlopen(f"{base}/api/leaderboard", timeout=5).read().decode("utf-8"))
+        assert "models" in lb
 
         # 3. Trigger a single-round job via POST /api/run and fetch the resulting replay
         req = urllib.request.Request(
@@ -419,6 +425,7 @@ def test_strikebench_ui_server_endpoints(tmp_path: Path) -> None:
                 "scenarios": ["sb_2v2_a_execute"],
                 "seeds": [0],
                 "swap_sides": False,
+                "render_3d": False,
             }).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -438,4 +445,153 @@ def test_strikebench_ui_server_endpoints(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+@requires_mesh
+def test_all_scenarios_start_behind_cover() -> None:
+    """Every StrikeBench 2 scenario must start with zero spawn line-of-sight."""
+    from cs2rl.sim.env import PF, FastSimConfig, FastSimVecEnv
+    from cs2rl.strikebench.scenarios import STRIKEBENCH_SCENARIOS
+
+    for sc in STRIKEBENCH_SCENARIOS:
+        env = FastSimVecEnv(
+            FastSimConfig(
+                num_envs=1,
+                scenarios=(sc,),
+                seed=0,
+                obs_mode="legal",
+                params={("sim", "bomb"): 1.0, ("sim", "obs_bomb"): 1.0},
+            )
+        )
+        env.reset(seed=0)
+        for slot in range(len(sc.spawns)):
+            assert int(env.players[0, slot, PF["los_mask"]]) == 0, f"{sc.name} slot {slot} has spawn LOS"
+
+
+def test_bradley_terry_elo_ordering_and_anchor() -> None:
+    from cs2rl.strikebench.elo import compute_bradley_terry_elo
+
+    rounds = (
+        [{"t_model": "strong", "ct_model": "scripted_default", "winner": "T"}] * 8
+        + [{"t_model": "scripted_default", "ct_model": "strong", "winner": "CT"}] * 8
+        + [{"t_model": "scripted_default", "ct_model": "weak", "winner": "T"}] * 7
+        + [{"t_model": "weak", "ct_model": "scripted_default", "winner": "T"}] * 1
+        + [{"t_model": "strong", "ct_model": "weak", "winner": "T"}] * 6
+    )
+    ratings = compute_bradley_terry_elo(rounds, anchor="scripted_default", anchor_elo=1000.0, n_boot=100)
+    assert ratings["scripted_default"].elo == 1000.0
+    assert ratings["strong"].elo > ratings["scripted_default"].elo > ratings["weak"].elo
+    assert ratings["strong"].ci_low <= ratings["strong"].elo <= ratings["strong"].ci_high
+
+
+def test_team_igl_parsing_and_cooldown() -> None:
+    from cs2rl.strikebench.observer import BombBriefing, LegalBriefing, SelfBriefing
+    from cs2rl.strikebench.team_igl import TeamIGLCoordinator, parse_team_igl_response
+
+    def _b(slot: int, co: str) -> LegalBriefing:
+        return LegalBriefing(
+            scenario_name="sb_5v5_a_execute",
+            step=0,
+            elapsed_sec=0.0,
+            round_time_left_sec=60.0,
+            self_state=SelfBriefing(
+                slot=slot,
+                name=f"T{slot+1}",
+                team="T",
+                alive=True,
+                hp=100,
+                armor=100,
+                helmet=True,
+                callout=co,
+                pos=(0.0, 0.0, 0.0),
+                yaw_deg=0.0,
+                ammo_clip_pct=100,
+                reloading=False,
+                carries_bomb=(slot == 0),
+                has_defuser=False,
+                plant_defuse_progress=0.0,
+            ),
+            teammates=(),
+            enemies_alive=5,
+            enemies_spotted=(),
+            enemies_last_seen=(),
+            enemies_last_heard=(),
+            sound_cues=(),
+            bomb=BombBriefing(status="carried_by_me", callout="t_spawn"),
+        )
+
+    briefings = {0: _b(0, "a_long"), 1: _b(1, "catwalk")}
+    raw = json.dumps({
+        "team_plan": "Split A Long and Catwalk, T1 plant A Site",
+        "orders": {
+            "T1": {"verb": "plant_bomb", "callout": "a_site", "pace": "run", "engage": "shoot"},
+            "T2": {"verb": "push_and_clear", "callout": "a_short", "pace": "run", "engage": "shoot"},
+        },
+    })
+    orders, plan = parse_team_igl_response(raw, briefings_by_slot=briefings, player_names=["T1", "T2"])
+    assert orders[0].verb == "plant_bomb"
+    assert orders[1].verb == "push_and_clear"
+    assert "A Site" in plan
+
+    coord = TeamIGLCoordinator(min_interval_steps=40, urgent_debounce_steps=16)
+    assert coord.should_call("T", 0, ("round_start",))
+    coord._last_call_step["T"] = 0
+    assert not coord.should_call("T", 10, ("periodic",))
+    assert not coord.should_call("T", 10, ("enemy_spotted",))
+    assert coord.should_call("T", 18, ("enemy_spotted",))
+    assert coord.should_call("T", 45, ("periodic",))
+
+
+def test_perception_probe_projection_and_scoring() -> None:
+    from cs2rl.strikebench.perception_probe import (
+        parse_probe_prediction,
+        project_world_to_screen,
+        score_probe_predictions,
+    )
+
+    # Target straight ahead (+X when yaw=0, pitch=0) projects to screen center (0.5, 0.5)
+    proj = project_world_to_screen((0.0, 0.0, 64.0), 0.0, 0.0, (500.0, 0.0, 64.0))
+    assert proj is not None
+    u, v, depth = proj
+    assert abs(u - 0.5) < 1e-4 and abs(v - 0.5) < 1e-4 and abs(depth - 500.0) < 1e-3
+
+    # Target behind camera returns None
+    assert project_world_to_screen((0.0, 0.0, 64.0), 0.0, 0.0, (-200.0, 0.0, 64.0)) is None
+
+    pred = parse_probe_prediction('{"enemy_visible": true, "enemy_count": 1, "primary_enemy_xy": [0.51, 0.49], "callout": "a_long"}')
+    assert pred["enemy_visible"] is True
+    assert pred["callout"] == "a_long"
+
+    samples = [
+        {"enemy_visible": True, "primary_enemy_xy": [0.50, 0.50], "self_callout": "a_long", "primary_enemy_callout": "a_site"},
+        {"enemy_visible": False, "primary_enemy_xy": None, "self_callout": "b_tunnels", "primary_enemy_callout": None},
+    ]
+    preds = [
+        pred,
+        {"enemy_visible": False, "enemy_count": 0, "primary_enemy_xy": None, "callout": "b_tunnels"},
+    ]
+    m = score_probe_predictions(samples, preds)
+    assert m["visibility_f1"] == 100.0
+    assert m["callout_accuracy"] == 100.0
+    assert m["overall_score"] > 95.0
+
+
+def test_utility_smoke_los_and_flash_blinding() -> None:
+    from cs2rl.strikebench.utility import SmokeCloud, UtilityManager, segment_intersects_sphere
+
+    # Segment from (0,0,56) to (500,0,56) passes straight through smoke at (250,0,56)
+    assert segment_intersects_sphere((0.0, 0.0, 56.0), (500.0, 0.0, 56.0), (250.0, 0.0, 56.0), 144.0)
+    # Segment far away from smoke is clear
+    assert not segment_intersects_sphere((0.0, 0.0, 56.0), (500.0, 0.0, 56.0), (250.0, 400.0, 56.0), 144.0)
+
+    mgr = UtilityManager(n_players=2, smokes_per_player=1, flashes_per_player=1)
+    mgr.active_smokes.append(
+        SmokeCloud(x=250.0, y=0.0, z=56.0, radius=144.0, start_step=0, expires_step=100, team="T", thrower_slot=0, callout="mid_doors")
+    )
+    mgr.prune_expired(50)
+    assert len(mgr.active_smokes) == 1
+    mgr.prune_expired(100)
+    assert len(mgr.active_smokes) == 0
+
+
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
 import torch
@@ -173,3 +175,42 @@ def test_mixed_scenario_table_pads_and_weights_the_bank(tmp_path) -> None:
     assert bank_rows % len(bank) == 0 and abs(bank_rows / len(m) - 0.3) < 0.02
     assert np.array_equal(s[: len(bank), : s0.shape[1]], s0) and not s[: len(bank), s0.shape[1] :].any()
     assert (s[bank_rows:, :, 1] == 7.0).all()
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
+def test_jpeg_round_trip_on_mps_matches_the_cpu_path_and_stays_on_mps() -> None:
+    rgb = torch.randint(0, 256, (3, 16, 24, 3), dtype=torch.uint8)
+    out = jpeg_round_trip(rgb.to("mps"), 50)
+    assert out.device.type == "mps" and torch.equal(out.cpu(), jpeg_round_trip(rgb, 50))
+
+
+@pytest.mark.skipif(
+    not (os.environ.get("CS2C_METAL_LIB") and os.environ.get("CS2C_MAP")),
+    reason="set CS2C_METAL_LIB (cs2.c-metal out/bin/libcs2.dylib) and CS2C_MAP (a .cs2map)",
+)
+def test_metal_env_uses_shared_buffers_and_returns_frames_on_the_device() -> None:
+    from cs2rl.cs2c.env import CS2CVecEnv
+
+    cfg = CS2CEnvConfig(lib_path=os.environ["CS2C_METAL_LIB"], map_path=os.environ["CS2C_MAP"], num_envs=4, width=96, height=54)
+    env = CS2CVecEnv(cfg, device="cpu")
+    try:
+        assert env.shared and env.lib.cs2_wm_api_version() == 4
+        obs = env.reset(seed=1)
+        assert obs["rgb"].data_ptr() == env._shared_ptrs[1]  # the shared buffer itself, no copy
+        assert obs["rgb"].float().std() > 10
+        yaw0 = torch.rad2deg(torch.atan2(obs["legal"][:, 6], obs["legal"][:, 7])).clone()
+        a = torch.zeros((4, 6))
+        a[:, 2] = 10.0
+        o = env.step(a)
+        dyaw = (torch.rad2deg(torch.atan2(o["legal"][:, 6], o["legal"][:, 7])) - yaw0 + 180) % 360 - 180
+        assert torch.allclose(dyaw[o["done"] == 0], torch.tensor(-10.0), atol=0.5)
+        assert len(env.read_states()) == 4 * env.lib.cs2_wm_env_state_bytes()
+    finally:
+        env.close()
+    if torch.backends.mps.is_available():
+        env = CS2CVecEnv(cfg, device="mps")
+        try:
+            o = env.step(torch.zeros((4, 6), device="mps"))
+            assert all(v.device.type == "mps" for v in o.values()) and o["rgb"].shape == (4, 54, 96, 3)
+        finally:
+            env.close()

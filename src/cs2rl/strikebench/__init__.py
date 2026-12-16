@@ -1,4 +1,4 @@
-"""StrikeBench v1: Tactical Brain + Aim Controller LLM benchmark on Dust II."""
+"""StrikeBench v2: Real 3D Metal RL & VLM Battle Arena on Dust II."""
 
 from cs2rl.strikebench.agents import (
     BASELINE_AGENTS,
@@ -13,6 +13,24 @@ from cs2rl.strikebench.agents import (
     TacticalAgent,
     TokenUsage,
     create_agent,
+)
+from cs2rl.strikebench.metal_renderer import (
+    AnimationTracker,
+    MetalPOVRenderer,
+    MetalRendererConfig,
+    encode_rgb_base64_jpeg,
+    encode_rgb_jpeg,
+    get_metal_renderer,
+    is_metal_available,
+)
+from cs2rl.strikebench.scoring import (
+    PillarScores,
+    PillarScoreTracker,
+    aggregate_pillar_scores,
+)
+from cs2rl.strikebench.visual_agent import (
+    VisualPolicyAgent,
+    find_default_cs10k_checkpoint,
 )
 from cs2rl.strikebench.callouts import (
     CALLOUT_BY_NAME,

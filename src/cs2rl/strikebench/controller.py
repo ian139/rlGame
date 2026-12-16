@@ -217,6 +217,7 @@ class TacticalActionExecutor:
         self._aim_buf = np.zeros((env.num_envs, env.max_players, 3), dtype=np.float32)
         self._walk_buf = np.zeros((env.num_envs, 3), dtype=np.float32)
         self._look_buf = np.zeros((env.num_envs, 3), dtype=np.float32)
+        self._prev_turn: dict[int, tuple[float, float]] = {}
 
     def _route_to(self, start: Point, goal: Point) -> tuple[Point, Point]:
         res = self.nav.route(start, goal, lookahead=3, look_nodes=48)
@@ -379,6 +380,18 @@ class TacticalActionExecutor:
         dp = float(act["delta_pitch"][0])
         dy = float(act["delta_yaw"][0])
         buttons = act["buttons"][0].copy()
+
+        # Smooth, focused view motion: dampen abrupt single-step turns during navigation
+        # while keeping responsive tracking during live gunfights.
+        max_yaw_step = 22.0 if in_view else 14.0
+        max_pitch_step = 14.0 if in_view else 8.0
+        dy = max(-max_yaw_step, min(max_yaw_step, dy))
+        dp = max(-max_pitch_step, min(max_pitch_step, dp))
+        alpha = 0.72 if in_view else 0.45
+        prev_dp, prev_dy = self._prev_turn.get(slot, (dp, dy))
+        dp = alpha * dp + (1.0 - alpha) * prev_dp
+        dy = alpha * dy + (1.0 - alpha) * prev_dy
+        self._prev_turn[slot] = (dp, dy)
 
         # Apply silent walk when requested and moving without an active gunfight.
         if want_walk and not in_view and float(buttons[:4].max()) > 0.5:

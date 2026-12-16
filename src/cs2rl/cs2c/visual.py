@@ -1,7 +1,8 @@
 """Frame processing between cs2.c's renderer and the policy, on the GPU.
 
 - `jpeg_round_trip`: the deploy-time JPEG q50 round trip (nvJPEG through torchvision on CUDA,
-  PIL on CPU), so policies trained here see the same compression as live.
+  PIL on CPU and on any other device such as MPS, where frames go through the CPU and come back),
+  so policies trained here see the same compression as live.
 - `VisualRandomizer`: per-env visual randomisation hooks, resampled when an env's episode ends:
   brightness/contrast/saturation jitter, Gaussian blur, pixel noise and a random extra JPEG
   quality. All off by default (`VisualRandomConfig()`), so the plain path is the deploy path.
@@ -11,11 +12,22 @@ Frames are uint8 `[N, H, W, 3]`, the layout cs2.c renders and the policy reads.
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+_JPEG_POOL: ThreadPoolExecutor | None = None
+
+
+def _jpeg_pool() -> ThreadPoolExecutor:
+    global _JPEG_POOL
+    if _JPEG_POOL is None:
+        _JPEG_POOL = ThreadPoolExecutor(min(16, os.cpu_count() or 1), thread_name_prefix="jpeg")
+    return _JPEG_POOL
 
 
 def jpeg_round_trip(rgb: torch.Tensor, quality: int | torch.Tensor | None) -> torch.Tensor:
@@ -42,7 +54,11 @@ def jpeg_round_trip(rgb: torch.Tensor, quality: int | torch.Tensor | None) -> to
         return out
     from cs2rl.live.ppo import jpeg_round_trip as cpu_round_trip
 
-    return torch.from_numpy(np.stack([cpu_round_trip(rgb[i].numpy(), qs[i]) for i in range(n)]))
+    # No nvJPEG off CUDA (e.g. macOS / MPS): PIL, the deploy encoder itself, on a CPU copy. PIL drops the
+    # GIL while coding, so a thread pool gives ~1.4x on 448x252 frames (byte-identical results).
+    host = rgb.cpu().numpy()
+    out = torch.from_numpy(np.stack(list(_jpeg_pool().map(lambda i: cpu_round_trip(host[i], qs[i]), range(n)))))
+    return out if rgb.device.type == "cpu" else out.to(rgb.device)
 
 
 @dataclass(frozen=True)

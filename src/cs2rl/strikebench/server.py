@@ -12,15 +12,25 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from cs2rl.sim.assets import BLOCK_VISION, load_collision_mesh
 from cs2rl.sim.nav import get_navigator
 from cs2rl.strikebench.agents import BASELINE_AGENTS
 from cs2rl.strikebench.callouts import DUST2_CALLOUTS
+from cs2rl.strikebench.metal_renderer import is_metal_available
 from cs2rl.strikebench.runner import run_benchmark
 from cs2rl.strikebench.scenarios import STRIKEBENCH_SCENARIOS, resolve_strikebench_scenarios
 from cs2rl.strikebench.ui import render_strikebench_ui_html
+from cs2rl.strikebench.visual_agent import find_default_cs10k_checkpoint
+
+
+def _has_cs10k_ckpt() -> bool:
+    try:
+        find_default_cs10k_checkpoint()
+        return True
+    except FileNotFoundError:
+        return False
 
 
 @dataclass
@@ -57,19 +67,91 @@ class StrikeBenchUIState:
                 self._nav_points_cache = []
         return self._nav_points_cache
 
+    def _suite_dirs(self) -> dict[str, Path]:
+        """Discover available benchmark suite output directories (`1v1`, `5v5`, or current `replay_dir`)."""
+        dirs: dict[str, Path] = {}
+        parent = self.replay_dir.parent
+        cands = [
+            ("5v5", parent / "strikebench_5v5"),
+            ("perception", parent / "strikebench_perception"),
+            ("1v1", parent / "strikebench_v2"),
+        ]
+        for sid, p in cands:
+            if (p / "leaderboard.json").is_file():
+                dirs[sid] = p
+        if not dirs and (self.replay_dir / "leaderboard.json").is_file():
+            dirs["default"] = self.replay_dir
+        return dirs
+
+    def _effective_replay_dirs(self) -> list[Path]:
+        out: list[Path] = []
+        for p in [self.replay_dir, *self._suite_dirs().values()]:
+            sub = p / "replays"
+            r = sub if sub.is_dir() else p
+            if r not in out:
+                out.append(r)
+        return out
+
+    def load_leaderboard(self, suite: str | None = None) -> dict[str, Any] | None:
+        suites = self._suite_dirs()
+        if suite and suite in suites:
+            return json.loads((suites[suite] / "leaderboard.json").read_text())
+        for cand in (self.replay_dir / "leaderboard.json", self.replay_dir.parent / "leaderboard.json"):
+            if cand.is_file():
+                return json.loads(cand.read_text())
+        if suites:
+            first = next(iter(suites.values()))
+            return json.loads((first / "leaderboard.json").read_text())
+        return None
+
     def list_replays(self) -> list[dict[str, Any]]:
-        self.replay_dir.mkdir(parents=True, exist_ok=True)
         out: list[dict[str, Any]] = []
-        for p in sorted(self.replay_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
-            out.append({"id": p.name, "label": p.stem})
+        seen: set[str] = set()
+        for rdir in self._effective_replay_dirs():
+            if not rdir.is_dir():
+                continue
+            for p in sorted(rdir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+                if p.name in ("leaderboard.json", "report.json") or p.name in seen:
+                    continue
+                seen.add(p.name)
+                has_vid = (rdir / f"{p.stem}_video").is_dir()
+                out.append({"id": p.name, "label": p.stem, "has_video": has_vid})
         return out
 
     def load_replay(self, replay_id: str) -> dict[str, Any] | None:
         safe_name = Path(replay_id).name
-        p = self.replay_dir / safe_name
-        if not p.is_file():
-            return None
-        return json.loads(p.read_text())
+        for rdir in self._effective_replay_dirs():
+            p = rdir / safe_name
+            if p.is_file():
+                return json.loads(p.read_text())
+        return None
+
+    def video_path(self, replay_id: str, slot: int) -> Path | None:
+        safe_stem = Path(replay_id).stem
+        for rdir in self._effective_replay_dirs():
+            p = rdir / f"{safe_stem}_video" / f"p{int(slot)}.mp4"
+            if p.is_file():
+                return p
+        return None
+
+    def load_pov_jpeg(self, replay_id: str, step: int, slot: int) -> bytes | None:
+        """Load a recorded 3D Metal POV JPEG for `(replay_id, step, slot)` (snapping to nearest earlier step)."""
+        safe_stem = Path(replay_id).stem
+        for rdir in self._effective_replay_dirs():
+            pov_dir = rdir / f"{safe_stem}_pov"
+            if not pov_dir.is_dir():
+                continue
+            exact = pov_dir / f"s{int(step):04d}_p{int(slot)}.jpg"
+            if exact.is_file():
+                return exact.read_bytes()
+            for back in range(1, 17):
+                s = int(step) - back
+                if s < 0:
+                    break
+                cand = pov_dir / f"s{s:04d}_p{int(slot)}.jpg"
+                if cand.is_file():
+                    return cand.read_bytes()
+        return None
 
     def start_job(self, params: dict[str, Any]) -> str:
         job_id = uuid.uuid4().hex[:10]
@@ -84,6 +166,7 @@ class StrikeBenchUIState:
         def _worker() -> None:
             try:
                 self.replay_dir.mkdir(parents=True, exist_ok=True)
+                render_3d = bool(params.get("render_3d", is_metal_available()))
                 summary = run_benchmark(
                     candidate=str(params.get("candidate", "scripted_default")),
                     opponent=str(params.get("opponent", "aggressive")),
@@ -92,6 +175,8 @@ class StrikeBenchUIState:
                     swap_sides=bool(params.get("swap_sides", True)),
                     replay_dir=self.replay_dir,
                     collision_path=self.collision_path,
+                    render_3d=render_3d,
+                    pov_stride=int(params.get("pov_stride", 2)),
                 )
                 d = summary.to_dict()
                 latest_id = None
@@ -167,9 +252,21 @@ def make_strikebench_server(
             return
 
         def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
-            raw = json.dumps(payload).encode("utf-8")
+            self._send_bytes(
+                json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+                "application/json; charset=utf-8",
+                status,
+            )
+
+        def _send_bytes(self, raw: bytes, content_type: str, status: int = HTTPStatus.OK) -> None:
+            # Replay JSON is several MB of repetitive frames; gzip cuts it roughly tenfold.
+            gz = len(raw) > 1024 and "gzip" in self.headers.get("Accept-Encoding", "")
+            if gz:
+                raw = gzip.compress(raw, compresslevel=5)
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content_type)
+            if gz:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -177,17 +274,37 @@ def make_strikebench_server(
         def do_GET(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
             if path in ("/", "/index.html"):
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(html_bytes)))
-                self.end_headers()
-                self.wfile.write(html_bytes)
+                self._send_bytes(html_bytes, "text/html; charset=utf-8")
+                return
+
+            # Static files: the nav logo and the paper draft built by scripts/build_strikebench_paper.py.
+            static = {
+                "/logo.png": (Path(__file__).parent / "assets" / "logo_64.png", "image/png"),
+                "/favicon.ico": (Path(__file__).parent / "assets" / "logo_64.png", "image/png"),
+                "/paper.pdf": (
+                    Path(__file__).resolve().parents[3] / "docs" / "strikebench_paper" / "paper.pdf",
+                    "application/pdf",
+                ),
+            }
+            if path in static:
+                fpath, ctype = static[path]
+                if not fpath.is_file():
+                    self._send_json({"error": f"{path} not built"}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_bytes(fpath.read_bytes(), ctype)
                 return
 
             if path == "/api/meta":
+                metal_ok = is_metal_available()
+                has_cs10k = _has_cs10k_ckpt()
+                agents_list = list(BASELINE_AGENTS)
+                if metal_ok and has_cs10k:
+                    agents_list.append("rl_cs10k")
                 self._send_json(
                     {
-                        "agents": list(BASELINE_AGENTS),
+                        "agents": agents_list,
+                        "metal_available": metal_ok,
+                        "has_cs10k_ckpt": has_cs10k,
                         "scenarios": [
                             {"name": sc.name, "kind": sc.kind, "players": len(sc.spawns)}
                             for sc in STRIKEBENCH_SCENARIOS
@@ -221,12 +338,105 @@ def make_strikebench_server(
                 self.wfile.write(gz)
                 return
 
+            if path == "/api/suites":
+                sdirs = state._suite_dirs()
+                labels = {
+                    "5v5": "5v5 Arena (Elo)",
+                    "perception": "3D Perception Probe",
+                    "1v1": "1v1 Cover Duels",
+                    "default": "Benchmark Suite",
+                }
+                out_s = []
+                for sid, p in sdirs.items():
+                    d = json.loads((p / "leaderboard.json").read_text())
+                    out_s.append({
+                        "id": sid,
+                        "label": labels.get(sid, sid),
+                        "total_rounds": d.get("total_rounds", 0),
+                        "num_models": len(d.get("models") or []),
+                    })
+                self._send_json({"suites": out_s})
+                return
+
+            if path == "/api/leaderboard":
+                qs = parse_qs(urlparse(self.path).query)
+                suite = (qs.get("suite") or [None])[0]
+                lb = state.load_leaderboard(suite=suite)
+                if lb is None:
+                    self._send_json({"models": [], "showcase_replays": [], "rounds": [], "total_rounds": 0})
+                else:
+                    self._send_json(lb)
+                return
+
             if path == "/api/replays":
                 self._send_json({"replays": state.list_replays()})
                 return
 
             if path.startswith("/api/replays/"):
-                rid = unquote(path[len("/api/replays/") :])
+                rest = path[len("/api/replays/") :]
+                parts = rest.split("/")
+                # /api/replays/<replay_id>/video/<slot>.mp4 (with HTTP Range support for browser <video>)
+                if len(parts) == 3 and parts[1] == "video":
+                    rid = unquote(parts[0])
+                    slot_tok = parts[2].removesuffix(".mp4").lstrip("p")
+                    try:
+                        slot_i = int(slot_tok)
+                    except ValueError:
+                        self._send_json({"error": "Invalid video slot"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    vpath = state.video_path(rid, slot_i)
+                    if vpath is None:
+                        self._send_json({"error": "Video not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    file_size = vpath.stat().st_size
+                    range_hdr = self.headers.get("Range")
+                    start, end = 0, file_size - 1
+                    status = HTTPStatus.OK
+                    if range_hdr and range_hdr.startswith("bytes="):
+                        rng = range_hdr[6:].split(",")[0].strip()
+                        lo_s, _, hi_s = rng.partition("-")
+                        if lo_s:
+                            start = max(0, min(file_size - 1, int(lo_s)))
+                        if hi_s:
+                            end = max(start, min(file_size - 1, int(hi_s)))
+                        status = HTTPStatus.PARTIAL_CONTENT
+                    chunk_len = end - start + 1
+                    with vpath.open("rb") as fh:
+                        fh.seek(start)
+                        data_bytes = fh.read(chunk_len)
+                    self.send_response(status)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Accept-Ranges", "bytes")
+                    if status == HTTPStatus.PARTIAL_CONTENT:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                    self.send_header("Content-Length", str(len(data_bytes)))
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(data_bytes)
+                    return
+
+                # /api/replays/<replay_id>/pov/<step>/<slot>
+                if len(parts) == 4 and parts[1] == "pov":
+                    rid = unquote(parts[0])
+                    try:
+                        step_i = int(parts[2])
+                        slot_i = int(parts[3])
+                    except ValueError:
+                        self._send_json({"error": "Invalid step/slot"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    jpg = state.load_pov_jpeg(rid, step_i, slot_i)
+                    if jpg is None:
+                        self._send_json({"error": "POV frame not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.send_header("Content-Length", str(len(jpg)))
+                    self.end_headers()
+                    self.wfile.write(jpg)
+                    return
+
+                rid = unquote(rest)
                 data = state.load_replay(rid)
                 if data is None:
                     self._send_json({"error": "Replay not found"}, HTTPStatus.NOT_FOUND)
