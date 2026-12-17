@@ -120,36 +120,50 @@ class StrikeBenchUIState:
 
     def load_replay(self, replay_id: str) -> dict[str, Any] | None:
         safe_name = Path(replay_id).name
+        if not safe_name or not safe_name.endswith(".json"):
+            return None
         for rdir in self._effective_replay_dirs():
-            p = rdir / safe_name
-            if p.is_file():
+            root = rdir.resolve()
+            p = (root / safe_name).resolve()
+            if p.parent == root and p.is_file():
                 return json.loads(p.read_text())
         return None
 
     def video_path(self, replay_id: str, slot: int) -> Path | None:
+        if slot < 0 or slot > 32:
+            return None
         safe_stem = Path(replay_id).stem
+        if not safe_stem:
+            return None
         for rdir in self._effective_replay_dirs():
-            p = rdir / f"{safe_stem}_video" / f"p{int(slot)}.mp4"
-            if p.is_file():
+            root = rdir.resolve()
+            vdir = (root / f"{safe_stem}_video").resolve()
+            p = (vdir / f"p{int(slot)}.mp4").resolve()
+            if vdir.parent == root and p.parent == vdir and p.is_file():
                 return p
         return None
 
     def load_pov_jpeg(self, replay_id: str, step: int, slot: int) -> bytes | None:
         """Load a recorded 3D Metal POV JPEG for `(replay_id, step, slot)` (snapping to nearest earlier step)."""
+        if step < 0 or step > 200_000 or slot < 0 or slot > 32:
+            return None
         safe_stem = Path(replay_id).stem
+        if not safe_stem:
+            return None
         for rdir in self._effective_replay_dirs():
-            pov_dir = rdir / f"{safe_stem}_pov"
-            if not pov_dir.is_dir():
+            root = rdir.resolve()
+            pov_dir = (root / f"{safe_stem}_pov").resolve()
+            if pov_dir.parent != root or not pov_dir.is_dir():
                 continue
-            exact = pov_dir / f"s{int(step):04d}_p{int(slot)}.jpg"
-            if exact.is_file():
+            exact = (pov_dir / f"s{int(step):04d}_p{int(slot)}.jpg").resolve()
+            if exact.parent == pov_dir and exact.is_file():
                 return exact.read_bytes()
             for back in range(1, 17):
                 s = int(step) - back
                 if s < 0:
                     break
-                cand = pov_dir / f"s{s:04d}_p{int(slot)}.jpg"
-                if cand.is_file():
+                cand = (pov_dir / f"s{s:04d}_p{int(slot)}.jpg").resolve()
+                if cand.parent == pov_dir and cand.is_file():
                     return cand.read_bytes()
         return None
 
@@ -236,20 +250,62 @@ class StrikeBenchUIState:
         return out
 
 
+MAX_POST_BODY_BYTES = 64 * 1024
+
+
+def _parse_byte_range(range_hdr: str | None, file_size: int) -> tuple[int, int, int] | None:
+    """Parse an HTTP Range header into `(start, end, status)` or None on invalid/unsatisfiable range."""
+    if not range_hdr:
+        return (0, file_size - 1, HTTPStatus.OK)
+    if not range_hdr.startswith("bytes="):
+        return None
+    rng = range_hdr[6:].split(",")[0].strip()
+    lo_s, sep, hi_s = rng.partition("-")
+    if not sep:
+        return None
+    try:
+        if lo_s == "":
+            # Suffix range: bytes=-N
+            suffix = int(hi_s)
+            if suffix <= 0:
+                return None
+            start = max(0, file_size - suffix)
+            end = file_size - 1
+        else:
+            start = int(lo_s)
+            end = int(hi_s) if hi_s else file_size - 1
+    except ValueError:
+        return None
+    if start < 0 or end < start or start >= file_size:
+        return None
+    end = min(end, file_size - 1)
+    return (start, end, HTTPStatus.PARTIAL_CONTENT)
+
+
 def make_strikebench_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     *,
     replay_dir: str | Path = "outputs/strikebench_replays",
     collision_path: str | None = None,
+    read_only: bool = False,
+    allow_downloads: bool = False,
 ) -> ThreadingHTTPServer:
     """Create a `ThreadingHTTPServer` serving the StrikeBench v1 Web UI and JSON API."""
     state = StrikeBenchUIState(replay_dir=Path(replay_dir), collision_path=collision_path)
     html_bytes = render_strikebench_ui_html().encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 15
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def _send_security_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 
         def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
             self._send_bytes(
@@ -265,11 +321,53 @@ def make_strikebench_server(
                 raw = gzip.compress(raw, compresslevel=5)
             self.send_response(status)
             self.send_header("Content-Type", content_type)
+            self._send_security_headers()
             if gz:
                 self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+        def _stream_file(
+            self,
+            fpath: Path,
+            content_type: str,
+            *,
+            disposition: str | None = None,
+        ) -> None:
+            file_size = fpath.stat().st_size
+            if file_size == 0:
+                self._send_bytes(b"", content_type, HTTPStatus.OK)
+                return
+            parsed = _parse_byte_range(self.headers.get("Range"), file_size)
+            if parsed is None:
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self._send_security_headers()
+                self.send_header("Content-Range", f"bytes */{file_size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            start, end, status = parsed
+            rem = end - start + 1
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self._send_security_headers()
+            if disposition:
+                self.send_header("Content-Disposition", disposition)
+            self.send_header("Accept-Ranges", "bytes")
+            if status == HTTPStatus.PARTIAL_CONTENT:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+            self.send_header("Content-Length", str(rem))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            with fpath.open("rb") as fh:
+                fh.seek(start)
+                while rem > 0:
+                    chunk = fh.read(min(1024 * 1024, rem))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    rem -= len(chunk)
 
         def do_GET(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
@@ -294,6 +392,25 @@ def make_strikebench_server(
                 self._send_bytes(fpath.read_bytes(), ctype)
                 return
 
+            if allow_downloads and path.startswith("/downloads/"):
+                fname = Path(unquote(path[len("/downloads/") :])).name
+                dl_root = (Path(__file__).resolve().parents[3] / "outputs" / "downloads").resolve()
+                fpath = (dl_root / fname).resolve()
+                if not fname or fpath.parent != dl_root or not fpath.is_file():
+                    self._send_json({"error": "Download not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                ctype = (
+                    "application/zip"
+                    if fname.endswith(".zip")
+                    else "video/mp4"
+                    if fname.endswith(".mp4")
+                    else "audio/mpeg"
+                    if fname.endswith(".mp3")
+                    else "application/octet-stream"
+                )
+                self._stream_file(fpath, ctype, disposition=f'attachment; filename="{fname}"')
+                return
+
             if path == "/api/meta":
                 metal_ok = is_metal_available()
                 has_cs10k = _has_cs10k_ckpt()
@@ -305,6 +422,7 @@ def make_strikebench_server(
                         "agents": agents_list,
                         "metal_available": metal_ok,
                         "has_cs10k_ckpt": has_cs10k,
+                        "read_only": read_only,
                         "scenarios": [
                             {"name": sc.name, "kind": sc.kind, "players": len(sc.spawns)}
                             for sc in STRIKEBENCH_SCENARIOS
@@ -326,11 +444,12 @@ def make_strikebench_server(
             if path == "/api/mesh":
                 try:
                     gz = state.mesh_gzip_bytes()
-                except Exception as exc:
-                    self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                except Exception:
+                    self._send_json({"error": "Mesh unavailable"}, HTTPStatus.INTERNAL_SERVER_ERROR)
                     return
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/octet-stream")
+                self._send_security_headers()
                 self.send_header("Content-Encoding", "gzip")
                 self.send_header("Cache-Control", "public, max-age=3600")
                 self.send_header("Content-Length", str(len(gz)))
@@ -388,31 +507,7 @@ def make_strikebench_server(
                     if vpath is None:
                         self._send_json({"error": "Video not found"}, HTTPStatus.NOT_FOUND)
                         return
-                    file_size = vpath.stat().st_size
-                    range_hdr = self.headers.get("Range")
-                    start, end = 0, file_size - 1
-                    status = HTTPStatus.OK
-                    if range_hdr and range_hdr.startswith("bytes="):
-                        rng = range_hdr[6:].split(",")[0].strip()
-                        lo_s, _, hi_s = rng.partition("-")
-                        if lo_s:
-                            start = max(0, min(file_size - 1, int(lo_s)))
-                        if hi_s:
-                            end = max(start, min(file_size - 1, int(hi_s)))
-                        status = HTTPStatus.PARTIAL_CONTENT
-                    chunk_len = end - start + 1
-                    with vpath.open("rb") as fh:
-                        fh.seek(start)
-                        data_bytes = fh.read(chunk_len)
-                    self.send_response(status)
-                    self.send_header("Content-Type", "video/mp4")
-                    self.send_header("Accept-Ranges", "bytes")
-                    if status == HTTPStatus.PARTIAL_CONTENT:
-                        self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-                    self.send_header("Content-Length", str(len(data_bytes)))
-                    self.send_header("Cache-Control", "public, max-age=3600")
-                    self.end_headers()
-                    self.wfile.write(data_bytes)
+                    self._stream_file(vpath, "video/mp4")
                     return
 
                 # /api/replays/<replay_id>/pov/<step>/<slot>
@@ -430,6 +525,7 @@ def make_strikebench_server(
                         return
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "image/jpeg")
+                    self._send_security_headers()
                     self.send_header("Cache-Control", "public, max-age=3600")
                     self.send_header("Content-Length", str(len(jpg)))
                     self.end_headers()
@@ -445,11 +541,17 @@ def make_strikebench_server(
                 return
 
             if path == "/api/benchmarks":
+                if read_only:
+                    self._send_json({"summaries": []})
+                    return
                 with state.lock:
                     self._send_json({"summaries": list(state.summaries)})
                 return
 
             if path.startswith("/api/jobs/"):
+                if read_only:
+                    self._send_json({"error": "Read-only server"}, HTTPStatus.FORBIDDEN)
+                    return
                 jid = unquote(path[len("/api/jobs/") :])
                 job = state.job_status(jid)
                 if job is None:
@@ -463,12 +565,32 @@ def make_strikebench_server(
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
             if path == "/api/run":
-                length = int(self.headers.get("Content-Length", "0"))
+                if read_only:
+                    self._send_json({"error": "Read-only server"}, HTTPStatus.FORBIDDEN)
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json({"error": "Invalid Content-Length"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if length < 0:
+                    self._send_json({"error": "Invalid Content-Length"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if length > MAX_POST_BODY_BYTES:
+                    self._send_json({"error": "Payload too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                    return
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 try:
                     params = json.loads(raw.decode("utf-8"))
-                except json.JSONDecodeError:
+                except (UnicodeDecodeError, json.JSONDecodeError):
                     self._send_json({"error": "Invalid JSON"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if not isinstance(params, dict):
+                    self._send_json({"error": "JSON object required"}, HTTPStatus.BAD_REQUEST)
+                    return
+                seeds = params.get("seeds") or [0]
+                if not isinstance(seeds, list) or len(seeds) > 8:
+                    self._send_json({"error": "At most 8 seeds allowed"}, HTTPStatus.BAD_REQUEST)
                     return
                 job_id = state.start_job(params)
                 self._send_json({"job_id": job_id}, HTTPStatus.ACCEPTED)
@@ -484,11 +606,19 @@ def serve_strikebench_ui(
     *,
     replay_dir: str | Path = "outputs/strikebench_replays",
     collision_path: str | None = None,
+    read_only: bool = False,
+    allow_downloads: bool = False,
 ) -> None:
     server = make_strikebench_server(
-        host=host, port=port, replay_dir=replay_dir, collision_path=collision_path
+        host=host,
+        port=port,
+        replay_dir=replay_dir,
+        collision_path=collision_path,
+        read_only=read_only,
+        allow_downloads=allow_downloads,
     )
-    print(f"StrikeBench UI listening on http://{host}:{port} (replays: {replay_dir})")
+    mode = "read-only" if read_only else "read-write"
+    print(f"StrikeBench UI listening on http://{host}:{port} ({mode}, replays: {replay_dir})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

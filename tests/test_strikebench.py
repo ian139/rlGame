@@ -594,4 +594,56 @@ def test_utility_smoke_los_and_flash_blinding() -> None:
     assert len(mgr.active_smokes) == 0
 
 
+def test_server_read_only_and_security_hardening(tmp_path: Path) -> None:
+    import http.client
+    import threading
+    from cs2rl.strikebench.server import make_strikebench_server
+
+    server = make_strikebench_server("127.0.0.1", 0, replay_dir=tmp_path, read_only=True)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/meta")
+        resp = conn.getresponse()
+        body = json.loads(resp.read().decode("utf-8"))
+        assert resp.status == 200
+        assert body["read_only"] is True
+        assert resp.getheader("X-Content-Type-Options") == "nosniff"
+        assert resp.getheader("X-Frame-Options") == "SAMEORIGIN"
+
+        # POST /api/run must be rejected in read-only mode
+        conn.request("POST", "/api/run", body=b"{}", headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 403
+
+        # /downloads/* must be disabled when allow_downloads=False
+        conn.request("GET", "/downloads/strikebench_highlights.zip")
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 404
+
+        # Path traversal attempts must return 404
+        conn.request("GET", "/api/replays/..%2F..%2Fetc%2Fpasswd")
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 404
+
+        # Invalid Range header on an existing video returns 416
+        vdir = tmp_path / "sample_video"
+        vdir.mkdir()
+        (vdir / "p0.mp4").write_bytes(b"0123456789")
+        conn.request("GET", "/api/replays/sample/video/p0.mp4", headers={"Range": "bytes=notanumber"})
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 416
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+
 

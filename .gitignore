@@ -18,3 +18,9 @@ __pycache__/
 *.ckpt
 *.tar
 .todos/
+
+# Local secrets and keys
+.env
+.env.*
+*.pem
+*.key

@@ -105,6 +105,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--host", default="127.0.0.1", help="Host for --serve (default: 127.0.0.1).")
     p.add_argument("--port", type=int, default=8765, help="Port for --serve (default: 8765).")
+    p.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Disable POST /api/run and /api/jobs/* (required for public internet deployments).",
+    )
+    p.add_argument(
+        "--allow-downloads",
+        action="store_true",
+        help="Enable serving files from outputs/downloads/ under /downloads/.",
+    )
     return p
 
 
@@ -164,6 +174,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             port=args.port,
             replay_dir=args.replay_dir or "outputs/strikebench_replays",
             collision_path=args.collision_path,
+            read_only=args.read_only,
+            allow_downloads=args.allow_downloads,
         )
         return 0
     summary = run_benchmark(
