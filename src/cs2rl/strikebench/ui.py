@@ -73,11 +73,6 @@ def render_strikebench_ui_html() -> str:
   .card-label { display: block; font: 700 13px/16px var(--sans); letter-spacing: -0.01em; color: var(--ink); }
 
   .stack { display: flex; flex-direction: column; gap: var(--gap); }
-  .paper-head { padding: 26px 28px; display: flex; justify-content: space-between; align-items: center; gap: 18px; flex-wrap: wrap; }
-  .paper-head h1 { font-size: clamp(24px, 3vw, 34px); line-height: 1.1; font-weight: 800; max-width: 720px; }
-  .paper-head p { margin: 8px 0 0; font: 500 13.5px/20px var(--sans); color: var(--ink-mid); }
-  .paper-frame { padding: 10px; }
-  .paper-frame iframe { width: 100%; height: calc(100vh - 110px); min-height: 640px; border: 0; border-radius: var(--r-in); background: var(--page); display: block; }
   a.btn-dark { text-decoration: none; display: inline-block; white-space: nowrap; }
 
   /* Top row: hero + leader */
@@ -255,17 +250,6 @@ def render_strikebench_ui_html() -> str:
 <div class="tip hidden" id="tip" role="tooltip"></div>
 
 <main class="container">
-  <div class="stack hidden" id="paper-view">
-    <div class="card paper-head">
-      <div>
-        <h1>How StrikeBench came about</h1>
-        <p>Working draft of the paper: the benchmark, first results, and a timeline of every thread behind it.</p>
-      </div>
-      <a class="btn-dark" href="/paper.pdf" download="strikebench-draft.pdf">Download PDF</a>
-    </div>
-    <div class="card paper-frame"><iframe id="paper-frame" title="StrikeBench paper draft"></iframe></div>
-  </div>
-
   <div class="stack" id="suite-view">
   <section class="bento-top">
     <div class="card hero">
@@ -568,16 +552,6 @@ def render_strikebench_ui_html() -> str:
   async function selectSuite(sid) {
     state.suite = sid;
     $('suite-tabs').querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.suite === sid));
-    const paper = sid === 'paper';
-    $('paper-view').classList.toggle('hidden', !paper);
-    $('suite-view').classList.toggle('hidden', paper);
-    if (paper) {
-      for (const v of [$('vid-t'), $('vid-ct')]) v.pause();
-      if (!$('paper-frame').src) $('paper-frame').src = '/paper.pdf#view=FitH&navpanes=0';  // PDF loads on first open only
-      document.title = 'StrikeBench 2 · Paper';
-      try { history.replaceState(null, '', '#paper'); } catch (_) { /* sandboxed */ }
-      return;
-    }
     const board = await loadBoard(sid);
     if (state.suite !== sid) return;  // user switched again while loading
     state.board = board;
@@ -1369,8 +1343,7 @@ def render_strikebench_ui_html() -> str:
     const pos = (s) => (order.indexOf(s.id) < 0 ? order.length : order.indexOf(s.id));
     state.suites = (suitesResp.suites || []).sort((a, b) => pos(a) - pos(b));
     $('suite-tabs').innerHTML = state.suites.map((s) =>
-      `<button type="button" class="tab-btn" data-suite="${esc(s.id)}">${esc(SUITE_TABS[s.id] || s.label || s.id)}</button>`).join('')
-      + '<button type="button" class="tab-btn" data-suite="paper">Paper</button>';
+      `<button type="button" class="tab-btn" data-suite="${esc(s.id)}">${esc(SUITE_TABS[s.id] || s.label || s.id)}</button>`).join('');
     requestAnimationFrame(rafLoop);
     if (!state.suites.length) {
       $('suite-title').textContent = 'No benchmark results yet';
@@ -1378,7 +1351,7 @@ def render_strikebench_ui_html() -> str:
       return;
     }
     const want = decodeURIComponent(location.hash.slice(1));
-    await selectSuite(want === 'paper' || state.suites.some((s) => s.id === want) ? want : state.suites[0].id);
+    await selectSuite(state.suites.some((s) => s.id === want) ? want : state.suites[0].id);
     setTimeout(() => state.suites.forEach((s) => loadBoard(s.id)), 300);  // warm the other tabs
   }
 

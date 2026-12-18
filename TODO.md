@@ -16,6 +16,10 @@ The single list of ML/agent goals for all agent threads. Read it at the start of
 - When you finish an item, write the result in one line: the number, the commit, or the run dir. Don't delete finished items.
 - Priorities and order are set by the coordinator or the user. Don't reorder without them; add a note instead.
 
+## Top priority for StrikeBench
+
+- [ ] Write the full StrikeBench paper (owner). Restore the Paper tab when the finished paper is ready to publish.
+
 ## North-star goal (set by the user, 2026-12-08)
 
 - **Finish line:** a pixel-only agent that holds up against real human players and plays like a good player in its own right. Bots are only a stepping stone for measurement.
